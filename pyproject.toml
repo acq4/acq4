@@ -59,7 +59,7 @@ dependencies = [
 nidaq = ["pydaqmx"]
 mcp = ["mcp"]
 micromanager = ["pymmcore"]
-sensapex = ["sensapex"]
+sensapex = ["sensapex>=1.504.4"]
 scientifica = ["pyserial"]
 multiclamp = ["pyparsing", "pywin32"]
 falconoptics = [
