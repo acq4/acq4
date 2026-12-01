@@ -21,6 +21,7 @@ from acq4.util.task import ManualQtFriendlyTask, asynch, raise_errors, sleep, sy
 from acq4.util.target import Target
 from coorx import AffineTransform
 from pyqtgraph import Point, siFormat
+from .tip_detection_overlay import TipDetectionOverlayDisplay
 from .tracker import ResnetPipetteTracker
 from ..Camera import Camera
 from ..ControlSurface import UnsupportedControlFeature, acquireControlFromConfig
@@ -150,6 +151,9 @@ class Pipette(Device, OptomechDevice):
         * **modelType** (str, optional): ``unet_mobilenetv4_boxes`` (pd4, the default), ``x1`` or
           ``x1_outline``. These need the neuron-detection package installed in acq4's
           environment; X1 needs a version that ships ``tip_bench``.
+        * **showMasks** (bool, optional): Briefly overlay each tracker detection's masks, tip
+          box and tip on the Camera window, fading out over about 10 s. Default True. A
+          display option only: it is not passed to the detector and needs no checkpoint.
 
       Example::
 
@@ -214,6 +218,7 @@ class Pipette(Device, OptomechDevice):
 
     sigTargetChanged = Qt.Signal(object, object)
     sigCalibrationChanged = Qt.Signal(object)
+    sigTipDetected = Qt.Signal(object, object)  # frame, tip detection result
 
     # move start/finish are used for recording coarse movement information;
     # they are not emitted for every transform change.
@@ -619,17 +624,25 @@ class Pipette(Device, OptomechDevice):
         "modelType": "neuron_detection_model_type",
     }
 
+    _TIP_DETECTION_DISPLAY_OPTIONS = ("showMasks",)
+
     def tipDetectionArgs(self) -> dict:
         """Keyword arguments for acq4_automation's do_pipette_tip_detection, from *tipDetection*."""
         conf = self.config.get("tipDetection") or {}
-        unknown = set(conf) - set(self._TIP_DETECTION_ARGS)
+        known = set(self._TIP_DETECTION_ARGS) | set(self._TIP_DETECTION_DISPLAY_OPTIONS)
+        unknown = set(conf) - known
         if unknown:
-            raise ValueError(
-                f"Unknown tipDetection option(s) {sorted(unknown)}; expected {sorted(self._TIP_DETECTION_ARGS)}"
-            )
-        if conf and "checkpoint" not in conf:
+            raise ValueError(f"Unknown tipDetection option(s) {sorted(unknown)}; expected {sorted(known)}")
+        detectorConf = {key: value for key, value in conf.items() if key in self._TIP_DETECTION_ARGS}
+        if detectorConf and "checkpoint" not in detectorConf:
             raise ValueError("tipDetection needs a checkpoint")
-        return {self._TIP_DETECTION_ARGS[key]: value for key, value in conf.items()}
+        return {self._TIP_DETECTION_ARGS[key]: value for key, value in detectorConf.items()}
+
+    def showTipDetection(self, frame, result):
+        """Overlay a tip detection *result* on *frame* in every Camera window, unless
+        *tipDetection.showMasks* is False. Safe to call from any thread; returns at once."""
+        if (self.config.get("tipDetection") or {}).get("showMasks", True):
+            self.sigTipDetected.emit(frame, result)
 
     def tipOffsetIsReasonable(self, pos) -> bool:
         dist = np.linalg.norm(np.array(self.mapToGlobal((0, 0, 0))) - pos)
@@ -1621,6 +1634,9 @@ class PipetteCamModInterface(CameraModuleInterface):
         self.target.setZValue(5000)
         win.addItem(self.target)
         self.target.setVisible(False)
+
+        self.tipDetectionOverlay = TipDetectionOverlayDisplay(win, dev.logger)
+        dev.sigTipDetected.connect(self.tipDetectionOverlay.show)
 
         # decide how / whether to add a label for the target
         basename = dev.name().rstrip('0123456789')
