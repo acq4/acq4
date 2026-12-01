@@ -105,6 +105,10 @@ class ResnetPipetteTracker(PipetteTracker):
 
         # measure image pixel offset and z error to pipette tip
         xyOffset, zErr, confidence = self.estimateOffset(img, pipetteAngle, pxSize)
+        try:
+            self.pipette.showTipDetection(frame, self.result)
+        except Exception:
+            logger.exception("Could not show the tip detection overlay")
 
         # map pixel offsets back to physical coordinates
         tipPos = frame.mapFromFrameToGlobal(pg.Vector(xyOffset))
