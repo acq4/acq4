@@ -127,7 +127,7 @@ def test_index_file_leaves_the_callers_info_alone(root):
 
 
 def _parentEntry(parent, name):
-    return (parent._readIndex(unmanagedOk=True) or {}).get(name, {})
+    return parent.dotIndex.info(name)
 
 
 def test_renaming_a_dir_does_not_mint_a_second_uuid(root):
