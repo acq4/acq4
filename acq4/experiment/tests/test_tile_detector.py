@@ -422,7 +422,7 @@ def test_detection_is_asked_for_every_cell_it_found(monkeypatch):
 
     monkeypatch.setattr(object_detection, "detect_neurons", fakeDetectNeurons)
     tile_detector._detect(
-        ["frame"],
+        _frames(),
         xy_scale=0.5e-6,
         z_scale=1e-6,
         models={"segmenter": None},
@@ -431,6 +431,29 @@ def test_detection_is_asked_for_every_cell_it_found(monkeypatch):
     )
 
     assert calls[0]["n"] is None
+
+
+def test_detection_drops_what_the_tracker_could_not_cut_a_reference_for(monkeypatch):
+    pytest.importorskip(
+        "acq4_automation",
+        reason="needs acq4_automation's real object_detection module to monkeypatch",
+    )
+    from acq4_automation import object_detection
+    from acq4_automation.feature_tracking import CameraCellTracker
+
+    frames = _wideFrames()
+    transform = tile_detector._stack_transform(frames, STEP_Z)
+    inside = (transform.map((100, 80, 15)), 0.8, 1.5e-16, DETECTED_AREA)
+    # Past detect_neurons' own 10 um trim, inside the tracker's lateral margin.
+    edge = (transform.map((45, 80, 15)), 0.9, 1.5e-16, DETECTED_AREA)
+    assert 45 * STACK_PIXEL < CameraCellTracker._ROI_MARGIN[0]
+    monkeypatch.setattr(object_detection, "detect_neurons", lambda stack, **kw: [edge, inside])
+
+    out = tile_detector._detect(
+        frames, xy_scale=STACK_PIXEL, z_scale=STEP_Z, models={}, min_volume_m3=0.0
+    )
+
+    assert out == [inside]
 
 
 def test_step_z_reaches_acquisition_and_detection(monkeypatch):
@@ -923,3 +946,35 @@ def test_a_cell_too_close_to_the_stack_edge_is_left_unseeded(sliceDir):
     cell._tracker = "half-built"
     assert not tile_detector.seed_tracker_from_tile(cell, "camera")
     assert cell._tracker is None
+
+
+# -- detections the tracker could not cut a reference for ------------------
+
+
+def _wideFrames(n=30, size=(200, 160)):
+    frames = _frames(n)
+    return [Frame(np.zeros(size), f.info()) for f in frames]
+
+
+@pytest.mark.parametrize(
+    "index, kept",
+    [
+        ((100, 80, 15), True),
+        ((63, 63, 5), True),  # exactly the margin: 20 um / 0.32 um = 62.5 px, 10 um / 2 um = 5 planes
+        ((136, 96, 24), True),
+        ((62, 80, 15), False),  # low x
+        ((137, 80, 15), False),  # high x
+        ((100, 62, 15), False),  # low y
+        ((100, 97, 15), False),  # high y
+        ((100, 80, 4), False),  # low z
+        ((100, 80, 25), False),  # high z
+    ],
+)
+def test_detections_inside_the_trackers_margin_of_an_edge_are_dropped(index, kept):
+    frames = _wideFrames()
+    position = tile_detector._stack_transform(frames, STEP_Z).map(index)
+    results = [(position, 0.8, 1.5e-16, DETECTED_AREA)]
+
+    out = tile_detector._within_margin(frames, STEP_Z, results, (20e-6, 20e-6, 10e-6))
+
+    assert out == (results if kept else [])

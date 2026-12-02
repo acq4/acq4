@@ -7,6 +7,7 @@ import os
 import time
 from typing import Callable
 
+import numpy as np
 from coorx import AffineTransform, SRT3DTransform
 
 from acq4.experiment.survey_record import (
@@ -370,9 +371,10 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
     repository, and a top-level import would stop every test under
     acq4/experiment from collecting where it is absent.
     """
+    from acq4_automation.feature_tracking import CameraCellTracker
     from acq4_automation.object_detection import detect_neurons
 
-    return detect_neurons(
+    results = detect_neurons(
         stack,
         xy_scale=xy_scale,
         z_scale=z_scale,
@@ -382,6 +384,28 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
         save_prefix=save_prefix,
         **models,
     )
+    # detect_neurons trims 10 um from every face; the tracker's reference cube
+    # needs more laterally.
+    return _within_margin(stack, z_scale, results, CameraCellTracker._ROI_MARGIN)
+
+
+def _within_margin(stack, z_scale, results, margin) -> list:
+    """The detections at least `margin` (x, y, z in metres) inside every face of `stack`."""
+    transform = _stack_transform(stack, z_scale)
+    reach = np.asarray(margin) / np.abs(transform.scale)
+    last = np.array([*stack[0].data().shape, len(stack)]) - 1
+    kept = []
+    for result in results:
+        index = np.asarray(transform.inverse.map(np.asarray(result[0], dtype=float)))
+        if np.all(index >= reach) and np.all(index <= last - reach):
+            kept.append(result)
+    if len(kept) < len(results):
+        logger.info(
+            "Dropped %d of %d detections too close to the stack edge to track",
+            len(results) - len(kept),
+            len(results),
+        )
+    return kept
 
 
 def _health_models(manager) -> dict:
