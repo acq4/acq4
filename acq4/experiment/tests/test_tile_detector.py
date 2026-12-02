@@ -847,3 +847,79 @@ def test_a_stack_that_landed_but_could_not_be_indexed_keeps_its_prefix_but_has_n
     assert result.header["detection_prefix"] == rig.prefixes[0]
     assert result.header["tile_id"] is None
     assert "could not index it" in caplog.text
+
+
+# -- seeding a tracker from the saved tile ---------------------------------
+
+
+def _savedTile(sliceDir, shape=(3, 4, 5), transform=True):
+    """A real tile stack on disk, saved (z, y, x) and indexed like the detector's; returns its prefix."""
+    from MetaArray import MetaArray
+
+    tiles = sliceDir.getDir("tiles", create=True)
+    data = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape)
+    MetaArray(data).write(os.path.join(tiles.name(), "tile_a.ma"))
+    info = {}
+    if transform:
+        info["transform"] = tile_detector._stack_transform(_frames(shape[0]), STEP_Z)
+    tiles.indexFile("tile_a.ma", info=info)
+    return os.path.join(tiles.name(), "tile_a"), data
+
+
+def _surveyCell(prefix):
+    cell = FakeCell((0.0, 0.0, 0.0))
+    cell.detection_prefix = prefix
+    return cell
+
+
+def test_a_tracker_is_seeded_from_the_saved_tile_stack(sliceDir):
+    prefix, data = _savedTile(sliceDir)
+    cell = _surveyCell(prefix)
+
+    assert tile_detector.seed_tracker_from_tile(cell, "camera", use_cellpose=True, segmenter="m")
+
+    assert cell.trackerUseCellpose is True
+    assert cell.trackerKwargs == {"segmenter": "m"}
+    frames = cell.trackerStack
+    assert len(frames) == data.shape[0]
+    for i, frame in enumerate(frames):
+        # Frame data is (x, y); the file is (z, y, x).
+        np.testing.assert_array_equal(frame.data(), data[i].T)
+        np.testing.assert_allclose(
+            frame.globalTransform().map((2, 3, 0)),
+            (
+                STACK_OFFSET[0] + 2 * STACK_PIXEL,
+                STACK_OFFSET[1] + 3 * STACK_PIXEL,
+                STACK_OFFSET[2] + i * STEP_Z,
+            ),
+        )
+
+
+def test_a_cell_with_no_saved_stack_is_not_seeded():
+    cell = _surveyCell(None)
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell.trackerInits == 0
+
+
+def test_a_cell_that_already_has_a_tracker_is_not_reseeded(sliceDir):
+    prefix, _ = _savedTile(sliceDir)
+    cell = _surveyCell(prefix)
+    cell.isInitialized = True
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell.trackerInits == 0
+
+
+def test_a_saved_stack_with_no_transform_is_not_used(sliceDir):
+    prefix, _ = _savedTile(sliceDir, transform=False)
+    cell = _surveyCell(prefix)
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell.trackerInits == 0
+
+
+def test_a_cell_too_close_to_the_stack_edge_is_left_unseeded(sliceDir):
+    prefix, _ = _savedTile(sliceDir)
+    cell = _surveyCell(prefix)
+    cell.trackerFails = True
+    cell._tracker = "half-built"
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell._tracker is None

@@ -16,6 +16,7 @@ from acq4.experiment.survey_record import (
     tileSaveTarget,
 )
 from acq4.logging_config import get_logger
+from acq4.util.geometry import load_transform
 from acq4.util.task import check_stop, synch
 
 logger = get_logger(__name__)
@@ -276,6 +277,57 @@ def _index_tile_files(tile_dir, base_name, center, transform) -> tuple[bool, str
                 exc_info=True,
             )
     return stack_landed, tile_id
+
+
+def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> bool:
+    """Build `cell`'s tracker reference from the saved survey stack it was detected in.
+
+    Returns whether a tracker was built. False, leaving the cell with no tracker,
+    for a cell that records no saved stack or sits too close to the stack's edge
+    to cut; False also for a cell that already has a tracker.
+    """
+    prefix = getattr(cell, "detection_prefix", None)
+    if prefix is None or getattr(cell, "isInitialized", False):
+        return False
+    frames = _saved_tile_frames(prefix)
+    if frames is None:
+        return False
+    try:
+        cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
+    except ValueError:
+        logger.warning(
+            "Could not cut a tracker reference for %r from the survey stack %r",
+            cell,
+            prefix,
+            exc_info=True,
+        )
+        # initializeTrackerFromStack assigns the tracker before cutting its reference.
+        cell._tracker = None
+        return False
+    return True
+
+
+def _saved_tile_frames(prefix) -> list | None:
+    """The tile stack saved under `prefix` as one Frame per plane, or None if its
+    index entry records no transform."""
+    from acq4.util.DataManager import getFileHandle
+    from acq4.util.imaging.frame import Frame
+
+    handle = getFileHandle(f"{prefix}{_TILE_STACK_SUFFIX}")
+    # deepcopy: coorx rejects the ProtectedList values info() hands out.
+    state = handle.info().deepcopy().get("transform")
+    if state is None:
+        logger.warning("The survey stack %r records no transform", handle.name())
+        return None
+    transform = load_transform(state).as_affine()
+    step = transform.matrix[:, 2]
+    frames = []
+    # Saved as (z, y, x); a Frame's data is (x, y).
+    for i, plane in enumerate(handle.read().asarray()):
+        planeTransform = transform.copy()
+        planeTransform.offset = transform.offset + i * step
+        frames.append(Frame(plane.T, {"transform": planeTransform}))
+    return frames
 
 
 def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:
