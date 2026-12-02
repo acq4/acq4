@@ -422,7 +422,7 @@ def test_detection_is_asked_for_every_cell_it_found(monkeypatch):
 
     monkeypatch.setattr(object_detection, "detect_neurons", fakeDetectNeurons)
     tile_detector._detect(
-        ["frame"],
+        _frames(),
         xy_scale=0.5e-6,
         z_scale=1e-6,
         models={"segmenter": None},
@@ -431,6 +431,29 @@ def test_detection_is_asked_for_every_cell_it_found(monkeypatch):
     )
 
     assert calls[0]["n"] is None
+
+
+def test_detection_drops_what_the_tracker_could_not_cut_a_reference_for(monkeypatch):
+    pytest.importorskip(
+        "acq4_automation",
+        reason="needs acq4_automation's real object_detection module to monkeypatch",
+    )
+    from acq4_automation import object_detection
+    from acq4_automation.feature_tracking import CameraCellTracker
+
+    frames = _wideFrames()
+    transform = tile_detector._stack_transform(frames, STEP_Z)
+    inside = (transform.map((100, 80, 15)), 0.8, 1.5e-16, DETECTED_AREA)
+    # Past detect_neurons' own 10 um trim, inside the tracker's lateral margin.
+    edge = (transform.map((45, 80, 15)), 0.9, 1.5e-16, DETECTED_AREA)
+    assert 45 * STACK_PIXEL < CameraCellTracker._ROI_MARGIN[0]
+    monkeypatch.setattr(object_detection, "detect_neurons", lambda stack, **kw: [edge, inside])
+
+    out = tile_detector._detect(
+        frames, xy_scale=STACK_PIXEL, z_scale=STEP_Z, models={}, min_volume_m3=0.0
+    )
+
+    assert out == [inside]
 
 
 def test_step_z_reaches_acquisition_and_detection(monkeypatch):
@@ -847,3 +870,111 @@ def test_a_stack_that_landed_but_could_not_be_indexed_keeps_its_prefix_but_has_n
     assert result.header["detection_prefix"] == rig.prefixes[0]
     assert result.header["tile_id"] is None
     assert "could not index it" in caplog.text
+
+
+# -- seeding a tracker from the saved tile ---------------------------------
+
+
+def _savedTile(sliceDir, shape=(3, 4, 5), transform=True):
+    """A real tile stack on disk, saved (z, y, x) and indexed like the detector's; returns its prefix."""
+    from MetaArray import MetaArray
+
+    tiles = sliceDir.getDir("tiles", create=True)
+    data = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape)
+    MetaArray(data).write(os.path.join(tiles.name(), "tile_a.ma"))
+    info = {}
+    if transform:
+        info["transform"] = tile_detector._stack_transform(_frames(shape[0]), STEP_Z)
+    tiles.indexFile("tile_a.ma", info=info)
+    return os.path.join(tiles.name(), "tile_a"), data
+
+
+def _surveyCell(prefix):
+    cell = FakeCell((0.0, 0.0, 0.0))
+    cell.detection_prefix = prefix
+    return cell
+
+
+def test_a_tracker_is_seeded_from_the_saved_tile_stack(sliceDir):
+    prefix, data = _savedTile(sliceDir)
+    cell = _surveyCell(prefix)
+
+    assert tile_detector.seed_tracker_from_tile(cell, "camera", use_cellpose=True, segmenter="m")
+
+    assert cell.trackerUseCellpose is True
+    assert cell.trackerKwargs == {"segmenter": "m"}
+    frames = cell.trackerStack
+    assert len(frames) == data.shape[0]
+    for i, frame in enumerate(frames):
+        # Frame data is (x, y); the file is (z, y, x).
+        np.testing.assert_array_equal(frame.data(), data[i].T)
+        np.testing.assert_allclose(
+            frame.globalTransform().map((2, 3, 0)),
+            (
+                STACK_OFFSET[0] + 2 * STACK_PIXEL,
+                STACK_OFFSET[1] + 3 * STACK_PIXEL,
+                STACK_OFFSET[2] + i * STEP_Z,
+            ),
+        )
+
+
+def test_a_cell_with_no_saved_stack_is_not_seeded():
+    cell = _surveyCell(None)
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell.trackerInits == 0
+
+
+def test_a_cell_that_already_has_a_tracker_is_not_reseeded(sliceDir):
+    prefix, _ = _savedTile(sliceDir)
+    cell = _surveyCell(prefix)
+    cell.isInitialized = True
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell.trackerInits == 0
+
+
+def test_a_saved_stack_with_no_transform_is_not_used(sliceDir):
+    prefix, _ = _savedTile(sliceDir, transform=False)
+    cell = _surveyCell(prefix)
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell.trackerInits == 0
+
+
+def test_a_cell_too_close_to_the_stack_edge_is_left_unseeded(sliceDir):
+    prefix, _ = _savedTile(sliceDir)
+    cell = _surveyCell(prefix)
+    cell.trackerFails = True
+    cell._tracker = "half-built"
+    assert not tile_detector.seed_tracker_from_tile(cell, "camera")
+    assert cell._tracker is None
+
+
+# -- detections the tracker could not cut a reference for ------------------
+
+
+def _wideFrames(n=30, size=(200, 160)):
+    frames = _frames(n)
+    return [Frame(np.zeros(size), f.info()) for f in frames]
+
+
+@pytest.mark.parametrize(
+    "index, kept",
+    [
+        ((100, 80, 15), True),
+        ((63, 63, 5), True),  # exactly the margin: 20 um / 0.32 um = 62.5 px, 10 um / 2 um = 5 planes
+        ((136, 96, 24), True),
+        ((62, 80, 15), False),  # low x
+        ((137, 80, 15), False),  # high x
+        ((100, 62, 15), False),  # low y
+        ((100, 97, 15), False),  # high y
+        ((100, 80, 4), False),  # low z
+        ((100, 80, 25), False),  # high z
+    ],
+)
+def test_detections_inside_the_trackers_margin_of_an_edge_are_dropped(index, kept):
+    frames = _wideFrames()
+    position = tile_detector._stack_transform(frames, STEP_Z).map(index)
+    results = [(position, 0.8, 1.5e-16, DETECTED_AREA)]
+
+    out = tile_detector._within_margin(frames, STEP_Z, results, (20e-6, 20e-6, 10e-6))
+
+    assert out == (results if kept else [])

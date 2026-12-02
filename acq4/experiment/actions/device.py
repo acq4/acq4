@@ -22,6 +22,7 @@ from acq4.util.model_config import segmenter_path
 from acq4.util.task import Stopped, check_stop, run_in_gui_thread, sleep
 
 from ..exceptions import OrchestrationError
+from ..tile_detector import seed_tracker_from_tile
 
 # Retained trace length per sweep. More than a plot's pixel width, and small
 # enough that a 20-sweep sequence costs the pane well under a megabyte per cell
@@ -464,23 +465,17 @@ def snap(ctx, name: str = "image") -> None:
 
 
 def verify_cell(ctx) -> None:
-    """Check the cell is still findable where its tracker expects it, seeding
-    that tracker's reference on the first pass.
+    """Check the cell is still findable where its tracker expects it.
 
-    Cell.initializeTracker has two branches: a cell with no tracker yet gets one
-    built and its reference verified, and a cell that already carries one --
-    which every cell found by a tile scan does -- is re-found against that
-    reference instead. Either way a cell the tracker cannot find goes to the
-    tissue_moved hook, and the tracker's cropped object stack is retained as
-    this action's Area 5 details.
+    A cell with no tracker gets one seeded from the survey stack it was detected
+    in, then is re-found in a fresh acquisition, so tissue that moved since the
+    survey is followed. A cell with no saved survey stack takes its reference
+    from that fresh acquisition instead. A cell the tracker cannot find goes to
+    the tissue_moved hook. The tracker's reference cube is attached as this
+    action's details.
 
-    The tracker acquires its own z-stack at the cell, under whatever imaging
-    preset is loaded when this runs, so run it under the same imaging the
-    approach will track the cell in: a reference taken under fluorescence is no
-    use for following that cell in brightfield.
-
-    That acquisition moves the imager itself, so no prior focus is needed -- but
-    it does want the pipette parked clear of the light path.
+    Acquires under whatever imaging preset is loaded, and moves the imager
+    itself; the pipette should be parked clear of the light path.
     """
     with ctx.log_action("Verify Cell") as action_entry:
         imager = ctx.pipette.imagingDevice()
@@ -498,13 +493,14 @@ def verify_cell(ctx) -> None:
         action_entry.set_status("checking the cell against its tracker reference")
         try:
             area = getattr(ctx.cell, "area", None)
-            ctx.cell.initializeTracker(
-                imager,
+            tracker_kwargs = dict(
                 use_cellpose=True,
                 deformation_tolerance=DEFORMATION_TOLERANCE,
                 segmenter=segmenter_path(),
                 **({} if area is None else {"cell_area_m2": area}),
             )
+            seed_tracker_from_tile(ctx.cell, imager, **tracker_kwargs)
+            ctx.cell.initializeTracker(imager, **tracker_kwargs)
         except CellTrackingLost as exc:
             # The tracker could not re-find this cell against its own reference
             # stacks, so the stacks are useless for tracking: the cell has

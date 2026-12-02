@@ -615,6 +615,27 @@ def test_verify_cell_initializes_the_tracker(ctx, pip):
     assert names == ["Verify Cell"]
 
 
+def test_verify_cell_seeds_the_tracker_from_the_survey_before_re_finding(ctx, pip, monkeypatch):
+    pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
+    import acq4.experiment.actions.device as device
+
+    order = []
+    monkeypatch.setattr(
+        device,
+        "seed_tracker_from_tile",
+        lambda cell, imager, **kwargs: order.append(("seed", cell, imager, kwargs)),
+    )
+    real = ctx.cell.initializeTracker
+    ctx.cell.initializeTracker = lambda imager, **kwargs: (order.append(("init",)), real(imager, **kwargs))
+
+    verify_cell(ctx)
+
+    assert [o[0] for o in order] == ["seed", "init"]
+    assert order[0][1:3] == (ctx.cell, pip.imager)
+    # The seeded tracker is built with the settings the re-find would have used.
+    assert order[0][3] == {"use_cellpose": True, **ctx.cell.tracker_kwargs[0]}
+
+
 def test_verify_cell_forwards_the_detected_cross_section_to_the_tracker(ctx):
     pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
     ctx.cell.area = 8.4e-11
