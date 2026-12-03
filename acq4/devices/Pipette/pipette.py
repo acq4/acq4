@@ -148,8 +148,8 @@ class Pipette(Device, OptomechDevice):
 
         * **checkpoint** (str): Path to a Neuron_Detection pipette checkpoint, e.g. a tip_bench
           ``best.pt``. Required when this block is present.
-        * **modelType** (str, optional): ``unet_mobilenetv4_boxes`` (pd4, the default), ``x1`` or
-          ``x1_outline``. These need the neuron-detection package installed in acq4's
+        * **modelType** (str, optional): ``unet_mobilenetv4_boxes`` (pd4, the default), ``x1``,
+          ``x1_outline`` or ``x1_focus``. These need the neuron-detection package installed in acq4's
           environment; X1 needs a version that ships ``tip_bench``.
         * **showMasks** (bool, optional): Briefly overlay each tracker detection's masks, tip
           box and tip on the Camera window, fading out over about 10 s. Default True. A
