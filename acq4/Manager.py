@@ -127,6 +127,8 @@ class Manager(Qt.QObject):
 
             Qt.QObject.__init__(self)
             atexit.register(self.quit)
+            # Shut down devices before Qt's event loop exits, including on last-window close.
+            Qt.QApplication.instance().aboutToQuit.connect(self.quit)
             self.interfaceDir = InterfaceDirectory()
 
             # Import all built-in module classes
@@ -826,7 +828,7 @@ class Manager(Qt.QObject):
         """
         # start a new log file in the new directory
         # also migrates any temporary log messages to the new file
-        set_log_file(d["log.json"].name())
+        set_log_file(os.path.join(d.name(), "log.json"))
 
         self.sigLogDirChanged.emit(d)
 
