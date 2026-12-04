@@ -24,8 +24,17 @@ TOML_PARSER_PACKAGE="tomli"
 INSTALLER_ENV_NAME="_acq4_installer"
 MIN_CONDA_VERSION="4.14.0"
 MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh"
-MINICONDA_PREFIX="${HOME}/miniconda3"
+# A dedicated prefix, so the fallback install never collides with an existing (possibly too old)
+# Miniconda in its default folder. Keep in sync with MINICONDA_PREFIX in install_windows.bat.
+MINICONDA_PREFIX="${HOME}/acq4-miniconda3"
 DOWNLOADED_INSTALLER=""
+
+# Isolate the installer from the caller's Python/pip setup and from any .condarc channel config.
+# The full channel URL bypasses channel_alias; keep in sync with CONDA_CHANNEL_ARGS in installer.py.
+unset PYTHONHOME PYTHONPATH PIP_REQUIRE_VIRTUALENV
+export PYTHONNOUSERSITE=1
+export PYTHONUTF8=1
+CONDA_CHANNEL_ARGS=(--override-channels -c https://conda.anaconda.org/conda-forge)
 
 log() {
     >&2 echo "[acq4-installer] $*"
@@ -43,7 +52,8 @@ find_conda() {
         candidate_list+=("${path_candidate}")
     fi
 
-    candidate_list+=("${HOME}/miniconda3/bin/conda" \
+    candidate_list+=("${MINICONDA_PREFIX}/bin/conda" \
+                     "${HOME}/miniconda3/bin/conda" \
                      "${HOME}/anaconda3/bin/conda" \
                      "/opt/conda/bin/conda")
 
@@ -68,6 +78,10 @@ find_conda() {
                 if [[ -z "${fallback_path}" ]]; then
                     fallback_path="${candidate}"
                 fi
+                continue
+            fi
+            if [[ "$(printf '%s\n%s\n' "${MIN_CONDA_VERSION}" "${version}" | sort -V | head -n1)" != "${MIN_CONDA_VERSION}" ]]; then
+                log "Skipping conda at ${candidate}: version ${version} is older than the required ${MIN_CONDA_VERSION}"
                 continue
             fi
             if [[ -z "${best_version}" ]]; then
@@ -103,17 +117,11 @@ find_conda() {
         return 0
     fi
 
-    if (( ${#candidates[@]} > 0 )); then
-        log "Using conda at ${candidates[0]}"
-        echo "${candidates[0]}"
-        return 0
-    fi
-
     return 1
 }
 
 install_miniconda() {
-    log "Conda executable not found."
+    log "No usable conda (version ${MIN_CONDA_VERSION} or newer) found."
     read -rp "Download and install Miniconda to ${MINICONDA_PREFIX}? [y/N] " reply
     if [[ ! "${reply}" =~ ^[Yy]$ ]]; then
         log "Cannot proceed without conda. Exiting."
@@ -144,7 +152,7 @@ ensure_installer_env() {
     env_path="$(installer_env_path "${conda_exe}")"
     if [[ ! -d "${env_path}/conda-meta" ]]; then
         log "Creating installer environment..."
-        local create_cmd=("${conda_exe}" create -y -n "${INSTALLER_ENV_NAME}" "python=${PYTHON_VERSION}" pip)
+        local create_cmd=("${conda_exe}" create -y -n "${INSTALLER_ENV_NAME}" "${CONDA_CHANNEL_ARGS[@]}" "python=${PYTHON_VERSION}" pip)
         local create_cmd_str
         printf -v create_cmd_str '%q ' "${create_cmd[@]}"
         log "Running: ${create_cmd_str% }"
@@ -276,4 +284,7 @@ main() {
     return "${status}"
 }
 
-main "$@"
+# Run unless sourced (tests source this file to call its functions); piped via curl, BASH_SOURCE is empty.
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
