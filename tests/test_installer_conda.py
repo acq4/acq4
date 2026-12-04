@@ -19,7 +19,7 @@ def test_create_cmd_overrides_user_channels():
     cmd = installer.build_conda_create_cmd("conda", Path("/env"), "python=3.12")
     assert cmd[:3] == ["conda", "create", "-y"]
     assert "--override-channels" in cmd
-    assert cmd[cmd.index("-c") + 1] == "conda-forge"
+    assert cmd[cmd.index("-c") + 1] == "https://conda.anaconda.org/conda-forge"
     assert cmd[cmd.index("-p") + 1] == str(Path("/env"))
     assert cmd[-2:] == ["python=3.12", "pip"]
 
@@ -27,6 +27,7 @@ def test_create_cmd_overrides_user_channels():
 def test_install_cmd_overrides_user_channels():
     cmd = installer.build_conda_install_cmd("conda", Path("/env"), ["git"])
     assert "--override-channels" in cmd
+    assert cmd[cmd.index("-c") + 1] == "https://conda.anaconda.org/conda-forge"
     assert cmd[-1] == "git"
 
 

@@ -8,7 +8,8 @@ set "PYTHONPATH="
 set "PYTHONNOUSERSITE=1"
 set "PYTHONUTF8=1"
 set "PIP_REQUIRE_VIRTUALENV="
-set "CONDA_CHANNEL_ARGS=--override-channels -c conda-forge"
+rem Full channel URL bypasses channel_alias; keep in sync with CONDA_CHANNEL_ARGS in installer.py.
+set "CONDA_CHANNEL_ARGS=--override-channels -c https://conda.anaconda.org/conda-forge"
 
 echo ===============================================================================
 echo ACQ4 Windows Bootstrap Installer

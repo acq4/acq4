@@ -62,7 +62,9 @@ LINUX_BOOTSTRAP_URL = RAW_GITHUB_BASE + "tools/installer/install_linux.sh"
 WINDOWS_BOOTSTRAP_URL = RAW_GITHUB_BASE + "tools/installer/install_windows.bat"
 
 # Ignore the user's .condarc channels (private mirrors, defaults-channel terms-of-service prompts).
-CONDA_CHANNEL_ARGS = ["--override-channels", "-c", "conda-forge"]
+# A full URL, because a bare "conda-forge" still resolves through channel_alias/custom_channels.
+# Keep in sync with CONDA_CHANNEL_ARGS in install_windows.bat.
+CONDA_CHANNEL_ARGS = ["--override-channels", "-c", "https://conda.anaconda.org/conda-forge"]
 
 # Exit codes: the bootstrap scripts delete the installer environment only on EXIT_INSTALL_COMPLETE,
 # so anything short of a finished installation (failure, cancellation, wizard closed early) must
