@@ -1,6 +1,15 @@
 @echo off
 setlocal enabledelayedexpansion
 
+rem Isolate the installer from the caller's Python/pip setup and from any .condarc channel config
+rem (a default-channel terms-of-service prompt or private channel would otherwise break conda create).
+set "PYTHONHOME="
+set "PYTHONPATH="
+set "PYTHONNOUSERSITE=1"
+set "PYTHONUTF8=1"
+set "PIP_REQUIRE_VIRTUALENV="
+set "CONDA_CHANNEL_ARGS=--override-channels -c conda-forge"
+
 echo ===============================================================================
 echo ACQ4 Windows Bootstrap Installer
 echo ===============================================================================
@@ -112,8 +121,9 @@ if defined BEST_CONDA (
     echo.
 ) else (
     echo.
-    echo No conda installation found
+    echo No usable conda installation found
     echo.
+    set "CONDA_EXE="
 )
 
 set "BEST_CONDA="
@@ -134,7 +144,10 @@ for /f "tokens=2" %%V in ('cmd /d /c ""%ACQ4_CAND_PATH%" --version 2^>nul"') do 
 
 if defined CAND_VERSION (
     echo Found conda: %ACQ4_CAND_PATH% ^(version %CAND_VERSION%^)
-    if not defined BEST_VERSION (
+    call :compare_versions "%CAND_VERSION%" "%MIN_CONDA_VERSION%"
+    if "!ACQ4_VER_CMP!"=="2" (
+        echo   Skipping: older than the required %MIN_CONDA_VERSION%
+    ) else if not defined BEST_VERSION (
         set "BEST_VERSION=%CAND_VERSION%"
         set "BEST_CONDA=%ACQ4_CAND_PATH%"
     ) else (
@@ -231,9 +244,9 @@ if defined ENV_EXISTS (
 ) else (
     echo Installer environment "%INSTALLER_ENV_NAME%" does not exist, creating it now...
     set "PYTHON_SPEC=python=%PYTHON_VERSION%"
-    echo Running: "%CONDA_EXE%" create -y -n "%INSTALLER_ENV_NAME%" !PYTHON_SPEC!
+    echo Running: "%CONDA_EXE%" create -y -n "%INSTALLER_ENV_NAME%" %CONDA_CHANNEL_ARGS% !PYTHON_SPEC!
     echo.
-    call "%CONDA_EXE%" create -y -n "%INSTALLER_ENV_NAME%" !PYTHON_SPEC!
+    call "%CONDA_EXE%" create -y -n "%INSTALLER_ENV_NAME%" %CONDA_CHANNEL_ARGS% !PYTHON_SPEC!
     if errorlevel 1 (
         set "CREATE_STATUS=!ERRORLEVEL!"
         echo.
