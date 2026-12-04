@@ -28,7 +28,9 @@ set "PYTHON_VERSION=3.12"
 set "PY_PACKAGES=pyqt6 tomli pywin32"
 set "MIN_CONDA_VERSION=4.14.0"
 set "MINICONDA_URL=https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe"
-set "MINICONDA_PREFIX=%USERPROFILE%\Miniconda3"
+rem A dedicated prefix, so the fallback install never collides with an existing (possibly too old)
+rem Miniconda in its default folder. Keep in sync with MINICONDA_PREFIX in install_linux.sh.
+set "MINICONDA_PREFIX=%USERPROFILE%\acq4-miniconda3"
 echo Searching for conda installation...
 call :find_conda
 if not defined CONDA_EXE (
@@ -96,6 +98,7 @@ for %%P in (conda.exe conda.bat) do (
 
 rem Check most common conda installation locations
 for %%C in (
+    "%MINICONDA_PREFIX%\Scripts\conda.exe"
     "%USERPROFILE%\miniconda3\Scripts\conda.exe"
     "%USERPROFILE%\anaconda3\Scripts\conda.exe"
     "%LOCALAPPDATA%\miniconda3\Scripts\conda.exe"
@@ -148,6 +151,7 @@ if defined CAND_VERSION (
     call :compare_versions "%CAND_VERSION%" "%MIN_CONDA_VERSION%"
     if "!ACQ4_VER_CMP!"=="2" (
         echo   Skipping: older than the required %MIN_CONDA_VERSION%
+        set "ACQ4_REJECTED_CONDA=%ACQ4_CAND_PATH% (version %CAND_VERSION%)"
     ) else if not defined BEST_VERSION (
         set "BEST_VERSION=%CAND_VERSION%"
         set "BEST_CONDA=%ACQ4_CAND_PATH%"
@@ -178,7 +182,12 @@ goto :eof
 :install_miniconda
 echo.
 echo ===============================================================================
-echo Conda was not found on this system.
+if defined ACQ4_REJECTED_CONDA (
+    echo Found conda at !ACQ4_REJECTED_CONDA!, but ACQ4 needs %MIN_CONDA_VERSION% or newer.
+    echo A separate Miniconda will be installed for ACQ4; your existing conda is left untouched.
+) else (
+    echo Conda was not found on this system.
+)
 echo Downloading the Miniconda installer to set up Python environments for ACQ4...
 echo ===============================================================================
 echo.
@@ -191,9 +200,11 @@ echo ===========================================================================
 echo Starting the Conda installer.
 echo This is needed to set up the Python environments used by ACQ4.
 echo Please complete the installation wizard and then this script will continue.
+echo Keep the suggested install folder, %MINICONDA_PREFIX%, so this script can find it.
 echo ===============================================================================
 echo.
-"%TMP_INSTALLER%"
+rem NSIS requires /D= to be last and unquoted, even when the path contains spaces.
+"%TMP_INSTALLER%" /D=%MINICONDA_PREFIX%
 del "%TMP_INSTALLER%" >nul 2>&1
 
 rem Re-search for conda after installation
