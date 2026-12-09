@@ -288,11 +288,13 @@ class DependencyMetadata:
     """Central source of truth for dependency metadata.
 
     Combines DEPENDENCY_METADATA (UI metadata) with pyproject.toml (package lists).
-    Validates that both sources are synchronized.
+    The groups come from pyproject.toml alone: this script is always fetched from main but may
+    install a branch with other groups, which get generic UI metadata. The test suite checks
+    that main's two sources stay in step.
     """
 
     def __init__(self, repo_url: str, branch: str):
-        """Initialize by loading and validating pyproject.toml against DEPENDENCY_METADATA.
+        """Initialize by loading pyproject.toml.
 
         Parameters
         ----------
@@ -311,23 +313,6 @@ class DependencyMetadata:
         project = pyproject_data["project"]
         self._core_deps = list(project["dependencies"])
         optional_deps = project["optional-dependencies"]
-
-        # Validate groups match between pyproject.toml and DEPENDENCY_METADATA
-        metadata_groups = set(DEPENDENCY_METADATA.keys())
-        pyproject_groups = set(optional_deps.keys())
-
-        missing_in_metadata = pyproject_groups - metadata_groups
-        missing_in_pyproject = metadata_groups - pyproject_groups
-
-        if missing_in_metadata or missing_in_pyproject:
-            errors = []
-            if missing_in_metadata:
-                errors.append(f"Groups in pyproject.toml but missing from DEPENDENCY_METADATA: {sorted(missing_in_metadata)}")
-            if missing_in_pyproject:
-                errors.append(f"Groups in DEPENDENCY_METADATA but missing from pyproject.toml: {sorted(missing_in_pyproject)}")
-            raise InstallerError(
-                "Mismatch between pyproject.toml and DEPENDENCY_METADATA:\n" + "\n".join(errors)
-            )
 
         # Store package lists
         for group_key, packages in optional_deps.items():
