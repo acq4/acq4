@@ -23,7 +23,9 @@ if exist "%~f0" (
 set "DOWNLOADED_INSTALLER="
 set "RESULT=0"
 set "INSTALLER_URL=https://raw.githubusercontent.com/acq4/acq4/main/tools/installer/installer.py"
-set "INSTALLER_ENV_NAME=_acq4_installer"
+rem An installer-owned prefix, not a named env: names resolve through the envs_dirs and
+rem environments.txt that every conda on the machine shares, which can hold stale entries.
+set "INSTALLER_ENV_PREFIX=%LOCALAPPDATA%\acq4-installer-env"
 set "PYTHON_VERSION=3.12"
 set "PY_PACKAGES=pyqt6 tomli pywin32"
 set "MIN_CONDA_VERSION=4.14.0"
@@ -68,7 +70,7 @@ echo ===========================================================================
 echo Starting the ACQ4 installation script...
 echo ===============================================================================
 echo.
-call "%CONDA_EXE%" run -n "%INSTALLER_ENV_NAME%" python "%INSTALLER_SCRIPT%" %*
+call "%CONDA_EXE%" run -p "%INSTALLER_ENV_PREFIX%" python "%INSTALLER_SCRIPT%" %*
 set "RESULT=%ERRORLEVEL%"
 if "%RESULT%"=="0" call :remove_installer_env
 goto :cleanup_exit
@@ -241,24 +243,18 @@ exit /b 0
 :ensure_installer_env
 echo.
 echo Checking for installer environment...
-rem Check if the environment exists by querying conda
-set "ENV_EXISTS="
-set "ENV_CHECK_FILE=%TEMP%\acq4-env-check-%RANDOM%.txt"
-call "%CONDA_EXE%" env list > "%ENV_CHECK_FILE%" 2>&1
-findstr /C:"%INSTALLER_ENV_NAME%" "%ENV_CHECK_FILE%" >nul 2>&1
-if not errorlevel 1 (
-    set "ENV_EXISTS=1"
-)
-del "%ENV_CHECK_FILE%" >nul 2>&1
-
-if defined ENV_EXISTS (
-    echo Installer environment "%INSTALLER_ENV_NAME%" already exists, reusing it
+if exist "%INSTALLER_ENV_PREFIX%\conda-meta\history" (
+    echo Installer environment at "%INSTALLER_ENV_PREFIX%" already exists, reusing it
 ) else (
-    echo Installer environment "%INSTALLER_ENV_NAME%" does not exist, creating it now...
+    if exist "%INSTALLER_ENV_PREFIX%" (
+        echo Removing incomplete installer environment at "%INSTALLER_ENV_PREFIX%"
+        rmdir /s /q "%INSTALLER_ENV_PREFIX%"
+    )
+    echo Creating installer environment at "%INSTALLER_ENV_PREFIX%"...
     set "PYTHON_SPEC=python=%PYTHON_VERSION%"
-    echo Running: "%CONDA_EXE%" create -y -n "%INSTALLER_ENV_NAME%" %CONDA_CHANNEL_ARGS% !PYTHON_SPEC!
+    echo Running: "%CONDA_EXE%" create -y -p "%INSTALLER_ENV_PREFIX%" %CONDA_CHANNEL_ARGS% !PYTHON_SPEC!
     echo.
-    call "%CONDA_EXE%" create -y -n "%INSTALLER_ENV_NAME%" %CONDA_CHANNEL_ARGS% !PYTHON_SPEC!
+    call "%CONDA_EXE%" create -y -p "%INSTALLER_ENV_PREFIX%" %CONDA_CHANNEL_ARGS% !PYTHON_SPEC!
     if errorlevel 1 (
         set "CREATE_STATUS=!ERRORLEVEL!"
         echo.
@@ -271,18 +267,18 @@ if defined ENV_EXISTS (
 )
 
 echo Verifying Python is available in installer environment...
-call "%CONDA_EXE%" run -n "%INSTALLER_ENV_NAME%" python --version
+call "%CONDA_EXE%" run -p "%INSTALLER_ENV_PREFIX%" python --version
 if errorlevel 1 (
     echo.
-    echo ERROR: Python not found in installer environment "%INSTALLER_ENV_NAME%"
-    echo Try running: conda env remove -n "%INSTALLER_ENV_NAME%" and then re-run this script
+    echo ERROR: Python not found in installer environment at "%INSTALLER_ENV_PREFIX%"
+    echo Delete that folder and re-run this script
     exit /b 1
 )
 echo Python verified successfully
 
 echo Installing dependencies in installer environment...
-echo Running: "%CONDA_EXE%" run -n "%INSTALLER_ENV_NAME%" python -m pip install --upgrade %PY_PACKAGES%
-call "%CONDA_EXE%" run -n "%INSTALLER_ENV_NAME%" python -m pip install --upgrade %PY_PACKAGES% --index-url=https://pypi.org/simple/
+echo Running: "%CONDA_EXE%" run -p "%INSTALLER_ENV_PREFIX%" python -m pip install --upgrade %PY_PACKAGES%
+call "%CONDA_EXE%" run -p "%INSTALLER_ENV_PREFIX%" python -m pip install --upgrade %PY_PACKAGES% --index-url=https://pypi.org/simple/
 if errorlevel 1 (
     echo ERROR: Failed to install dependencies in installer environment
     exit /b 1
@@ -324,11 +320,11 @@ goto :eof
 rem Remove the installer environment, whether this run created it or reused a pre-existing one.
 rem Cleanup failure is reported but does not fail the run; ACQ4 is already installed by this point.
 echo.
-echo Removing installer environment "%INSTALLER_ENV_NAME%"...
-call "%CONDA_EXE%" env remove -y -n "%INSTALLER_ENV_NAME%"
+echo Removing installer environment at "%INSTALLER_ENV_PREFIX%"...
+call "%CONDA_EXE%" env remove -y -p "%INSTALLER_ENV_PREFIX%"
 if errorlevel 1 (
-    echo WARNING: Could not remove installer environment. Remove it manually with:
-    echo     "%CONDA_EXE%" env remove -n "%INSTALLER_ENV_NAME%"
+    echo WARNING: Could not remove installer environment. Delete this folder manually:
+    echo     "%INSTALLER_ENV_PREFIX%"
 )
 goto :eof
 

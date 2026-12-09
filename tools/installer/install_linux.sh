@@ -21,7 +21,9 @@ INSTALLER_URL="https://raw.githubusercontent.com/acq4/acq4/main/tools/installer/
 PYTHON_VERSION="3.12"
 QT_PACKAGE="pyqt6"
 TOML_PARSER_PACKAGE="tomli"
-INSTALLER_ENV_NAME="_acq4_installer"
+# An installer-owned prefix, not a named env: names resolve through the envs_dirs and
+# environments.txt that every conda on the machine shares, which can hold stale entries.
+INSTALLER_ENV_PREFIX="${XDG_CACHE_HOME:-${HOME}/.cache}/acq4-installer-env"
 MIN_CONDA_VERSION="4.14.0"
 MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh"
 # A dedicated prefix, so the fallback install never collides with an existing (possibly too old)
@@ -139,20 +141,16 @@ install_miniconda() {
     echo "${MINICONDA_PREFIX}/bin/conda"
 }
 
-installer_env_path() {
-    local conda_exe="$1"
-    local base_path
-    base_path="$("${conda_exe}" info --base)"
-    printf "%s/envs/%s" "${base_path}" "${INSTALLER_ENV_NAME}"
-}
-
 ensure_installer_env() {
     local conda_exe="$1"
-    local env_path
-    env_path="$(installer_env_path "${conda_exe}")"
-    if [[ ! -d "${env_path}/conda-meta" ]]; then
+    if [[ ! -f "${INSTALLER_ENV_PREFIX}/conda-meta/history" ]]; then
+        if [[ -e "${INSTALLER_ENV_PREFIX}" ]]; then
+            log "Removing incomplete installer environment at ${INSTALLER_ENV_PREFIX}"
+            rm -rf -- "${INSTALLER_ENV_PREFIX}"
+        fi
+        mkdir -p -- "$(dirname -- "${INSTALLER_ENV_PREFIX}")"
         log "Creating installer environment..."
-        local create_cmd=("${conda_exe}" create -y -n "${INSTALLER_ENV_NAME}" "${CONDA_CHANNEL_ARGS[@]}" "python=${PYTHON_VERSION}" pip)
+        local create_cmd=("${conda_exe}" create -y -p "${INSTALLER_ENV_PREFIX}" "${CONDA_CHANNEL_ARGS[@]}" "python=${PYTHON_VERSION}" pip)
         local create_cmd_str
         printf -v create_cmd_str '%q ' "${create_cmd[@]}"
         log "Running: ${create_cmd_str% }"
@@ -174,15 +172,15 @@ ensure_installer_env() {
     fi
 
     log "Verifying Python is available in installer environment..."
-    if ! "${conda_exe}" run -n "${INSTALLER_ENV_NAME}" python --version >/dev/null 2>&1; then
-        log "ERROR: Python not found in installer environment '${INSTALLER_ENV_NAME}'"
-        log "Try running: conda env remove -n '${INSTALLER_ENV_NAME}' and then re-run this script"
+    if ! "${conda_exe}" run -p "${INSTALLER_ENV_PREFIX}" python --version >/dev/null 2>&1; then
+        log "ERROR: Python not found in installer environment at ${INSTALLER_ENV_PREFIX}"
+        log "Delete that folder and re-run this script"
         exit 1
     fi
     log "Python verified successfully"
 
     log "Installing dependencies in installer environment..."
-    "${conda_exe}" run -n "${INSTALLER_ENV_NAME}" python -m pip install --quiet --upgrade \
+    "${conda_exe}" run -p "${INSTALLER_ENV_PREFIX}" python -m pip install --quiet --upgrade \
         "${QT_PACKAGE}" "${TOML_PARSER_PACKAGE}" --index-url=https://pypi.org/simple/
     log "Dependencies installed successfully"
 }
@@ -245,7 +243,7 @@ run_installer() {
     local conda_exe="$1"
     local installer_script="$2"
     shift 2
-    "${conda_exe}" run -n "${INSTALLER_ENV_NAME}" python "${installer_script}" "$@"
+    "${conda_exe}" run -p "${INSTALLER_ENV_PREFIX}" python "${installer_script}" "$@"
 }
 
 cleanup_installer() {
@@ -258,10 +256,10 @@ cleanup_installer() {
 # Cleanup failure is reported but does not fail the run; ACQ4 is already installed by this point.
 remove_installer_env() {
     local conda_exe="$1"
-    log "Removing installer environment '${INSTALLER_ENV_NAME}'..."
-    if ! "${conda_exe}" env remove -y -n "${INSTALLER_ENV_NAME}"; then
-        log "Warning: could not remove installer environment. Remove it manually with:"
-        log "    ${conda_exe} env remove -n ${INSTALLER_ENV_NAME}"
+    log "Removing installer environment at ${INSTALLER_ENV_PREFIX}..."
+    if ! "${conda_exe}" env remove -y -p "${INSTALLER_ENV_PREFIX}"; then
+        log "Warning: could not remove installer environment. Delete this folder manually:"
+        log "    ${INSTALLER_ENV_PREFIX}"
     fi
 }
 
