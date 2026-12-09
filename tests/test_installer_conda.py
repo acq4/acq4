@@ -31,6 +31,25 @@ def test_install_cmd_overrides_user_channels():
     assert cmd[-1] == "git"
 
 
+def test_dependency_metadata_accepts_groups_unknown_to_installer(tmp_path):
+    # installer.py always comes from main, but may install a branch whose pyproject has other groups.
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\ndependencies = ["numpy"]\n'
+        '[project.optional-dependencies]\nnidaq = ["PyDAQmx"]\nmcp = ["mcp"]\n'
+    )
+    meta = installer.DependencyMetadata(str(tmp_path), "mini-rig")
+    assert meta.all_groups() == ["nidaq", "mcp"]
+    assert meta.group_packages("mcp") == ["mcp"]
+    assert meta.group_title("mcp") == "Mcp"
+    assert meta.group_default("mcp") is False
+    assert meta.group_title("nidaq") == installer.DEPENDENCY_METADATA["nidaq"]["title"]
+
+
+def test_dependency_metadata_matches_this_repos_pyproject():
+    meta = installer.DependencyMetadata(str(Path(__file__).parents[1]), "main")
+    assert set(meta.all_groups()) == set(installer.DEPENDENCY_METADATA)
+
+
 def test_subprocess_env_drops_foreign_python_settings(monkeypatch):
     monkeypatch.setenv("PYTHONHOME", "C:\\other\\conda")
     monkeypatch.setenv("PYTHONPATH", "C:\\other\\site")
