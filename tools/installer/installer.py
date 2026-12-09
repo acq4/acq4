@@ -61,6 +61,11 @@ DEFAULT_CONDA_PACKAGES = ["pip", "git"]
 LINUX_BOOTSTRAP_URL = RAW_GITHUB_BASE + "tools/installer/install_linux.sh"
 WINDOWS_BOOTSTRAP_URL = RAW_GITHUB_BASE + "tools/installer/install_windows.bat"
 
+# Ignore the user's .condarc channels (private mirrors, defaults-channel terms-of-service prompts).
+# A full URL, because a bare "conda-forge" still resolves through channel_alias/custom_channels.
+# Keep in sync with CONDA_CHANNEL_ARGS in install_windows.bat.
+CONDA_CHANNEL_ARGS = ["--override-channels", "-c", "https://conda.anaconda.org/conda-forge"]
+
 # Exit codes: the bootstrap scripts delete the installer environment only on EXIT_INSTALL_COMPLETE,
 # so anything short of a finished installation (failure, cancellation, wizard closed early) must
 # report EXIT_INSTALL_INCOMPLETE to keep that environment available for another attempt.
@@ -1108,11 +1113,12 @@ class GitPage(QtWidgets.QWizardPage):
 
         def install_git():
             process = subprocess.Popen(
-                [conda_exe, "install", "-y", "git"],
+                build_conda_install_cmd(conda_exe, Path(conda_prefix), ["git"]) if conda_prefix
+                else [conda_exe, "install", "-y", *CONDA_CHANNEL_ARGS, "git"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                env=os.environ,
+                env=conda_subprocess_env(),
                 cwd=conda_prefix or None,
             )
             assert process.stdout is not None
@@ -2801,6 +2807,24 @@ def ensure_directory_empty(target: Path) -> None:
     target.mkdir(parents=True, exist_ok=False)
 
 
+def conda_subprocess_env() -> Dict[str, str]:
+    """Return os.environ minus Python settings from other installs that would leak into the new env."""
+    env = os.environ.copy()
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def build_conda_create_cmd(conda_exe: str, env_dir: Path, python_pkg: str) -> List[str]:
+    return [conda_exe, "create", "-y", *CONDA_CHANNEL_ARGS, "-p", str(env_dir), python_pkg, "pip"]
+
+
+def build_conda_install_cmd(conda_exe: str, env_dir: Path, packages: List[str]) -> List[str]:
+    return [conda_exe, "install", "-y", *CONDA_CHANNEL_ARGS, "-p", str(env_dir), *packages]
+
+
 def find_conda_executable() -> str:
     """Locate the conda executable, preferring the environment used by bootstrap scripts."""
     candidates = [os.environ.get("CONDA_EXE"), shutil.which("conda")]
@@ -3451,18 +3475,8 @@ class InstallerExecutor:
         if env_dir.exists():
             raise InstallerError(f"Conda environment already exists at {env_dir}")
         self.logger.message("Creating base conda environment...", task_id=self._active_task_id)
-        cmd = [
-            conda_exe,
-            "create",
-            "-y",
-            "-p",
-            str(env_dir),
-            python_pkg,
-            "pip",
-        ]
-        env = os.environ.copy()
-        env["PYTHONNOUSERSITE"] = "1"
-        run_command(cmd, self.logger, env=env, task_id=self._active_task_id, cancel_event=self.cancel_event)
+        cmd = build_conda_create_cmd(conda_exe, env_dir, python_pkg)
+        run_command(cmd, self.logger, env=conda_subprocess_env(), task_id=self._active_task_id, cancel_event=self.cancel_event)
 
     def _install_conda_packages(self, conda_exe: str, env_dir: Path, packages: List[str], python_pkg: str) -> None:
         remaining = [pkg for pkg in packages if pkg not in ("pip", python_pkg)]
@@ -3470,15 +3484,8 @@ class InstallerExecutor:
             self.logger.message("No additional conda packages requested", task_id=self._active_task_id)
             return
         self.logger.message("Installing required conda packages...", task_id=self._active_task_id)
-        cmd = [
-            conda_exe,
-            "install",
-            "-y",
-            "-p",
-            str(env_dir),
-            *remaining,
-        ]
-        run_command(cmd, self.logger, task_id=self._active_task_id, cancel_event=self.cancel_event)
+        cmd = build_conda_install_cmd(conda_exe, env_dir, remaining)
+        run_command(cmd, self.logger, env=conda_subprocess_env(), task_id=self._active_task_id, cancel_event=self.cancel_event)
 
     def _install_project_dependencies(self, conda_exe: str, env_dir: Path,
                                       skip_names: Iterable[str]) -> None:
@@ -3913,7 +3920,7 @@ class InstallerExecutor:
             return
 
     def _pip_env(self) -> Dict[str, str]:
-        env = os.environ.copy()
+        env = conda_subprocess_env()
         env.setdefault("PYTHONUNBUFFERED", "1")
         return env
 
