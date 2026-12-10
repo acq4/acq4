@@ -142,10 +142,12 @@ class DAQGenericTaskGui(TaskGui):
         settled = result.settlement()
         for ch in self.channels:
             if result.hasColumn(0, ch):
-                self.channels[ch].handlePartialResult(result[ch], settled.get(ch, 0), params)
+                self.channels[ch].showLiveColumn(result[ch], settled.get(ch, 0), params)
 
     def handleResult(self, result, params):
         self._partialRepaint.cancel()
+        for chGui in self.channels.values():
+            chGui.removeLiveCurve()
         if result is None:
             return
         for ch in self.channels:

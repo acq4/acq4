@@ -3,7 +3,8 @@ import time
 
 import numpy as np
 
-from acq4.util.repaint_throttle import RepaintThrottle
+from acq4.util import Qt
+from acq4.util.repaint_throttle import RepaintBudget, RepaintThrottle
 
 
 class _Recorder:
@@ -103,3 +104,126 @@ def test_failure_logged_once_until_cancel(qtbot, caplog):
         throttle.submit(3)
         qtbot.waitUntil(lambda: len(rec.calls) == 4, timeout=1000)
         assert len(failures()) == 2
+
+
+class _CostClock:
+    """perf_counter plus simulated paint time, so a paint can take *cost* seconds without sleeping."""
+
+    def __init__(self):
+        self.offset = 0.0
+
+    def __call__(self):
+        return time.perf_counter() + self.offset
+
+
+def _costlyPaint(clock, cost, spans):
+    def paint(*args):
+        start = clock()
+        clock.offset += cost
+        spans.append((start, clock()))
+
+    return paint
+
+
+def test_costly_paints_leave_idle_time_proportional_to_cost(qtbot):
+    clock = _CostClock()
+    spans = []
+    throttle = RepaintThrottle(
+        _costlyPaint(clock, 0.1, spans), maxRate=100.0, budget=RepaintBudget(2.0, clock)
+    )
+    throttle.submit(0)
+    qtbot.waitUntil(lambda: len(spans) == 1, timeout=1000)
+    throttle.submit(1)
+    qtbot.waitUntil(lambda: len(spans) == 2, timeout=2000)
+    assert spans[1][0] - spans[0][1] >= 0.2
+
+
+def test_throttles_sharing_a_budget_leave_idle_time_after_each_others_paints(qtbot):
+    clock = _CostClock()
+    budget = RepaintBudget(2.0, clock)
+    spans = []
+    throttles = [
+        RepaintThrottle(_costlyPaint(clock, 0.1, spans), maxRate=100.0, budget=budget)
+        for _ in range(3)
+    ]
+    for t in throttles:
+        t.submit()  # all due at once
+    qtbot.waitUntil(lambda: len(spans) == 3, timeout=3000)
+    for (_, prevEnd), (start, _) in zip(spans, spans[1:]):
+        assert start - prevEnd >= 0.2
+
+
+class _EventTarget(Qt.QObject):
+    """Takes *cost* seconds of *clock* time per posted UpdateRequest, like a widget repaint, and
+    records the other posted events and queued signals it receives."""
+
+    sig = Qt.Signal()
+
+    def __init__(self, clock=None, cost=0.0):
+        Qt.QObject.__init__(self)
+        self.clock = clock
+        self.cost = cost
+        self.delivered = []
+
+    def event(self, ev):
+        if ev.type() == Qt.QEvent.UpdateRequest:
+            self.clock.offset += self.cost
+            return True
+        if ev.type() == Qt.QEvent.User:
+            self.delivered.append('event')
+            return True
+        return Qt.QObject.event(self, ev)
+
+    def onSignal(self):
+        self.delivered.append('signal')
+
+
+def test_cost_includes_the_repaints_a_paint_requests(qtbot):
+    clock = _CostClock()
+    target = _EventTarget(clock, 0.1)
+    starts = []
+
+    def paint(*args):
+        starts.append(clock())
+        Qt.QCoreApplication.postEvent(target, Qt.QEvent(Qt.QEvent.UpdateRequest))
+
+    throttle = RepaintThrottle(paint, maxRate=100.0, budget=RepaintBudget(2.0, clock))
+    throttle.submit(0)
+    qtbot.waitUntil(lambda: len(starts) == 1, timeout=1000)
+    throttle.submit(1)
+    qtbot.waitUntil(lambda: len(starts) == 2, timeout=2000)
+    assert starts[1] - starts[0] >= 0.3
+
+
+def test_paint_delivers_no_other_posted_events_or_queued_signals(qtbot):
+    receiver = _EventTarget()
+    emitter = _EventTarget()
+    emitter.sig.connect(receiver.onSignal, Qt.Qt.QueuedConnection)
+    deliveredAtPaintEnd = []
+
+    class _Budget(RepaintBudget):
+        def spent(self, start, end):
+            deliveredAtPaintEnd.append(list(receiver.delivered))
+            RepaintBudget.spent(self, start, end)
+
+    def paint():
+        emitter.sig.emit()
+        Qt.QCoreApplication.postEvent(receiver, Qt.QEvent(Qt.QEvent.User))
+
+    throttle = RepaintThrottle(paint, budget=_Budget())
+    throttle.submit()
+    qtbot.waitUntil(lambda: len(receiver.delivered) == 2, timeout=1000)
+    assert deliveredAtPaintEnd == [[]]
+
+
+def test_cheap_paints_still_run_at_max_rate(qtbot):
+    clock = _CostClock()
+    spans = []
+    throttle = RepaintThrottle(
+        _costlyPaint(clock, 0.0, spans), maxRate=50.0, budget=RepaintBudget(2.0, clock)
+    )
+    throttle.submit(0)
+    qtbot.waitUntil(lambda: len(spans) == 1, timeout=1000)
+    throttle.submit(1)
+    qtbot.waitUntil(lambda: len(spans) == 2, timeout=1000)
+    assert 0.019 <= spans[1][0] - spans[0][0] < 0.5

@@ -148,7 +148,7 @@ class CameraTaskGui(DAQGenericTaskGui):
                 else:
                     self.ui.imageView.setImage(result.asMetaArray())
                 
-        DAQGenericTaskGui.handleResult(self, result.daqResult(), params)
+        DAQGenericTaskGui.handleResult(self, None if result is None else result.daqResult(), params)
         
     def quit(self):
         self.ui.imageView.close()

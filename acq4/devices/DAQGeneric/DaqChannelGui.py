@@ -9,6 +9,7 @@ from pyqtgraph import SpinBox, WidgetGroup, mkPen
 
 from acq4.util import Qt
 from acq4.util.SequenceRunner import runSequence
+from acq4.util.live_curve import LiveCurve
 
 AOChannelTemplate = Qt.importTemplate('.AOChannelTemplate')
 DOChannelTemplate = Qt.importTemplate('.DOChannelTemplate')
@@ -212,7 +213,10 @@ class OutputChannelGui(DaqChannelGui):
     def handleResult(self, result, params):
         pass
 
-    def handlePartialResult(self, result, nSettled, params):
+    def showLiveColumn(self, column, nSettled, params):
+        pass
+
+    def removeLiveCurve(self):
         pass
 
     def updateWaves(self):
@@ -327,14 +331,14 @@ class InputChannelGui(DaqChannelGui):
         self.ui.setupUi(self)
         self.postUiInit()
         self.clearBeforeNextPlot = False
-        self.liveCurve = None  # the running task's partial data; replaced by the final plot
+        self.liveCurve = LiveCurve(self.plot)
 
     def taskSequenceStarted(self):
         self.clearBeforeNextPlot = True
 
     def clearPlots(self):
         DaqChannelGui.clearPlots(self)
-        self.liveCurve = None
+        self.liveCurve.forget()
 
     def listSequence(self):
         return []
@@ -343,28 +347,19 @@ class InputChannelGui(DaqChannelGui):
         state = self.stateGroup.state()
         return {'record': state['recordCheck'], 'recordInit': state['recordInitCheck']}
 
-    def handlePartialResult(self, result, nSettled, params):
-        """Show the first *nSettled* samples of *result*, this channel's live column, as the live curve."""
+    def showLiveColumn(self, column, nSettled, params):
+        """Show the first *nSettled* samples of *column*, this channel's live data, as the live curve."""
         if not self.stateGroup.state()['displayCheck']:
             return
         if self.clearBeforeNextPlot:
             self.clearPlots()
             self.clearBeforeNextPlot = False
-        if self.liveCurve is None:
-            self.liveCurve = self.plot.plot(pen=mkPen(200, 200, 200), params=params)
-            self.liveCurve.setDownsampling(auto=True, method='peak')
-            self.liveCurve.setClipToView(True)
-        x = result.xvals('Time')
-        y = result.view(numpy.ndarray)
-        self.liveCurve.setData(x[:nSettled], y[:nSettled])
+        self.liveCurve.show(column.xvals('Time'), column.view(numpy.ndarray), nSettled, params)
 
     def removeLiveCurve(self):
-        if self.liveCurve is not None:
-            self.plot.removeItem(self.liveCurve)
-            self.liveCurve = None
+        self.liveCurve.remove()
 
     def handleResult(self, result, params):
-        self.removeLiveCurve()
         if self.stateGroup.state()['displayCheck']:
             if self.clearBeforeNextPlot:
                 self.clearPlots()
