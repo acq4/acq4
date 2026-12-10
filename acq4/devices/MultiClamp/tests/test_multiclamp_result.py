@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    FakeManager, WaveDAQ, PartialRecorder, assertSameResult, checkPartials, runTask,
+    WaveDAQ, PartialRecorder, assertSameResult, checkPartials, runTask,
 )
+from acq4.tests.task_fakes import FakeManager
 from acq4.devices.MultiClamp.multiclamp import MultiClampTask
 from acq4.devices.MultiClamp.tests.legacy_multiclamp_result import legacyGetResult
 from acq4.util.partial_results import TaskResultArray

@@ -644,6 +644,11 @@ class CameraTask(DAQGenericTask):
         self._dev_was_running = False
 
     def configure(self):
+        # per-run result state; a task may be executed more than once
+        self.resultObj = None
+        self._resultComplete = False
+        self._exposureEdges = None
+
         # Merge command into default values:
         prof = Profiler("Camera.CameraTask.configure", disabled=True)
 

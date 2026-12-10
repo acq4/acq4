@@ -9,9 +9,9 @@ from MetaArray import MetaArray
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    FakeManager, WaveDAQ, PartialRecorder, assertSameResult, assertSameValue, checkPartials, readerThreads, runTask,
-    stripValidSamples, waitUntil,
+    WaveDAQ, PartialRecorder, assertSameResult, assertSameValue, checkPartials, runTask, stripValidSamples,
 )
+from acq4.tests.task_fakes import FakeManager, readerThreads, waitUntil
 from acq4.devices.DAQGeneric.tests.legacy_daqgeneric_result import legacyGetResult
 from acq4.util.partial_results import TaskResultArray
 

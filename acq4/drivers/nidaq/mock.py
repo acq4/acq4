@@ -1,8 +1,29 @@
+import re
+
 import numpy as np
 import time
 
 from . import SuperTask
 from .base import DAQReadTimeout
+
+# s; input samples become readable this long after they are acquired, like a device's transfer
+# latency. It gives mockFuncs that depend on events (e.g. camera frames) time to see them.
+READ_LATENCY = 0.02
+
+
+def _expandChannelList(chan):
+    """Expand a DAQmx physical channel string: '/Dev1/ai0:2, /Dev1/ai5' -> ['/Dev1/ai0', ..., '/Dev1/ai5']."""
+    names = []
+    for part in chan.split(','):
+        part = part.strip()
+        m = re.fullmatch(r'(.*\D)(\d+):(\d+)', part)
+        if m is None:
+            names.append(part)
+            continue
+        prefix, first, last = m.group(1), int(m.group(2)), int(m.group(3))
+        step = 1 if last >= first else -1
+        names.extend(f'{prefix}{i}' for i in range(first, last + step, step))
+    return names
 
 
 class MockNIDAQ:
@@ -171,35 +192,51 @@ class MockNIDAQ:
 class Task:
     def __init__(self, nd):
         self.nd = nd
-        self.chans = []
+        self.chans = []  # physical channel string per Create*Chan call
+        self.chRows = []  # (first, last + 1) record rows of the virtual channels each call created
         self.chOpts = []
         self.clock = None
         self.nativeClock = None
         self.data = None
         self.mode = None
-        self._record = None  # (nChans, nPts) input record for the current run
 
     # def __getattr__(self, attr):
     #     return lambda *args: self
 
-    def CreateAIVoltageChan(self, *args, **kargs):
-        self.chans.append(args[0])
+    def _addChan(self, chan, kargs, nChans):
+        first = self.GetTaskNumChans()
+        self.chans.append(chan)
+        self.chRows.append((first, first + nChans))
         self.chOpts.append(kargs)
+
+    def _numLines(self, chan, mode):
+        """Number of virtual channels DAQmx creates for digital lines/ports *chan* in *mode*."""
+        if mode == self.nd.Val_ChanForAllLines:
+            return 1
+        n = 0
+        for name in _expandChannelList(chan):
+            if '/line' in name:
+                n += 1
+            else:  # a whole port: one channel per line
+                dev, port = self.nd.interpretChannel(name)
+                lines = self.nd.devs[dev]['lines']
+                n += sum(1 for line in lines if line.startswith(f'/{dev}/{port}/'))
+        return n
+
+    def CreateAIVoltageChan(self, *args, **kargs):
+        self._addChan(args[0], kargs, len(_expandChannelList(args[0])))
         self.mode = 'ai'
 
     def CreateAOVoltageChan(self, *args, **kargs):
-        self.chans.append(args[0])
-        self.chOpts.append(kargs)
+        self._addChan(args[0], kargs, len(_expandChannelList(args[0])))
         self.mode = 'ao'
 
     def CreateDIChan(self, *args, **kargs):
-        self.chans.append(args[0])
-        self.chOpts.append(kargs)
+        self._addChan(args[0], kargs, self._numLines(args[0], args[2]))
         self.mode = 'di'
 
     def CreateDOChan(self, *args, **kargs):
-        self.chans.append(args[0])
-        self.chOpts.append(kargs)
+        self._addChan(args[0], kargs, self._numLines(args[0], args[2]))
         self.mode = 'do'
 
     def CfgSampClkTiming(self, clock, rate, b, c, nPts):
@@ -232,48 +269,58 @@ class Task:
 
         return len(data)
 
-    def read(self):
-        return (self._fullRecord().copy(), self.nPts)
+    def read(self, timeout=10.0):
+        if not self._waitForSamples(self.nPts, timeout):
+            raise DAQReadTimeout(f"samples 0-{self.nPts} not acquired within {timeout} s")
+        return (self._record(), self.nPts)
 
     def readInto(self, out, offset, timeout):
         """Copy samples [offset, offset + len(out)) of this run's record into *out* (samples, nChans).
 
-        Blocks until the mock clock has produced those samples. Raises DAQReadTimeout after
-        *timeout* seconds if they would not exist by then, or if the clock never started.
+        Blocks until the mock clock has produced those samples, plus READ_LATENCY. Raises
+        DAQReadTimeout after *timeout* seconds if they would not be readable by then, or if the
+        clock never started.
         """
         n = out.shape[0]
         if offset < 0 or offset + n > self.nPts:
             raise ValueError(f"samples {offset}-{offset + n} are outside the {self.nPts}-sample record")
+        nChans = self.GetTaskNumChans()
+        if out.shape[1] != nChans:
+            raise ValueError(f"readInto() array has {out.shape[1]} columns; task has {nChans} channels")
+        if not self._waitForSamples(offset + n, timeout):
+            raise DAQReadTimeout(f"samples {offset}-{offset + n} not acquired within {timeout} s")
+        out[...] = self._record()[:, offset : offset + n].T
+
+    def _waitForSamples(self, nSamples, timeout):
+        """Sleep until the first *nSamples* are readable and return True; False after *timeout* if they won't be."""
         clock = self.nd.clocks.get(self._clockName())
         if clock is None:
             wait = np.inf
         else:
-            wait = clock[0] + (offset + n) / self.rate - time.time()
+            wait = clock[0] + nSamples / self.rate + READ_LATENCY - time.time()
         if wait > timeout:
             time.sleep(timeout)
-            raise DAQReadTimeout(f"samples {offset}-{offset + n} not acquired within {timeout} s")
+            return False
         if wait > 0:
             time.sleep(wait)
-        out[...] = self._fullRecord()[:, offset:offset + n].T
+        return True
 
-    def _fullRecord(self):
-        """Return this run's (nChans, nPts) input record, generating it from each channel's mockFunc once."""
-        if self._record is None:
-            dtype = np.uint32 if 'd' in self.mode else np.float64
-            data = np.empty((len(self.chans), self.nPts), dtype=dtype)
-            for i in range(len(self.chOpts)):
-                if 'mockFunc' in self.chOpts[i]:
-                    data[i] = self.chOpts[i]['mockFunc'](self.nPts, self.rate)
-                else:
-                    data[i] = 0
-            self._record = data
-        return self._record
+    def _record(self):
+        """Return this run's (nChans, nPts) input record from each channel's mockFunc(nPts, rate).
+
+        Evaluated at every read, so a mockFunc may add data as the run goes on (e.g. a pulse per
+        camera frame); it must not change samples that were readable at an earlier call.
+        """
+        dtype = np.uint32 if 'd' in self.mode else np.float64
+        data = np.empty((self.GetTaskNumChans(), self.nPts), dtype=dtype)
+        for (r0, r1), opts in zip(self.chRows, self.chOpts):
+            data[r0:r1] = opts['mockFunc'](self.nPts, self.rate) if 'mockFunc' in opts else 0
+        return data
 
     def _clockName(self):
         return self.nativeClock if self.clock is None else self.clock
 
     def start(self):
-        self._record = None
         # only start clock if it matches the native clock for this channel
         if self.clock is None or self.clock == self.nativeClock:
             dur = self.nPts / self.rate
@@ -292,7 +339,7 @@ class Task:
             return self.nd.checkClock(self.clock)
 
     def GetTaskNumChans(self):
-        return len(self.chans)
+        return self.chRows[-1][1] if self.chRows else 0
 
     def isOutputTask(self):
         return self.mode in ['ao', 'do']

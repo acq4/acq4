@@ -1,52 +1,11 @@
-"""Shared fakes and checks for DAQ device result tests: a stand-in Manager, the mock NiDAQ, comparisons."""
+"""Shared fakes and checks for DAQ device result tests: the mock NiDAQ, task runs, comparisons."""
 import copy
-import threading
-import time
 
 import numpy as np
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ, Task as NiDAQTask
-
-TIMEOUT = 10.0
-
-
-class FakeManager:
-    """The parts of Manager used by Device.__init__, DAQGeneric and Manager.Task."""
-
-    class _Halt:
-        def check(self):
-            pass
-
-        def add_abort_callback(self, *args, **kwargs):
-            pass
-
-    class _Locker:
-        def lock(self):
-            pass
-
-        def unlock(self):
-            pass
-
-    def __init__(self):
-        self.devices = {}
-        self.globalHalt = self._Halt()
-
-    def declareInterface(self, name, interfaces, obj):
-        if 'device' in interfaces or name not in self.devices:
-            self.devices[name] = obj
-
-    def getDevice(self, name):
-        return self.devices[name]
-
-    def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return self._Locker()
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
+from acq4.tests.task_fakes import readerThreads, waitUntil
 
 
 class _WaveTask(NiDAQTask):
@@ -65,17 +24,6 @@ class WaveDAQ(NiDAQ):
 
     def createTask(self, cmd, parentTask):
         return _WaveTask(self, cmd, parentTask)
-
-
-def waitUntil(condition, timeout=TIMEOUT):
-    deadline = time.time() + timeout
-    while not condition():
-        assert time.time() < deadline, "timed out waiting"
-        time.sleep(1e-3)
-
-
-def readerThreads():
-    return [t for t in threading.enumerate() if t.name.startswith("NI-DAQ chunk reader")]
 
 
 class PartialRecorder:
@@ -184,3 +132,13 @@ def assertSameResult(new, old, buffered):
             assert 'validSamples' not in daq[ch]
     assertSameValue(stripValidSamples(new._info), old._info)
 
+
+
+def assertSameChannelResult(new, old):
+    """Assert NiDAQ.Task.getData() result *new* equals the legacy result *old*, types included."""
+    assert set(new) == {'data', 'info'}
+    assert new['data'].dtype == old['data'].dtype
+    assert new['data'].shape == old['data'].shape
+    assert np.array_equal(new['data'], old['data'])
+    assert list(new['info'].items()) == list(old['info'].items())
+    assert type(new['info']) is type(old['info'])

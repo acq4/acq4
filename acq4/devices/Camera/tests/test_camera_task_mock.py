@@ -1,13 +1,13 @@
 """MockCamera tasks through a real Manager.Task and NiDAQ on the mock driver."""
-import warnings
-
 import numpy as np
 import pytest
 
 from acq4.devices.Camera.Camera import Camera, CameraTaskResult
+from acq4.devices.Camera.tests.camera_fakes import quietMeans  # noqa: F401 (used by pytestmark)
 from acq4.devices.Camera.tests.legacy_camera_result import legacyGetResult
 from acq4.devices.Camera.tests.test_camera_partial_results import ORDERS, _checkSameAsLegacy
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.tests.task_fakes import FakeManager, waitUntil
 
 RATE = 10_000.0
 NPTS = 4000  # 0.4 s
@@ -41,11 +41,7 @@ def cameraCommand(interval=None, triggerMode='Normal'):
     }
 
 
-@pytest.fixture(autouse=True)
-def _quietMeans():
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        yield
+pytestmark = pytest.mark.usefixtures('quietMeans')
 
 
 @pytest.mark.parametrize('triggerMode', ['Normal', 'TriggerStart'])
@@ -62,9 +58,16 @@ def test_no_update_interval_matches_original(rig, triggerMode):
     _checkSameAsLegacy(final, legacy, ORDERS[0])
 
 
+def exposureTrace(result):
+    return result.daqResult()['Channel':'exposure'].view(np.ndarray)
+
+
+def onEdges(trace):
+    return np.flatnonzero(np.diff(trace.astype(np.int32)) > 0.5) + 1
+
+
 @pytest.mark.parametrize('triggerMode', ['Normal', 'TriggerStart'])
 def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
-    # the mock's exposure trace is fixed at the first chunk, so TriggerStart partials see no pulses
     dm, cam = rig
     snaps = []
 
@@ -83,8 +86,79 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
         assert len(frames) == settled >= prev
         assert all(a is b for a, b in zip(frames, finalFrames))
         prev = settled
-    if triggerMode == 'Normal':
-        assert prev > 0  # free-running camera: frames settle as they arrive
-    assert prev <= len(finalFrames)
+    assert 0 < prev <= len(finalFrames)
     assert final.isComplete() and final.settlement() == {'frames': len(finalFrames)}
     _checkSameAsLegacy(final, legacyGetResult(finalFrames, final.daqResult(), task.tasks['Camera']), ORDERS[1])
+
+
+@pytest.mark.parametrize('interval', [None, 0.05])
+def test_exposure_trace_has_every_frame_pulse(rig, interval):
+    """The recorded exposure trace has a pulse for every frame in the run, read in chunks or not."""
+    dm, cam = rig
+    task, result = runTask(dm, cameraCommand(interval=interval, triggerMode='TriggerStart'))
+    final = result['Camera']
+    starts = [int((f.info()['time'] - task.startTime) * RATE) for f in final.frames()]
+    expected = [i for i in starts if 0 < i < NPTS]
+    assert len(expected) >= 4
+    np.testing.assert_array_equal(onEdges(exposureTrace(final)), expected)
+    wave = task.tasks['Camera'].makeExpWave(NPTS, RATE)  # evaluated again now that the run is over
+    np.testing.assert_array_equal(exposureTrace(final), wave)
+
+
+def pulseWave(numPts, sampleRate):
+    """Six 10 ms exposure pulses, every 50 ms from 20 ms."""
+    data = np.zeros(numPts, dtype=np.uint8)
+    for k in range(6):
+        i0 = int((0.02 + 0.05 * k) * sampleRate)
+        data[i0 : i0 + int(0.01 * sampleRate)] = 1
+    return data
+
+
+def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
+    from acq4.devices.MockCamera.mock_camera import MockCameraTask
+
+    monkeypatch.setattr(MockCameraTask, 'makeExpWave', staticmethod(pulseWave))
+    dm, cam = rig
+    _, plain = runTask(dm, cameraCommand(triggerMode='TriggerStart'))
+    settled = []
+    _, chunked = runTask(
+        dm,
+        cameraCommand(interval=0.05, triggerMode='TriggerStart'),
+        lambda payload: settled.append(payload['Camera'].settlement()['frames']),
+    )
+    plain, chunked = plain['Camera'], chunked['Camera']
+
+    np.testing.assert_array_equal(exposureTrace(chunked), exposureTrace(plain))
+    assert len(onEdges(exposureTrace(plain))) == 6
+    plainTimes, plainPrecise = plain.frameTimes()
+    chunkedTimes, chunkedPrecise = chunked.frameTimes()
+    assert plainPrecise and chunkedPrecise
+    n = min(len(plainTimes), len(chunkedTimes))
+    assert n >= 6
+    np.testing.assert_allclose(chunkedTimes[:n], plainTimes[:n], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(chunkedTimes[:6], np.arange(6) * 0.05 + 0.02, rtol=0, atol=1e-9)
+
+    # frames settle as their pulses complete: several distinct counts while running
+    assert settled == sorted(settled)
+    assert len({s for s in settled if 0 < s < 6}) >= 2
+
+
+def test_reexecuted_task_returns_the_new_run(rig):
+    # camera only: DAQGenericTask drops its channels' lowLevelConf after a run, so a re-executed
+    # task loses the mock exposure wave
+    dm, cam = rig
+    command = {'protocol': {'duration': NPTS / RATE}, 'Camera': {'record': True, 'params': {}}}
+    task, result = runTask(dm, command)
+    first = result['Camera']
+    firstFrames = first.frames()
+    assert len(firstFrames) > 0
+
+    task.execute(block=False)
+    waitUntil(task.isDone)
+    second = task.getResult()['Camera']
+
+    assert second is not first and second.isComplete()
+    assert first.frames() == firstFrames
+    assert len(second.frames()) > 0
+    firstEnd = max(f.info()['time'] for f in firstFrames)
+    assert min(f.info()['time'] for f in second.frames()) > firstEnd

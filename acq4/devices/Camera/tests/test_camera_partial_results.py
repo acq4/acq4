@@ -2,7 +2,6 @@
 import math
 import threading
 import time
-import warnings
 
 import numpy as np
 import pytest
@@ -10,7 +9,7 @@ import pytest
 from acq4.devices.Camera.Camera import CameraTaskResult
 from acq4.devices.Camera.tests.camera_fakes import (
     NORMAL, PRECISE, TRIGGER_PROTOCOL, NPTS, FakeFixedFuture, FakeFuture, SyntheticDaq, makeFrames, makeTask,
-    pulseTrace,
+    pulseTrace, quietMeans,  # noqa: F401 (quietMeans: used by pytestmark)
 )
 from acq4.devices.Camera.tests.legacy_camera_result import legacyGetResult
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameValue
@@ -20,12 +19,7 @@ from acq4.util.partial_results import SettleSpec
 PULSES = [(60 + 150 * k, 100 + 150 * k) for k in range(12)]
 
 
-@pytest.fixture(autouse=True)
-def _quietMeans():
-    # frameTimes() takes means of empty slices for short traces; it always has
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        yield
+pytestmark = pytest.mark.usefixtures('quietMeans')
 
 
 def completePulses(trace, n, startsHigh):

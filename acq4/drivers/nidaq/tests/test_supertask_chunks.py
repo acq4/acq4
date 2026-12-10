@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from acq4.drivers.nidaq.mock import MockNIDAQ
+from acq4.tests.task_fakes import readerThreads, waitUntil
 
 RATE = 100_000.0
 AI_CHANS = ["/Dev1/ai0", "/Dev1/ai1"]
@@ -31,10 +32,6 @@ def aoWave(n):
     return np.linspace(-12.0, 12.0, n)
 
 
-def readerThreads():
-    return [t for t in threading.enumerate() if t.name.startswith("NI-DAQ chunk reader")]
-
-
 def makeSuperTask(nPts, daq=None):
     daq = MockNIDAQ() if daq is None else daq
     st = daq.createSuperTask()
@@ -46,13 +43,6 @@ def makeSuperTask(nPts, daq=None):
     st.setWaveform(AO_CHAN, aoWave(nPts))
     st.configureClocks(rate=RATE, nPts=nPts)
     return st
-
-
-def waitUntil(condition, timeout=5.0):
-    deadline = time.time() + timeout
-    while not condition():
-        assert time.time() < deadline, "timed out waiting"
-        time.sleep(1e-3)
 
 
 def runToCompletion(st, chunkSize=None, handler=None):
@@ -323,3 +313,25 @@ def test_chunk_size_validation():
     assert readerThreads() == []
     waitUntil(st.isDone)
     st.stop()
+
+
+@pytest.mark.parametrize("chunkSize", [None, 300])
+def test_ranged_channels_get_one_column_per_daqmx_channel(chunkSize):
+    nPts = 1000
+    pair = np.array([aiWave(ch, nPts) for ch in AI_CHANS])
+    lines = np.array([(np.arange(nPts) // (3 + i)) % 2 for i in range(4)])
+    st = MockNIDAQ().createSuperTask()
+    st.addChannel("/Dev1/ai0:1", "ai", mockFunc=lambda n, rate: pair)
+    st.addChannel("/Dev1/ai2", "ai", mockFunc=lambda n, rate: np.full(n, 7.0))
+    st.addChannel("/Dev1/port0/line0:3", "di", mockFunc=lambda n, rate: lines)
+    st.configureClocks(rate=RATE, nPts=nPts)
+    result = runToCompletion(st, chunkSize, None if chunkSize is None else (lambda n: None))
+
+    ai = result[AI_KEY]["data"]
+    assert ai.shape == (3, nPts)
+    np.testing.assert_array_equal(ai[:2], pair)
+    np.testing.assert_array_equal(st.getResult("/Dev1/ai2")["data"], np.full(nPts, 7.0))
+    np.testing.assert_array_equal(st.rawChannelData("/Dev1/ai2"), np.full(nPts, 7.0))
+    np.testing.assert_array_equal(st.getResult("/Dev1/ai0:1")["data"], pair[1])
+    np.testing.assert_array_equal(result[DI_KEY]["data"], lines)
+    np.testing.assert_array_equal(st.getResult("/Dev1/port0/line0:3")["data"], lines[3])

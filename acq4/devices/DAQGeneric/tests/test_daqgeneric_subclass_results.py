@@ -7,8 +7,9 @@ import pytest
 from MetaArray import MetaArray
 from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    FakeManager, WaveDAQ, PartialRecorder, assertSameResult, checkPartials, runTask,
+    WaveDAQ, PartialRecorder, assertSameResult, checkPartials, runTask,
 )
+from acq4.tests.task_fakes import FakeManager
 from acq4.devices.DAQGeneric.tests.legacy_subclass_results import legacyLaserGetResult, legacyMockClampGetResult
 from acq4.devices.Laser.Laser import LaserTask
 from acq4.devices.MockClamp.MockClamp import MockClampTask, ivModes
@@ -174,7 +175,8 @@ def test_mock_clamp_result_is_the_partial_object(dm, interval):
         assert rec.calls == []
     else:
         checkPartials(rec, final, outputs=['command'])
-    assert [len(job.resultThreads) for job in clamp.simulator.jobs] == [1]
+    (job,) = clamp.simulator.jobs  # one simulation per run; the mock DAQ reads its result at each read
+    assert job.resultThreads
     assertSameResult(final, legacyMockClampGetResult(clampTask), buffered=['command', 'primary'])
 
 

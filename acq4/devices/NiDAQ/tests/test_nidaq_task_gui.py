@@ -5,18 +5,7 @@ import logging
 import pytest
 
 from acq4.devices.NiDAQ.taskGUI import NiDAQTask
-from acq4.util import Qt
-
-
-class _FakeTaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
-    sigTaskChanged = Qt.Signal(object, object)
-
-    def getParam(self, name):
-        assert name == 'duration'
-        return 0.2
+from acq4.tests.task_gui_fakes import FakeTaskRunner
 
 
 class _FakeManager:
@@ -52,7 +41,7 @@ OLD_STATE = {
 
 @pytest.fixture
 def gui(qtbot):
-    runner = _FakeTaskRunner()
+    runner = FakeTaskRunner(params={'duration': 0.2})
     gui = NiDAQTask(_FakeDev(), runner)
     qtbot.addWidget(gui)
     gui._runner = runner

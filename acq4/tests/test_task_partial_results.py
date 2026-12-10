@@ -8,6 +8,7 @@ import pytest
 
 from acq4.Manager import Task
 from acq4.devices.Device import DeviceTask
+from acq4.tests.task_fakes import FakeManager
 from acq4.util.partial_results import SettleSpec
 
 TIMEOUT = 5.0
@@ -51,44 +52,11 @@ class _FakeDevice:
         return self.taskClass(self, cmd, parentTask)
 
 
-class _FakeLocker:
-    def lock(self):
-        pass
-
-    def unlock(self):
-        pass
-
-
-class _FakeHalt:
-    def check(self):
-        pass
-
-
-class _FakeManager:
-    """The parts of Manager that Task.__init__, execute() and stop() use."""
-
-    def __init__(self, devices):
-        self.devices = {d.name(): d for d in devices}
-        self.globalHalt = _FakeHalt()
-
-    def getDevice(self, name):
-        return self.devices[name]
-
-    def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return _FakeLocker()
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
-
-
 def _makeTask(devCmds, protocol=None, devClasses=None):
     devClasses = devClasses or {}
     devices = [_FakeDevice(name, devClasses.get(name, _FakeDeviceTask)) for name in devCmds]
     command = {'protocol': {'duration': 0.0, **(protocol or {})}, **devCmds}
-    return Task(_FakeManager(devices), command)
+    return Task(FakeManager(devices), command)
 
 
 class _Recorder:

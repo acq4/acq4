@@ -1,16 +1,16 @@
 """NiDAQ.Task partial-result wiring, driven through the real NiDAQ device on the mock driver."""
 import logging
 import math
-import threading
-import time
 
 import numpy as np
 import pytest
 
 from acq4.Manager import Task as ManagerTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameChannelResult
 from acq4.devices.Device import DeviceTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ
 from acq4.devices.NiDAQ.tests.legacy_getdata import legacyGetData
+from acq4.tests.task_fakes import FakeManager, readerThreads, waitUntil
 
 RATE = 100_000.0
 NPTS = 20_000  # 0.2 s
@@ -18,7 +18,6 @@ AI = '/Dev1/ai0'
 AI2 = '/Dev1/ai1'
 DI = '/Dev1/port0/line1'
 AO = '/Dev1/ao0'
-TIMEOUT = 5.0
 DS10 = {'downsample': 10}
 
 
@@ -33,51 +32,6 @@ def diWave(n, rate=RATE):
 
 def aoWave(n):
     return np.linspace(-12.0, 12.0, n)
-
-
-def waitUntil(condition, timeout=TIMEOUT):
-    deadline = time.time() + timeout
-    while not condition():
-        assert time.time() < deadline, "timed out waiting"
-        time.sleep(1e-3)
-
-
-def readerThreads():
-    return [t for t in threading.enumerate() if t.name.startswith("NI-DAQ chunk reader")]
-
-
-class _FakeManager:
-    """The parts of Manager used by Device.__init__ and Manager.Task."""
-
-    class _Halt:
-        def check(self):
-            pass
-
-    class _Locker:
-        def lock(self):
-            pass
-
-        def unlock(self):
-            pass
-
-    def __init__(self):
-        self.devices = {}
-        self.globalHalt = self._Halt()
-
-    def declareInterface(self, name, interfaces, obj):
-        self.devices[name] = obj
-
-    def getDevice(self, name):
-        return self.devices[name]
-
-    def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return self._Locker()
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
 
 
 class _FakeParentTask:
@@ -138,7 +92,7 @@ class _RecorderDevice:
 
 @pytest.fixture
 def daq():
-    return NiDAQ(_FakeManager(), {'mock': True}, 'DAQ')
+    return NiDAQ(FakeManager(), {'mock': True}, 'DAQ')
 
 
 def makeTasks(daq, interval=None, **cmd):
@@ -173,12 +127,6 @@ def run(daqTask):
     daqTask.stop()
 
 
-def assertSameResult(new, old):
-    assert new['data'].dtype == old['data'].dtype and new['data'].shape == old['data'].shape
-    assert np.array_equal(new['data'], old['data'])
-    assert list(new['info'].items()) == list(old['info'].items())
-
-
 @pytest.mark.parametrize("cmd", [DS10, {'downsample': 3}, {}], ids=['downsample10', 'downsample3', 'plain'])
 def test_partial_run_settles_prefix_and_final_matches_original(daq, cmd):
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01, **cmd)
@@ -204,7 +152,7 @@ def test_partial_run_settles_prefix_and_final_matches_original(daq, cmd):
     finals = {}
     for ch in (AI, AI2, DI, AO):
         result = daqTask.getData(ch)
-        assertSameResult(result, legacyGetData(daqTask, ch))
+        assertSameChannelResult(result, legacyGetData(daqTask, ch))
         finals[ch] = result['data'].copy()
     assert finals[AO].shape == (ao.numOutput,)  # the clipped waveform, processed like every channel
     assert daqTask.getData(AO)['info']['startTime'] == daqTask.st.startTime is not None
@@ -234,7 +182,7 @@ def test_no_update_interval_is_inert(daq):
     assert daqTask.settleSpecs() == {}
     assert rec.accs[AI].nSettled == 0
     for ch in (AI, DI, AO):
-        assertSameResult(daqTask.getData(ch), legacyGetData(daqTask, ch))
+        assertSameChannelResult(daqTask.getData(ch), legacyGetData(daqTask, ch))
     assert rec.accs[AI].nSettled == rec.accs[AI].numOutput
 
 
@@ -247,7 +195,7 @@ def test_chunk_spanning_the_record_disables_updates(daq):
     assert specs[''].delay == math.inf and "update interval" in specs[''].reason
     run(daqTask)
     assert rec.events == []
-    assertSameResult(daqTask.getData(AI), legacyGetData(daqTask, AI))
+    assertSameChannelResult(daqTask.getData(AI), legacyGetData(daqTask, AI))
 
 
 @pytest.mark.parametrize("interval, ds, chunkSize", [(0.0105, 3, 1050), (0.0101, 3, 1011), (0.003, 10, 300),
@@ -322,7 +270,7 @@ def test_failed_partials_complete_from_the_raw_buffer(daq, cmd, failAt):
         expected = legacyGetData(daqTask, ch)
         flagged = failed and ch == AI
         assert result['info'].pop('partialsFailed', False) is flagged
-        assertSameResult(result, expected)
+        assertSameChannelResult(result, expected)
         for snap in rec.snapshots:
             assert np.array_equal(snap[ch], result['data'][:len(snap[ch])])
     daqTask.getData(AI)  # reported once per run
@@ -378,6 +326,6 @@ def test_manager_task_delivers_partials_and_final(daq):
     settled = [p['Recorder'][AI] for p in payloads]
     assert settled == sorted(settled) and settled[-1] == NPTS // 10
     assert result['DAQ'] is None and result['Recorder'] is None
-    assertSameResult(task.tasks['DAQ'].getData(AI), legacyGetData(task.tasks['DAQ'], AI))
+    assertSameChannelResult(task.tasks['DAQ'].getData(AI), legacyGetData(task.tasks['DAQ'], AI))
     assert task.partialResultErrors == []
     assert readerThreads() == []

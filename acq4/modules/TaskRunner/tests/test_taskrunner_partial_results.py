@@ -14,6 +14,7 @@ from acq4.Manager import Task as ManagerTask
 from acq4.devices.Device import DeviceTask
 from acq4.modules.TaskRunner.TaskRunner import TaskRunner, TaskThread, partialUpdateReport
 from acq4.modules.TaskRunner.analysisModules.AnalysisModule import AnalysisModule
+from acq4.tests.task_fakes import FakeManager
 from acq4.util import Qt
 from acq4.util.partial_results import SettleSpec
 
@@ -73,36 +74,14 @@ class _FakeDevice:
         return _StreamingDeviceTask(self, cmd, parentTask)
 
 
-class _FakeLocker:
-    def lock(self):
-        pass
-
-    def unlock(self):
-        pass
-
-
-class _FakeManager:
+class _FakeManager(FakeManager):
     """The parts of Manager that TaskRunner, UiState and Manager.Task use."""
 
     def __init__(self, configDir, devNames=()):
+        FakeManager.__init__(self, [_FakeDevice(n) for n in devNames])
         self.configDir = configDir
-        self.devices = {n: _FakeDevice(n) for n in devNames}
-        self.globalHalt = SimpleNamespace(check=lambda: None)
         self.files = {}
         self.tasks = []
-
-    # Manager.Task
-    def getDevice(self, name):
-        return self.devices[name]
-
-    def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return _FakeLocker()
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
 
     def createTask(self, cmd):
         task = ManagerTask(self, cmd)
@@ -110,9 +89,6 @@ class _FakeManager:
         return task
 
     # TaskRunner / UiState
-    def declareInterface(self, *args):
-        pass
-
     def listDevices(self):
         return []
 

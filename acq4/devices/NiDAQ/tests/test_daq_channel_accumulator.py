@@ -6,6 +6,7 @@ from collections import OrderedDict
 import numpy as np
 import pytest
 
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameChannelResult
 from acq4.devices.NiDAQ.accumulator import DaqChannelAccumulator, checkCommand
 from acq4.devices.NiDAQ.nidaq import Task as NiDAQTask
 from acq4.devices.NiDAQ.tests.legacy_getdata import legacyGetData
@@ -100,15 +101,6 @@ def makeSignal(typ, n, seed=None):
     return rng.integers(0, 2 ** 32, n, dtype=np.uint32) * rng.integers(0, 2, n, dtype=np.uint32)
 
 
-def assertSameResult(new, old):
-    assert set(new) == {'data', 'info'}
-    assert new['data'].dtype == old['data'].dtype
-    assert new['data'].shape == old['data'].shape
-    assert np.array_equal(new['data'], old['data'])
-    assert list(new['info'].items()) == list(old['info'].items())
-    assert type(new['info']) is type(old['info'])
-
-
 def schedules(nPts, ds, rng):
     """Chunk-end sample counts to feed update(): per sample, ds-unaligned, ds-aligned, large, irregular, none."""
     out = {'none': []}
@@ -133,12 +125,12 @@ def test_getData_matches_original(params):
 
     task = makeTask(cmd, typ, data)
     result = task.getData(CHAN)
-    assertSameResult(result, expected)
+    assertSameChannelResult(result, expected)
     acc = task.channelAccumulator(CHAN)
     assert acc.nSettled == acc.numOutput == len(expected['data'])
 
     again = task.getData(CHAN)  # repeat calls give the same result
-    assertSameResult(again, expected)
+    assertSameChannelResult(again, expected)
 
 
 @pytest.mark.parametrize("nChans", [1, 4], ids=['contiguous', 'strided'])
@@ -169,7 +161,7 @@ def test_settled_values_are_final(typ, ds, seed, nChans):
             assert acc.nSettled == acc.numOutput
 
         result = task.getData(CHAN)
-        assertSameResult(result, expected)
+        assertSameChannelResult(result, expected)
         final = result['data']
         for start, values in published:
             assert np.array_equal(final[start:start + len(values)], values), name

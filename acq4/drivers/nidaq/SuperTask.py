@@ -19,6 +19,7 @@ _READ_TICK = 0.1  # s; reader's read timeout, i.e. how often it checks for a sto
 _READER_JOIN_TIMEOUT = 5.0  # s; covers one read tick plus one chunk-handler call
 _FINAL_READ_TIMEOUT = 10.0  # s; end-of-task read of samples the reader did not get to
 _RAW_DTYPES = {"ai": np.float64, "di": np.uint32}  # input task type -> raw buffer dtype
+READER_THREAD_PREFIX = "NI-DAQ chunk reader"  # chunk reader thread names start with this
 
 
 class SuperTask:
@@ -252,7 +253,7 @@ class SuperTask:
         self.raw = {}
         self._samplesRead = {}
         for key in self._inputKeys():
-            nChans = len(self.taskInfo[key]["chans"])
+            nChans = self.tasks[key].GetTaskNumChans()  # a ranged channel string adds several
             self.raw[key] = np.empty((self.numPts, nChans), dtype=_RAW_DTYPES[key[1]])
             self._samplesRead[key] = 0
 
@@ -350,7 +351,7 @@ class SuperTask:
             self._readerThread = threading.Thread(
                 target=self._readChunks,
                 args=(self._stopReader, self._finishReader),
-                name=f"NI-DAQ chunk reader ({devs})",
+                name=f"{READER_THREAD_PREFIX} ({devs})",
                 daemon=True,
             )
             self._readerThread.start()
@@ -391,6 +392,8 @@ class SuperTask:
         """End the reader thread, waiting at most _READER_JOIN_TIMEOUT; no-op if there is none.
 
         With *finish*, the reader first reads all remaining samples; otherwise it stops at its next check.
+        If the reader has not exited by the timeout, this logs an error and returns with it still
+        running; it exits at its next stop check, and may be inside a DAQmx read until then.
         """
         thread = self._readerThread
         if thread is None:
@@ -446,7 +449,9 @@ class SuperTask:
 
         finally:
             try:
-                self._joinReader()  # before any NI task is stopped or unreserved
+                # Stops the reader before any NI task is stopped or unreserved, unless it outlives
+                # the join timeout; then the tasks are stopped while it may still be in a read.
+                self._joinReader()
             finally:
                 for t in self.tasks:
                     try:
