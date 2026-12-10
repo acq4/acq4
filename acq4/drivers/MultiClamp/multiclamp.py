@@ -14,7 +14,7 @@ DEBUG=False ## Global flag for debugging hangups
 if DEBUG:
     print("MultiClamp driver debug:", DEBUG)
 
-__all__ = ['MultiClamp', 'axlib', 'getAxlib', 'wmlib']
+__all__ = ['MultiClamp', 'axlib', 'getAxlib', 'listRunningSerials', 'wmlib']
 
 ## Load windows definitions
 windowsDefs = winDefs()  #verbose=True)
@@ -60,6 +60,40 @@ def getAxlib(libPath=None):
         initializeGlobals()
 
     return axlib
+
+
+def listRunningSerials():
+    """Return the serial numbers (str, as reported by Commander) of the amplifiers served by
+    running MultiClamp Commander instances. Uses a temporary connection, so it is safe to call
+    before MultiClamp.instance().
+
+    This repeats the FindFirst/FindNext walk of MultiClamp.findMultiClamp because that one runs
+    once, on the driver's own connection, and fills the channel table. Both stop at
+    ERROR_NOERROR (end of list); here ERROR_MCCNOTOPEN (no Commander running) also means no
+    amplifiers, whereas the driver treats it as an error.
+    """
+    getAxlib()
+    handle, err = axlib.CreateObject()
+    if handle == 0:
+        raise Exception(err, "Error while initializing Axon library")
+    serials = []
+    try:
+        fn = 'FindFirstMultiClamp'
+        while True:
+            serial = ctypes.create_string_buffer(b'\0' * 16)
+            ret = axlib('functions', fn)(handle, pszSerialNum=serial, uBufSize=16)
+            if ret() == 0:
+                if ret['pnError'] not in (axlib.ERROR_NOERROR, axlib.ERROR_MCCNOTOPEN):
+                    raise Exception(ret['pnError'], "Error while listing running MultiClamp Commanders")
+                break
+            sn = ret['pszSerialNum']
+            sn = sn.decode('utf-8') if isinstance(sn, bytes) else str(sn)
+            if sn and sn not in serials:
+                serials.append(sn)
+            fn = 'FindNextMultiClamp'
+    finally:
+        axlib.DestroyObject(handle)
+    return serials
 
 
 class MultiClampChannel:
@@ -406,7 +440,7 @@ class MultiClamp:
             serial = ctypes.create_string_buffer(b'\0' * 16)
             ret = self.call(fn, pszSerialNum=serial, uBufSize=16)
         except:
-            if sys.exc_info()[1].args[0] == 6000:  ## We have reached the end of the device list
+            if sys.exc_info()[1].args[0] == axlib.ERROR_NOERROR:  ## We have reached the end of the device list
                 return None
             raise
         

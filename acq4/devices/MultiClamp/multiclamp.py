@@ -5,10 +5,73 @@ import numpy as np
 from MetaArray import MetaArray, axis
 
 from acq4.devices.PatchClamp import PatchClamp
+from acq4.logging_config import get_logger
 from pyqtgraph import multiprocess
 from .taskGUI import MultiClampTaskGui
+from .commander import startCommanders
 from ..Device import DeviceTask
 from ...util.Mutex import Mutex
+
+logger = get_logger(__name__)
+
+# serial -> reason, for the 700B amplifiers whose Commander could not be started; None until tried
+_commanderFailures = None
+
+
+def serialFromChannelId(channelId):
+    """Return the ``sn`` field of a MultiClamp channelID string, or None if it has none (700A)."""
+    for field in str(channelId).split(','):
+        key, _, value = field.partition(':')
+        if key.strip() == 'sn' and value.strip():
+            return value.strip()
+    return None
+
+
+def commanderRequests(deviceConfigs):
+    """Return ``({serial: title}, commanderPath)`` for the MultiClamp 700B devices in
+    *deviceConfigs* (device name -> device config).
+
+    Each title lists, in config order, the names of the devices that use the amplifier;
+    commanderPath is the first one configured, or None.
+    """
+    names = {}
+    exePath = None
+    for name, conf in deviceConfigs.items():
+        if conf.get('driver') != 'MultiClamp':
+            continue
+        conf = conf.get('config', conf)
+        serial = serialFromChannelId(conf.get('channelID', ''))
+        if serial is None:
+            continue
+        names.setdefault(serial, []).append(name)
+        if exePath is None:
+            exePath = conf.get('commanderPath')
+    return {serial: ", ".join(devNames) for serial, devNames in names.items()}, exePath
+
+
+def commanderFailure(dm, name, config, listRunning):
+    """Return why the amplifier of MultiClamp device *name* has no running Commander, or None.
+
+    The first call starts Commander for every configured 700B amplifier that is not running yet.
+    This must happen before the driver instance is created because it enumerates amplifiers only
+    once, and is done only once per session so that a missing amplifier does not delay every device.
+    """
+    global _commanderFailures
+    if _commanderFailures is None:
+        devices = {
+            devName: devConf for devName, devConf in dm.config.get('devices', {}).items()
+            if not (dm.disableAllDevs or devName in dm.disableDevs)
+        }
+        # this device may not come from the top-level 'devices' section
+        devices[name] = dict(config, driver='MultiClamp')
+        titles, exePath = commanderRequests(devices)
+        try:
+            _commanderFailures = startCommanders(titles, listRunning, exePath)
+        except Exception as exc:
+            # record the failure so that later devices neither retry nor launch duplicate Commanders
+            logger.exception("Could not start MultiClamp Commander")
+            _commanderFailures = dict.fromkeys(titles, f"Could not start MultiClamp Commander: {exc}")
+    return _commanderFailures.get(serialFromChannelId(config['channelID']))
 
 
 class MultiClamp(PatchClamp):
@@ -43,7 +106,11 @@ class MultiClamp(PatchClamp):
     * **icHolding** (float, optional): Default current clamp holding current (A, default: 0.0)
     
     * **dllPath** (str, optional): Path to AxMultiClampMsg.dll (usually auto-detected)
-    
+
+    * **commanderPath** (str, optional): Path to MC700B.exe, used to start Commander for a 700B
+      amplifier that is not already running. Standard install locations are searched if omitted.
+      If several MultiClamp devices set it, the first one is used for all amplifiers.
+
     * **pythonExecutable** (str, optional): Path to 32-bit python executable for 64-bit systems
     
     * **enableParameterCache** (bool, optional): Enable parameter caching for performance (default: False)
@@ -166,6 +233,10 @@ class MultiClamp(PatchClamp):
         dllPath = self.config.get('dllPath', None)
         if dllPath is not None:
             mcmod.getAxlib(dllPath)
+
+        failure = commanderFailure(dm, name, self.config, mcmod.listRunningSerials)
+        if failure is not None:
+            raise RuntimeError(failure)
 
         # Create driver instance
         mc = mcmod.MultiClamp.instance()
