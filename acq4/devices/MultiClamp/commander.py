@@ -47,7 +47,7 @@ def findCommander(configured=None):
     raise FileNotFoundError(
         "MultiClamp Commander is not running and MC700B.exe was not found in any of: "
         + "; ".join(dict.fromkeys(candidates))
-        + ". Configure the Commander path to use a different location."
+        + ". Set the commanderPath option of the MultiClamp device to use a different location."
     )
 
 
@@ -61,42 +61,47 @@ def _terminate(proc):
     proc.wait(timeout=10)
 
 
-def startCommanders(commanders, listRunning, attempts=3, attemptTimeout=20.0):
-    """Start Commander for each amplifier in *commanders* that is not already running, and return
-    the serial numbers (keys of *commanders*) of the amplifiers that are still not running.
+def startCommanders(titles, listRunning, exePath=None, attempts=3, attemptTimeout=20.0):
+    """Start Commander for each amplifier in *titles* (serial number -> window title) that is not
+    already running, and return {serial: reason} for the amplifiers that are still not running.
 
-    commanders maps amplifier serial number -> {'title': window title, 'path': MC700B.exe path
-    or None to search the standard locations}. listRunning returns the serial numbers of running
-    amplifiers.
+    listRunning returns the serial numbers of running amplifiers. *exePath* is the MC700B.exe to
+    start, or None to search the standard locations.
 
     Commander sometimes fails to find its amplifier at startup and stops at its "Select Device"
     dialog, so a Commander that has not registered its amplifier within *attemptTimeout* seconds
     is killed and started again, up to *attempts* times in total.
     """
-    if not commanders:
-        return []
-
-    def missing(candidates):
+    def missing(serials):
         running = {_normalizeSerial(sn) for sn in listRunning()}
-        return {sn: c for sn, c in candidates.items() if _normalizeSerial(sn) not in running}
+        return [sn for sn in serials if _normalizeSerial(sn) not in running]
 
-    pending = missing(commanders)
+    pending = missing(titles) if titles else []
+    if not pending:
+        return {}
+    try:
+        exe = findCommander(exePath)
+    except FileNotFoundError as exc:
+        return dict.fromkeys(pending, str(exc))
+
+    failures = {}
     procs = {}
     for attempt in range(1, attempts + 1):
-        for serial, commander in pending.items():
-            exe = findCommander(commander.get('path'))
-            cmd = buildCommand(exe, serial, commander['title'])
+        for serial in pending:
+            cmd = buildCommand(exe, serial, titles[serial])
             logger.info("Starting MultiClamp Commander (attempt %d of %d): %s", attempt, attempts, cmd)
-            procs[serial] = subprocess.Popen(cmd, cwd=os.path.dirname(exe))
+            try:
+                procs[serial] = subprocess.Popen(cmd, cwd=os.path.dirname(exe))
+            except OSError as exc:
+                failures[serial] = f"Could not start MultiClamp Commander for amplifier {serial}: {exc}"
+        pending = [sn for sn in pending if sn not in failures]
 
         deadline = time.monotonic() + attemptTimeout
-        while True:
-            pending = missing(pending)
-            if not pending or time.monotonic() >= deadline:
-                break
+        while pending and time.monotonic() < deadline:
             time.sleep(0.5)
+            pending = missing(pending)
         if not pending:
-            return []
+            break
 
         for serial in pending:
             logger.warning(
@@ -104,8 +109,10 @@ def startCommanders(commanders, listRunning, attempts=3, attemptTimeout=20.0):
             _terminate(procs[serial])
         if attempt < attempts:
             time.sleep(RELAUNCH_DELAY)
-
-    logger.error(
-        "MultiClamp Commander did not find amplifier(s) %s after %d attempts of %gs",
-        ', '.join(pending), attempts, attemptTimeout)
-    return list(pending)
+    else:
+        for serial in pending:
+            failures[serial] = (
+                f"MultiClamp Commander did not find amplifier {serial} after {attempts} attempts of "
+                f"{attemptTimeout:g}s. Check that the amplifier is powered and connected by USB.")
+            logger.error(failures[serial])
+    return failures
