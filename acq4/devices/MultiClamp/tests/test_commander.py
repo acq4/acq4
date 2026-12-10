@@ -8,9 +8,8 @@ SERIAL = '00832774'
 OTHER = '00111111'
 
 
-def test_build_command_pads_serial_and_sets_title():
-    assert commander.buildCommand('MC700B.exe', '832774', 'A, B') == ['MC700B.exe', '/S00832774', '/TA, B']
-    assert commander.buildCommand('MC700B.exe', SERIAL, 'A')[1] == '/S00832774'
+def test_build_command_sets_serial_and_title():
+    assert commander.buildCommand('MC700B.exe', SERIAL, 'A, B') == ['MC700B.exe', '/S00832774', '/TA, B']
 
 
 def test_find_commander_prefers_configured_path(tmp_path):
@@ -96,8 +95,7 @@ def test_uses_configured_path(launched):
 
 
 def test_does_not_start_running_amplifier(launched):
-    # Commander may report the serial with or without leading zeros.
-    assert commander.startCommanders({SERIAL: 'Clamp1'}, lambda: ['832774']) == {}
+    assert commander.startCommanders({SERIAL: 'Clamp1'}, lambda: [SERIAL]) == {}
     assert launched == []
 
 

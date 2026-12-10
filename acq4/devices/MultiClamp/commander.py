@@ -23,10 +23,6 @@ PROGRAM_FILES_VARS = ['ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)']
 RELAUNCH_DELAY = 2.0  # seconds between killing a stuck Commander and starting it again
 
 
-def _normalizeSerial(serial):
-    return str(serial).strip().lstrip('0')
-
-
 def findCommander(configured=None):
     """Return the path to MC700B.exe: *configured* if given, otherwise the first standard
     installation location that exists. Raises FileNotFoundError if none is found.
@@ -52,8 +48,12 @@ def findCommander(configured=None):
 
 
 def buildCommand(exe, serial, title):
-    """Return the argument list that starts Commander for amplifier *serial* with window *title*."""
-    return [exe, f"/S{str(serial).strip().zfill(8)}", f"/T{title}"]
+    """Return the argument list that starts Commander for amplifier *serial* with window *title*.
+
+    Serial numbers are used exactly as in the channelID: that is the form Commander reports, and
+    ``/S`` needs it with its leading zeros.
+    """
+    return [exe, f"/S{serial}", f"/T{title}"]
 
 
 def _terminate(proc):
@@ -73,8 +73,8 @@ def startCommanders(titles, listRunning, exePath=None, attempts=3, attemptTimeou
     is killed and started again, up to *attempts* times in total.
     """
     def missing(serials):
-        running = {_normalizeSerial(sn) for sn in listRunning()}
-        return [sn for sn in serials if _normalizeSerial(sn) not in running]
+        running = set(listRunning())
+        return [sn for sn in serials if sn not in running]
 
     pending = missing(titles) if titles else []
     if not pending:
