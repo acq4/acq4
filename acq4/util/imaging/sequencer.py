@@ -179,23 +179,31 @@ def _irregular_frames(raw_times: np.ndarray) -> np.ndarray:
     return np.concatenate(([False], irregular))
 
 
-def _linearize_frame_times(raw_times: np.ndarray, use: np.ndarray) -> np.ndarray:
-    """Return frame times from a least-squares line of raw timestamp against list index.
+def _linearize_frame_times(frames: list[Frame], raw_times: np.ndarray, use: np.ndarray) -> np.ndarray:
+    """Return frame times from a least-squares line of raw timestamp against frame number.
 
-    Only frames where *use* is True are fitted; every frame gets a time off the line.
+    The frame number is the camera frame ``id`` where every frame has one and they
+    strictly increase, so a camera that counts exposures (VimbaX) keeps a dropped frame's
+    gap; otherwise it is the list index. Ids that count images retrieved (MicroManager,
+    PVCam, Webcam) are dense and fit exactly as the index does, and tied ids (MockCamera
+    stamps a whole batch with one) fall back to it. Only frames where *use* is True are
+    fitted; every frame gets a time off the line.
 
     Raises
     ------
     ValueError
         If the fitted times do not advance.
     """
-    # list index, not frame ``id``: MicroManager, PVCam and Webcam cameras increment the
-    # id per image retrieved, not per exposure, so it does not reveal dropped frames.
-    index = np.arange(len(raw_times), dtype=float)
-    slope, offset = np.polyfit(index[use], raw_times[use], 1)
+    try:
+        number = np.array([f.info()["id"] for f in frames], dtype=float)
+    except (AttributeError, KeyError, TypeError):
+        number = None
+    if number is None or not np.all(np.diff(number) > 0):
+        number = np.arange(len(frames), dtype=float)
+    slope, offset = np.polyfit(number[use], raw_times[use], 1)
     if not slope > 0:
         raise ValueError("Cannot linearize sweep depths: frame timestamps do not advance.")
-    return slope * index + offset
+    return slope * number + offset
 
 
 def _fit_knots(obs_t: np.ndarray, obs_z: np.ndarray, knot_t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -245,9 +253,9 @@ def estimate_swept_frame_depths(frames: list[Frame], report: "dict | None" = Non
        whole step as reports approach one per frame (an observation's time is known only
        to within one frame interval). Knot times and depths are then least-squares
        fitted (:func:`_fit_knots`), so corners can fall between observations.
-    3. Correct frame times to a least-squares line of time against position in the list,
-       fitted to the regular frames
-       (:func:`_linearize_frame_times`).
+    3. Correct frame times to a least-squares line of time against frame number (the
+       camera frame id where usable, else position in the list), fitted to the regular
+       frames (:func:`_linearize_frame_times`).
     4. Read each frame's depth off the curve at its corrected time.
 
     Only for a continuous sweep that begins and ends at rest, as acquire_z_stack
@@ -287,7 +295,7 @@ def estimate_swept_frame_depths(frames: list[Frame], report: "dict | None" = Non
     irregular = _irregular_frames(raw_times)
     report["irregular_frames"] = np.flatnonzero(irregular)
     regular = ~irregular
-    times = _linearize_frame_times(raw_times, regular)
+    times = _linearize_frame_times(frames, raw_times, regular)
     frame_interval = float(np.median(np.diff(times)))
     report["frame_interval"] = frame_interval
     report["max_time_correction"] = float(np.abs(times - raw_times).max())
@@ -331,7 +339,7 @@ def estimate_swept_frame_depths(frames: list[Frame], report: "dict | None" = Non
 _RANGE_TOL = 5e-7
 
 
-def select_planes(frames: list[Frame], depths: np.ndarray) -> list[Frame]:
+def select_planes(frames: list[Frame], depths: np.ndarray, report: "dict | None" = None) -> list[Frame]:
     """Turn the frames a sweep acquired into exactly one frame per commanded plane.
 
     This is the middle of the three stages a swept stack passes through.
@@ -366,6 +374,9 @@ def select_planes(frames: list[Frame], depths: np.ndarray) -> list[Frame]:
         this is the *return* order, not the order the focus travelled in: ``acquire_z_stack``
         sweeps from start toward stop but hands these over sorted ascending, because that
         is the order its callers require.
+    report: dict | None
+        If given, filled with ``selected_indices``: the index into *frames* of the frame
+        returned for each plane.
 
     Returns
     -------
@@ -398,8 +409,8 @@ def select_planes(frames: list[Frame], depths: np.ndarray) -> list[Frame]:
         )
 
     have = np.array([f.depth for f in kept], dtype=float)
-    # _assign_nearest needs depth order. Depth ties keep sweep order, so a tie alone
-    # cannot fail the acquisition-order check below.
+    # Depth order, ties in sweep order: the order check below reads the used frames in
+    # this order, so a tie alone cannot fail it.
     travel = 1 if have[-1] >= have[0] else -1
     order = np.lexsort((travel * acquired, have))
     have, acquired = have[order], acquired[order]
@@ -413,6 +424,8 @@ def select_planes(frames: list[Frame], depths: np.ndarray) -> list[Frame]:
             "Selected frames are not in acquisition order: the sweep doubled back across "
             f"the planes (frames {used_acquired.tolist()} in depth order)."
         )
+    if report is not None:
+        report["selected_indices"] = acquired[used]
     return result
 
 
@@ -425,8 +438,8 @@ def _assign_nearest(
     is what makes the result one-to-one, and it also lets a frame go to a neighbouring
     plane when that costs the stack as a whole less than giving it to its own nearest.
 
-    The chosen frames are assigned to the planes in depth order: a shallower plane never
-    gets a deeper frame than a deeper plane. *have* must be ascending.
+    The chosen frames fill the planes in depth order: the picks' depths are monotonic in
+    the planes' depths, so no two planes swap frames. Ties in *have* are broken by index.
 
     Frames come back exactly as they arrived, still at their own measured depths: the plane
     a frame was chosen for says where it was *wanted*, not where it was. Also returns the
@@ -437,10 +450,11 @@ def _assign_nearest(
     picks = np.full(len(depths), -1, dtype=int)
     picks[rows] = cols
     assert np.all(picks >= 0), "Hungarian assignment left a plane unfilled"
-    # The solver may break a tie by crossing (plane i getting a deeper frame than plane
-    # i+1). Re-pairing the chosen frames with the planes in depth order removes crossings
-    # at no cost, since |a-x| + |b-y| <= |a-y| + |b-x| for a <= b and x <= y.
-    picks[np.argsort(depths, kind="stable")] = np.sort(picks)
+    # The solver may break a tie by crossing (a deeper plane getting a shallower frame
+    # than a shallower plane). Re-pairing the chosen frames with the planes sorted by depth
+    # removes crossings at no cost, since |a-x| + |b-y| <= |a-y| + |b-x| for a <= b and
+    # x <= y.
+    picks[np.argsort(depths, kind="stable")] = picks[np.lexsort((picks, have[picks]))]
     return [frames[j] for j in picks], picks
 
 
@@ -1299,11 +1313,9 @@ def acquire_z_stack(
                 selection["n_in_range"] = int(np.sum(
                     (linear >= depths[0] - _RANGE_TOL) & (linear <= depths[-1] + _RANGE_TOL)
                 ))
-                acquired = frames
-                frames = select_planes(acquired, depths)
+                frames = select_planes(frames, depths, report=selection)
                 if debug:
-                    index = {id(f): i for i, f in enumerate(acquired)}
-                    selected_indices = np.array([index[id(f)] for f in frames])
+                    selected_indices = selection["selected_indices"]
             except ValueError as exc:
                 fast["error"] = str(exc)
                 if not fallback_to_stepped:
@@ -1535,7 +1547,7 @@ def stamp_z_stack_planes(frames: list[Frame], z_step: float, surface_depth: "flo
     a stack whose frames are roughly evenly spaced is described by it. *z_step* measures
     global z, while the step written here runs along the transform's own z axis; the two
     agree while that axis is global z, as it is for an untilted objective. *z_step* is
-    signed in list order: frames passed deepest-first take a negative step.
+    signed in list order: frames passed in descending z take a negative step.
     ``acquire_z_stack`` passes its stack ascending.
 
     The **surface depth** is the global z of the sample surface as the operator marked it,

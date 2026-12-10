@@ -603,9 +603,9 @@ def test_stamp_z_stack_planes_is_idempotent():
     frame = InfoFrame()
     stamp_z_stack_planes([frame], 2e-6, None)
     once = np.asarray(frame.info()["transform"].matrix)[:, 2].copy()
-    stamp_z_stack_planes([InfoFrame(xform=frame.info()["transform"])], 2e-6, None)
-    stamp_z_stack_planes([frame], 2e-6, None)
-    assert np.asarray(frame.info()["transform"].matrix)[:, 2] == pytest.approx(once)
+    again = InfoFrame(xform=frame.info()["transform"])
+    stamp_z_stack_planes([again], 2e-6, None)
+    assert np.asarray(again.info()["transform"].matrix)[:, 2] == pytest.approx(once)
 
 
 def test_stamp_z_stack_planes_keeps_the_transforms_z_direction():
@@ -1055,23 +1055,40 @@ def test_estimate_swept_frame_depths_refuses_frame_times_that_do_not_advance():
         estimate_swept_frame_depths(frames)
 
 
-def test_estimate_swept_frame_depths_fits_frame_times_to_the_frame_index():
-    """Corrected times lie on a line of time against list index: close to the raw times
-    where the camera kept pace, and smoothing out a batched delivery."""
+def test_estimate_swept_frame_depths_fits_frame_times_to_frame_ids():
+    """Corrected times lie on a line of time against frame id, close to the raw times
+    where the camera kept pace, and keep the gap of a dropped frame."""
     frames, _, _ = sweep_profile("constant", 3)
     raw = np.array([f.time for f in frames])
+    ids = np.arange(len(frames)) + (np.arange(len(frames)) >= 30)  # one dropped frame after the 30th
+    for f, i in zip(frames, ids):
+        f.info()["id"] = i
+    raw = raw + 0.05 * (ids - np.arange(len(frames)))  # timestamps reflect the drop
     raw[20:22] = raw[22] - [1e-3, 0.5e-3]  # two frames delivered in a batch with frame 22
     for f, r in zip(frames, raw):
         f._time = r
     report = {}
     fit = estimate_swept_frame_depths(frames, report=report)
     times = np.array([f.time for f in frames])
-    index = np.arange(len(frames))
     assert fit["frame_times"] == pytest.approx(times)
-    assert np.polyfit(index, times, 1)[0] == pytest.approx(report["frame_interval"])
-    assert times == pytest.approx(np.polyval(np.polyfit(index, times, 1), index))
+    assert np.polyfit(ids, times, 1)[0] == pytest.approx(report["frame_interval"])
+    assert times == pytest.approx(np.polyval(np.polyfit(ids, times, 1), ids))
     assert np.abs(np.delete(times - raw, [20, 21])).max() < 5e-3
     assert report["max_time_correction"] > 0.02
+
+
+@pytest.mark.parametrize("dropped", [25, 35])
+def test_estimate_swept_frame_depths_loses_no_accuracy_to_a_dropped_frame(dropped):
+    """A camera whose ids count exposures leaves a gap where a frame was dropped; fitting
+    against the ids keeps the depth error of the sweep that dropped nothing."""
+    frames, true, _ = sweep_profile("constant", 3)
+    _, clean_err = fit_errors(frames, true)
+    frames, true, _ = sweep_profile("constant", 3)
+    for i, f in enumerate(frames):
+        f.info()["id"] = i
+    del frames[dropped]
+    _, fit_err = fit_errors(frames, np.delete(true, dropped))
+    assert fit_err < 1.1 * clean_err
 
 
 def _depths_with_ids(ids):
@@ -1084,24 +1101,15 @@ def _depths_with_ids(ids):
     return np.array([f.depth for f in frames])
 
 
-def test_estimate_swept_frame_depths_ignores_camera_frame_ids():
-    """Frame ids, whether sequential, gapped, tied or absent, do not change the fitted depths."""
-    n = len(sweep_profile("constant", 3)[0])
-    index = np.arange(n)
+def test_estimate_swept_frame_depths_falls_back_to_the_list_index_without_increasing_ids():
+    """Dense ids fit as the list index does, and tied ids -- MockCamera stamps a batch with
+    one id when its acquisition poll falls behind the frame rate -- fall back to it rather
+    than failing the sweep."""
+    index = np.arange(len(sweep_profile("constant", 3)[0]))
     absent = _depths_with_ids(None)
     assert _depths_with_ids(index) == pytest.approx(absent)
-    assert _depths_with_ids(index + 7 * (index >= 30)) == pytest.approx(absent)
     assert _depths_with_ids(index // 2) == pytest.approx(absent)
 
-
-def test_estimate_swept_frame_depths_accepts_tied_frame_ids():
-    """A sweep still fits when frames share ids, as MockCamera stamps a batch when its
-    acquisition poll falls behind the frame rate."""
-    frames, true, gap = sweep_profile("constant", 3)
-    for i, f in enumerate(frames):
-        f.info()["id"] = i // 2
-    raw_err, fit_err = fit_errors(frames, true)
-    assert fit_err < raw_err / 2
 
 # --- frames that keep pace with position reports: each report's age at exposure varies,
 # so the reported depths jitter about the true motion and are still linearized.
@@ -1194,8 +1202,8 @@ def test_select_planes_returns_planes_in_the_order_it_was_asked_for():
     assert got == sorted(got, reverse=True)
 
 
-def test_select_planes_nearest_keeps_the_frames_own_measured_depths():
-    """The nearest-frame path reports where frames were, not where they were wanted."""
+def test_select_planes_keeps_the_frames_own_measured_depths():
+    """select_planes reports where frames were, not where they were wanted."""
     depths = commanded_depths(0.0, 2e-6, 1e-6)
     frames = [MockFrame(d) for d in (0.0, 0.9e-6, 2.0e-6)]
     result = select_planes(frames, depths)
@@ -1203,7 +1211,7 @@ def test_select_planes_nearest_keeps_the_frames_own_measured_depths():
     assert [f.depth for f in result] == pytest.approx([0.0, 0.9e-6, 2.0e-6])
 
 
-def test_select_planes_nearest_never_uses_one_frame_twice():
+def test_select_planes_never_uses_one_frame_twice():
     """Two planes closest to the same frame: assignment is over the whole stack, so the
     second plane takes the next frame along rather than a duplicate."""
     depths = commanded_depths(0.0, 2e-6, 1e-6)
@@ -1248,7 +1256,7 @@ def test_select_planes_rejects_too_few_frames_in_range():
         select_planes([MockFrame(0.0), MockFrame(1e-6)], depths)
 
 
-def test_select_planes_nearest_fills_deeper_planes_with_deeper_frames():
+def test_select_planes_fills_deeper_planes_with_deeper_frames():
     """Frames bunched below the stack, which give the assignment ties, still fill the
     planes in depth order."""
     depths = commanded_depths(0.0, 3e-6, 1e-6)
@@ -1257,7 +1265,7 @@ def test_select_planes_nearest_fills_deeper_planes_with_deeper_frames():
     assert got == sorted(got)
 
 
-def test_select_planes_nearest_ordering_is_free():
+def test_select_planes_depth_ordering_is_free():
     """Depth-ordering the picks costs no accuracy: the total depth error equals the
     minimum over all assignments of those frames."""
     depths = commanded_depths(0.0, 3e-6, 1e-6)
@@ -1271,7 +1279,7 @@ def test_select_planes_nearest_ordering_is_free():
 
 
 @pytest.mark.parametrize("descending", [False, True])
-def test_select_planes_nearest_is_ascending_over_bursty_frame_spacing(descending):
+def test_select_planes_is_monotonic_over_bursty_frame_spacing(descending):
     """Randomly spaced in-range frames fill the planes monotonically, ascending or descending."""
     rng = np.random.default_rng(20261019)
     base = 70e-6
@@ -1308,8 +1316,8 @@ def test_select_planes_accepts_ties_on_a_descending_sweep():
     assert [f.depth for f in select_planes(frames, depths)] == pytest.approx([2e-6, 1e-6, 0.0])
 
 
-def test_select_planes_leaves_the_nearest_paths_transforms_alone():
-    """The nearest-frame path writes nothing onto the frames it picks."""
+def test_select_planes_leaves_the_transforms_alone():
+    """select_planes writes nothing onto the frames it picks."""
     depths = commanded_depths(0.0, 2e-6, 1e-6)
 
     class Tattling(MockFrame):
@@ -1415,9 +1423,13 @@ class SweepingMockImager(MockImager):
         last two commanded moves)."""
         park, overrun = self.moves[-2][0], self.moves[-1][0]
         return [
-            StampableFrame(d, time=i * 0.01)
-            for i, d in enumerate(np.linspace(park, overrun, self._n_swept))
+            StampableFrame(park + (overrun - park) * f, time=i * 0.01)
+            for i, f in enumerate(self._travelled(np.linspace(0.0, 1.0, self._n_swept)))
         ]
+
+    def _travelled(self, t):
+        """Share of the sweep travelled at each share *t* of its duration."""
+        return t
 
 
 class RampingMockImager(SweepingMockImager):
@@ -1429,18 +1441,12 @@ class RampingMockImager(SweepingMockImager):
     #: Share of the sweep spent accelerating, and the same again decelerating.
     ramp = 0.25
 
-    def sweptFrames(self):
-        park, overrun = self.moves[-2][0], self.moves[-1][0]
-        t = np.linspace(0.0, 1.0, self._n_swept)
+    def _travelled(self, t):
         speed = np.where(
             t < self.ramp, t / self.ramp, np.where(t > 1 - self.ramp, (1 - t) / self.ramp, 1.0)
         )
         travelled = np.concatenate(([0.0], np.cumsum(speed[1:] * np.diff(t))))
-        travelled /= travelled[-1]
-        return [
-            StampableFrame(park + (overrun - park) * f, time=i * 0.01)
-            for i, f in enumerate(travelled)
-        ]
+        return travelled / travelled[-1]
 
 
 class _SweepFuture:
