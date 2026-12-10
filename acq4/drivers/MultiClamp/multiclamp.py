@@ -66,6 +66,11 @@ def listRunningSerials():
     """Return the serial numbers (str, as reported by Commander) of the amplifiers served by
     running MultiClamp Commander instances. Uses a temporary connection, so it is safe to call
     before MultiClamp.instance().
+
+    This repeats the FindFirst/FindNext walk of MultiClamp.findMultiClamp because that one runs
+    once, on the driver's own connection, and fills the channel table. Both stop at
+    ERROR_NOERROR (end of list); here ERROR_MCCNOTOPEN (no Commander running) also means no
+    amplifiers, whereas the driver treats it as an error.
     """
     getAxlib()
     handle, err = axlib.CreateObject()
@@ -435,7 +440,7 @@ class MultiClamp:
             serial = ctypes.create_string_buffer(b'\0' * 16)
             ret = self.call(fn, pszSerialNum=serial, uBufSize=16)
         except:
-            if sys.exc_info()[1].args[0] == 6000:  ## We have reached the end of the device list
+            if sys.exc_info()[1].args[0] == axlib.ERROR_NOERROR:  ## We have reached the end of the device list
                 return None
             raise
         
