@@ -1,13 +1,8 @@
 """Automatic start of MultiClamp 700B Commander: executable discovery, command line, and
 launch / kill-and-retry behavior."""
-import sys
-
 import pytest
 
-if sys.platform != 'win32':
-    pytest.skip("MultiClamp driver is Windows-only", allow_module_level=True)
-
-from acq4.drivers.MultiClamp import commander
+from acq4.devices.MultiClamp import commander
 
 SERIAL = '00832774'
 OTHER = '00111111'
@@ -110,8 +105,8 @@ def test_kills_and_restarts_commander_that_never_finds_amplifier(launched):
 
 
 def test_gives_up_after_all_attempts(launched):
-    with pytest.raises(TimeoutError, match=SERIAL):
-        commander.startCommanders({SERIAL: _req('Clamp1')}, lambda: [], attempts=3)
+    missing = commander.startCommanders({SERIAL: _req('Clamp1'), OTHER: _req('Clamp3')}, lambda: [OTHER], attempts=3)
+    assert missing == [SERIAL]
     assert len(launched) == 3
     assert all(p.killed for p in launched)
 

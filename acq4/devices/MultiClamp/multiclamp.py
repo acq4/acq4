@@ -7,6 +7,7 @@ from MetaArray import MetaArray, axis
 from acq4.devices.PatchClamp import PatchClamp
 from pyqtgraph import multiprocess
 from .taskGUI import MultiClampTaskGui
+from .commander import startCommanders
 from ..Device import DeviceTask
 from ...util.Mutex import Mutex
 
@@ -131,6 +132,9 @@ class MultiClamp(PatchClamp):
     # remote process used to connect to commander from 32-bit python
     proc = None
 
+    # serials of the 700B amplifiers whose Commander could not be started (None until tried)
+    _missingAmplifiers = None
+
     def __init__(self, dm, config, name):
         PatchClamp.__init__(self, dm, config, name)
         self.index = None
@@ -201,14 +205,23 @@ class MultiClamp(PatchClamp):
         if dllPath is not None:
             mcmod.getAxlib(dllPath)
 
-        # Start Commander for any configured amplifier that is not running yet; this must happen
-        # before the driver instance is created because it enumerates amplifiers only once.
-        if mcmod.MultiClamp.INSTANCE is None:
-            enabled = {
+        # Start Commander for every configured 700B amplifier that is not running yet. This must
+        # happen before the driver instance is created because it enumerates amplifiers only once,
+        # and is tried only once per session so that a missing amplifier does not delay every device.
+        if MultiClamp._missingAmplifiers is None and mcmod.MultiClamp.INSTANCE is None:
+            devices = {
                 devName: devConf for devName, devConf in dm.config.get('devices', {}).items()
                 if not (dm.disableAllDevs or devName in dm.disableDevs)
             }
-            mcmod.startCommanders(commanderRequests(enabled))
+            # this device may not come from the top-level 'devices' section
+            devices[name] = dict(self.config, driver='MultiClamp')
+            MultiClamp._missingAmplifiers = startCommanders(
+                commanderRequests(devices), mcmod.listRunningSerials)
+        serial = serialFromChannelId(self.config['channelID'])
+        if serial in (MultiClamp._missingAmplifiers or ()):
+            raise TimeoutError(
+                f"MultiClamp Commander did not find amplifier {serial}. Check that the amplifier is "
+                "powered and connected by USB.")
 
         # Create driver instance
         mc = mcmod.MultiClamp.instance()

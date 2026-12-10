@@ -1,13 +1,14 @@
 """Start MultiClamp 700B Commander for amplifiers that do not have a running instance.
 
 Commander is launched once per amplifier serial number as ``MC700B.exe /S<serial> /T<title>``.
+This runs in the ACQ4 process (not the driver's remote process in ``pythonExecutable`` mode), so it
+does not need the Windows-only driver and its blocking retries are not subject to proxy timeouts.
 """
 import os
 import subprocess
 import time
 
 from acq4.logging_config import get_logger
-from .multiclamp import listRunningSerials
 
 logger = get_logger(__name__)
 
@@ -60,8 +61,9 @@ def _terminate(proc):
     proc.wait(timeout=10)
 
 
-def startCommanders(commanders, listRunning=listRunningSerials, attempts=3, attemptTimeout=20.0):
-    """Start Commander for each amplifier in *commanders* that is not already running.
+def startCommanders(commanders, listRunning, attempts=3, attemptTimeout=20.0):
+    """Start Commander for each amplifier in *commanders* that is not already running, and return
+    the serial numbers (keys of *commanders*) of the amplifiers that are still not running.
 
     commanders maps amplifier serial number -> {'title': window title, 'path': MC700B.exe path
     or None to search the standard locations}. listRunning returns the serial numbers of running
@@ -69,11 +71,10 @@ def startCommanders(commanders, listRunning=listRunningSerials, attempts=3, atte
 
     Commander sometimes fails to find its amplifier at startup and stops at its "Select Device"
     dialog, so a Commander that has not registered its amplifier within *attemptTimeout* seconds
-    is killed and started again, up to *attempts* times in total. Raises TimeoutError if any
-    amplifier is still missing after the last attempt.
+    is killed and started again, up to *attempts* times in total.
     """
     if not commanders:
-        return
+        return []
 
     def missing(candidates):
         running = {_normalizeSerial(sn) for sn in listRunning()}
@@ -95,7 +96,7 @@ def startCommanders(commanders, listRunning=listRunningSerials, attempts=3, atte
                 break
             time.sleep(0.5)
         if not pending:
-            return
+            return []
 
         for serial in pending:
             logger.warning(
@@ -104,7 +105,7 @@ def startCommanders(commanders, listRunning=listRunningSerials, attempts=3, atte
         if attempt < attempts:
             time.sleep(RELAUNCH_DELAY)
 
-    raise TimeoutError(
-        f"MultiClamp Commander did not find amplifier(s) {', '.join(pending)} after {attempts} attempts of "
-        f"{attemptTimeout:g}s. Check that the amplifier is powered and connected by USB."
-    )
+    logger.error(
+        "MultiClamp Commander did not find amplifier(s) %s after %d attempts of %gs",
+        ', '.join(pending), attempts, attemptTimeout)
+    return list(pending)
