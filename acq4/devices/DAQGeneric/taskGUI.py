@@ -137,10 +137,9 @@ class DAQGenericTaskGui(TaskGui):
     def handlePartialResult(self, result, params):
         settled = result.settlement()
         time = result.xvals('Time')
-        data = result.asarray()
-        for i, ch in enumerate(result.listColumns('Channel')):
+        for ch in result.listColumns('Channel'):
             if ch in self.channels:
-                self.channels[ch].showLiveData(time, data[i], settled.get(ch, 0), params)
+                self.channels[ch].showLiveData(time, result.row(ch), settled.get(ch, 0), params)
 
     def handleResult(self, result, params):
         for chGui in self.channels.values():

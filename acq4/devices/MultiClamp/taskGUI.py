@@ -332,9 +332,8 @@ class MultiClampTaskGui(TaskGui):
         
     def handlePartialResult(self, result, params):
         self._clearIfSequenceStarted()
-        primary = result.asarray()[result.listColumns('Channel').index('primary')]
         nSettled = result.settlement().get('primary', 0)
-        self.liveCurve.show(result.xvals('Time'), primary, nSettled, params)
+        self.liveCurve.show(result.xvals('Time'), result.row('primary'), nSettled, params)
 
     def _clearIfSequenceStarted(self):
         """Clear the input plot before the first trace of a new sequence."""

@@ -198,7 +198,6 @@ def test_no_update_interval_is_inert(daq):
     daqTask.stop()
     assert chunkCalls == []
     assert parent.events == [] and rec.snapshots == []
-    assert daqTask.settleSpecs() == {}
     assert len(daqTask.settledData(AI)) == 0
     for ch in (AI, DI, AO):
         assertSameChannelResult(daqTask.getData(ch), legacyGetData(daqTask, ch))

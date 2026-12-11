@@ -398,6 +398,38 @@ def test_reader_outliving_its_run_touches_nothing_of_the_next_run(superTaskLog, 
     assertMatchesMockData(st.getResult(), nPts)
 
 
+def test_reader_abandoned_in_a_read_that_then_fails_reports_nothing(superTaskLog, monkeypatch):
+    """A failure after its run was stopped is not reported: it would be filed under the next run."""
+    monkeypatch.setattr(superTaskModule, "_READER_JOIN_TIMEOUT", 0.05)
+    st = makeSuperTask(5000)
+    diTask = st.tasks[DI_KEY]
+    entered, release = threading.Event(), threading.Event()
+    hang = [True]
+
+    def readInto(out, offset, timeout, orig=diTask.readInto):
+        if hang[0]:
+            hang[0] = False
+            entered.set()
+            assert release.wait(5)
+            raise RuntimeError("device went away")
+        orig(out, offset, timeout)
+
+    diTask.readInto = readInto
+    errors = []
+    st.setChunkHandler(500, lambda n: None, errors.append)
+    st.start()
+    (reader,) = readerThreads()
+    try:
+        assert entered.wait(2)
+        st.stop(abort=True)
+        assert len(superTaskLog) == 1 and reader.is_alive()
+    finally:
+        release.set()
+    reader.join(2)
+    assert not reader.is_alive()
+    assert errors == []
+
+
 @pytest.mark.parametrize("chunkSize", [None, 300])
 def test_ranged_channels_get_one_column_per_daqmx_channel(chunkSize):
     nPts = 1000

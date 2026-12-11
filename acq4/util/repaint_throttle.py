@@ -32,7 +32,8 @@ class RepaintBudget:
         """Charge the time *widget* spends handling its Paint events, from now on. GUI thread only.
 
         For widgets that throttled calls make repaint; a QAbstractScrollArea (e.g. a
-        QGraphicsView) paints in its viewport(), so pass that.
+        QGraphicsView) paints in its viewport(), so pass that. Event filters installed on *widget*
+        after this call see each of its Paint events twice (see _PaintTimer).
         """
         if self._paintTimer is None:
             self._paintTimer = _PaintTimer(self)
@@ -40,7 +41,12 @@ class RepaintBudget:
 
 
 class _PaintTimer(Qt.QObject):
-    """Event filter that delivers each Paint event of the widgets it watches itself, timing it."""
+    """Event filter that delivers each Paint event of the widgets it watches itself, timing it.
+
+    Qt has no hook after an event's delivery, so the filter re-sends the event to its widget and
+    times that call. The re-send goes through every filter on the widget again: a filter installed
+    after this one (Qt activates those first) sees each Paint event twice.
+    """
 
     def __init__(self, budget):
         Qt.QObject.__init__(self)

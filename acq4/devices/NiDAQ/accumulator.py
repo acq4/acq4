@@ -144,14 +144,14 @@ class DaqChannelAccumulator:
     def update(self, raw, nRead):
         """Settle the output computable from input channel *raw* up to sample *nRead*.
 
-        *raw* is the channel's full-length raw buffer for this run. Called on the DAQ reader thread
-        with non-decreasing *nRead*.
+        *raw* is the channel's full-length raw buffer for this run (ValueError otherwise). Called
+        on the DAQ reader thread with non-decreasing *nRead*.
         """
+        self._checkLength(raw)
         j0 = self.nSettled
         j1 = self._outputCount(min(int(nRead), self._numInput))
         if j1 <= j0:
             return
-        self._checkLength(raw)
         if self._method is None:
             self.output = raw
         else:
@@ -166,7 +166,6 @@ class DaqChannelAccumulator:
         'data' becomes output. Safe to call more than once.
         """
         if self.isInput:
-            self._checkLength(res['data'])
             self.update(res['data'], self._numInput)
         info = res['info']
         if self._method is not None:

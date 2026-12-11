@@ -897,7 +897,7 @@ class _ExposureEdges:
         n = daqResult.settlement()["exposure"]
         with self._lock:
             if n > self._scanned:
-                row = daqResult.asarray()[daqResult.listColumns("Channel").index("exposure")]
+                row = daqResult.row("exposure")
                 found = exposureOnsets(row, self._scanned, n, self._startsHigh)
                 if len(found) > 0:
                     self._onsets = np.concatenate([self._onsets, found])

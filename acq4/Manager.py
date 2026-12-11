@@ -1015,7 +1015,7 @@ class Task:
         # Partial results: handlers, and the current run's PartialRun. They never involve
         # taskLock; stop() stops the emitter thread before taking taskLock.
         self._partialHandlers = []
-        self._partialLock = threading.Lock()  # guards the handler list and replacing _partialRun
+        self._partialLock = threading.Lock()  # guards the handler list
         self._partialRun = None
 
         # self.reserved = False
@@ -1348,10 +1348,11 @@ class Task:
         *result* has getResult()'s shape, {'protocol': {'startTime': ...}, devName: partial, ...},
         with every device whose partialResult() returned one (see DeviceTask.partialResult).
         Handlers run on this task's emitter thread, one call at a time, only when the task has an
-        updateInterval, and only when some device's settlement changed. A handler may keep the
-        partial results and read their settled parts from any thread at any time, and may call
-        any method of this task, including isDone(), getResult() and stop(). A handler that raises
-        is not called again this run (see reportPartialFailure()).
+        updateInterval, and only when some device's settlement changed or a partial-result error
+        was reported (partialResultErrors); a call for errors alone may hold only 'protocol'. A
+        handler may keep the partial results and read their settled parts from any thread at any
+        time, and may call any method of this task, including isDone(), getResult() and stop().
+        A handler that raises is not called again this run (see reportPartialFailure()).
         """
         with self._partialLock:
             self._partialHandlers.append(fn)
@@ -1398,8 +1399,9 @@ class Task:
 
         The one failure policy for partial results: at each thread hop (DAQ reader, this task's
         emitter, the GUI), the part that raised is disabled for the rest of the run on its first
-        failure and reported here once. Logs the error and appends one message to
-        partialResultErrors, which TaskRunner shows in its live-update report. Any thread.
+        failure and reported here once. Logs the error, appends one message to
+        partialResultErrors, which TaskRunner shows in its live-update report, and wakes the
+        emitter, whose next emission reaches the handlers even if nothing settles again. Any thread.
         """
         self._partialRun.report(source, exc)
 

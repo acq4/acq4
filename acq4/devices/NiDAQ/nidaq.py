@@ -268,8 +268,8 @@ class Task(DeviceTask):
         return acc.output[: acc.nSettled]
 
     def settleSpecs(self):
-        """Return {'': SettleSpec} if partial results were requested but cannot run, else {}."""
-        if self.parentTask().updateInterval() is None or not self.st.hasTasks():
+        """Return {'': SettleSpec} if partial results cannot run, else {}."""
+        if not self.st.hasTasks():
             return {}
         chunkSize, reason = self._chunking()
         if chunkSize is not None:

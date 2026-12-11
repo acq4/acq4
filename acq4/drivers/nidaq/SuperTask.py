@@ -356,9 +356,11 @@ class SuperTask:
     def _readChunks(self, raw, samplesRead, stop, finish):
         """Reader thread: read all input tasks in lockstep, a chunk at a time, calling the chunk handler after each.
 
-        *raw* and *samplesRead* are its run's buffers and read counts, so a reader that outlives its
-        run touches only that run. Exits when every sample is read, when *stop* is set, or on an
-        error (passed to the error handler). Once *finish* is set, reads all remaining samples as one chunk.
+        *raw* and *samplesRead* are its run's buffers and read counts. Exits when every sample is
+        read, when *stop* is set, or on an error (passed to the error handler). Once *finish* is
+        set, reads all remaining samples as one chunk. Once *stop* is set it calls neither handler:
+        that check, not the handlers, keeps a reader that outlives its run (see _joinReader) from
+        acting on the next run, whose state the handlers read and report to.
         """
         handler, onError = self._chunkHandler, self._chunkErrorHandler
         nPts = self.numPts
@@ -382,7 +384,8 @@ class SuperTask:
                     return
                 handler(target)
         except Exception as exc:
-            onError(exc)
+            if not stop.is_set():
+                onError(exc)
 
     def _joinReader(self, finish=False):
         """End the reader thread, waiting at most _READER_JOIN_TIMEOUT; no-op if there is none.

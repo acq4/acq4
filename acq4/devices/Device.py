@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from types import FrameType
 from typing import Optional, TYPE_CHECKING
 
+import pyqtgraph as pg
+
 import acq4
 from acq4.Interfaces import InterfaceMixin
 from acq4.logging_config import get_logger
@@ -341,11 +343,12 @@ class DeviceTask(object):
     def settleSpecs(self) -> dict[str, SettleSpec]:
         """Return {component: SettleSpec} for this task's partial-result components.
 
-        The parent task calls it once per run, on its own thread, after every device is configured
-        and before any partialResult() call; it may prepare state partialResult() uses. A raise
-        fails the task like a configure() error. Component '' means the device as a whole; a
-        component that will not update during the run declares SettleSpec(math.inf, reason).
-        Default {}.
+        The parent task calls it once per run, on its own thread, only when partial results are
+        on (the task has an updateInterval), after every device is configured and before any
+        partialResult() call. It may prepare state for partialResult(), but nothing else the run
+        needs: runs without partial results do not call it. A raise fails the task like a
+        configure() error. Component '' means the device as a whole; a component that will not
+        update during the run declares SettleSpec(math.inf, reason). Default {}.
         """
         return {}
 
@@ -475,6 +478,18 @@ class TaskGui(Qt.QWidget):
         so reset per-run display state in taskStarted().
         """
         pass
+
+    def liveDisplayWidgets(self):
+        """Return the widgets that handlePartialResult() repaints.
+
+        TaskRunner charges the time these widgets spend painting to the budget that paces partial
+        results across the docks, so costly live displays get fewer, not slower, repaints. It
+        asks once, when the dock gets its first partial result; widgets created later are not
+        charged. Default: the viewport of every pyqtgraph GraphicsView in this dock (PlotWidget,
+        ImageView, ...). Override to name other live views, or to leave out views that partial
+        results do not repaint.
+        """
+        return [view.viewport() for view in self.findChildren(pg.GraphicsView)]
 
     def taskSequenceStarted(self):
         """Automatically invoked before a task or sequence is started.
