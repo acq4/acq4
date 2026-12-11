@@ -236,12 +236,12 @@ def test_settle_specs():
 @pytest.mark.parametrize(
     "typ, ds, expected",
     [
-        ('ao', 1, np.arange(1.0, 1002)),
+        ('ao', 1, np.arange(1.0, 1002) ** 2),
         (
             'ao',
             3,
-            np.arange(333) * 3 + 2.0,
-        ),  # means of (1, 2, 3), (4, 5, 6), ...; 1000 and 1001 dropped
+            (27 * np.arange(333.0) ** 2 + 36 * np.arange(333.0) + 14) / 3,
+        ),  # means of (1, 4, 9), (16, 25, 36), ... (nonlinear, so mean != median); 1000², 1001² dropped
         ('do', 1, np.arange(1001, dtype=np.uint32)),
         ('do', 4, np.arange(0, 1001, 4, dtype=np.uint32)),
     ],
@@ -249,7 +249,7 @@ def test_settle_specs():
 def test_output_waveform_settles_up_front(typ, ds, expected):
     nPts = 1001
     cmd = makeCmd(ds, nPts)
-    wave = np.arange(1.0, nPts + 1) if typ == 'ao' else np.arange(nPts, dtype=np.uint32)
+    wave = np.arange(1.0, nPts + 1) ** 2 if typ == 'ao' else np.arange(nPts, dtype=np.uint32)
     acc = DaqChannelAccumulator('/Dev1/ao0', typ, cmd)
     acc.setOutputWaveform(wave)
     assert acc.nSettled == acc.numOutput

@@ -145,6 +145,8 @@ def assertResult(result, cols, data, period, last, dtype=np.float64):
     assert type(result).__name__ in ('MetaArray', 'TaskResultArray')
     arr = result.asarray()
     assert arr.dtype == dtype and arr.shape == (len(cols), data.shape[1])
+    # Expected values are computed here in a different order than the device mapping, so they may
+    # differ in the last bits; results are not required to be bit-identical to earlier versions.
     np.testing.assert_allclose(arr, data, rtol=1e-12, atol=0)
     assert len(result._info) == 3
     assert result._info[0] == {'name': 'Channel', 'cols': cols}
