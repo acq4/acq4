@@ -85,42 +85,47 @@ def pulseTrace(pulses, npts=NPTS, startHigh=False):
 
 
 class SyntheticDaq:
-    """A DAQ TaskResultArray with 'trigger' and 'exposure' rows whose settled prefix the test advances.
+    """Stands in for a DAQ device task's ResultAccumulator: 'trigger' and 'exposure' rows whose settled
+    prefix the test advances.
 
-    Unsettled samples are 0, as in DAQ partial results.
+    partialResult() wraps the one buffer, *data*, with the current settlement; unsettled samples are 0.
+    getResult() settles everything and returns *final*, a complete result over the same buffer.
     """
 
     def __init__(self, exposure, specs=None):
         self.full = np.vstack([np.zeros_like(exposure), exposure])
-        n = exposure.shape[0]
-        info = [
+        self.data = np.zeros_like(self.full)
+        self.nSettled = 0
+        self.final = TaskResultArray(
+            self.data, info=self._info(), settled=self._settlement(self.full.shape[1]), complete=True
+        )
+        self.specs = specs if specs is not None else {'exposure': SettleSpec(0.0), 'trigger': SettleSpec(0.0)}
+
+    def _info(self):
+        n = self.full.shape[1]
+        return [
             axis(name='Channel', cols=[('trigger', None), ('exposure', None)]),
             axis(name='Time', units='s', values=np.linspace(0, float(n - 1) / RATE, n)),
             {'DAQ': {'exposure': {}, 'trigger': {}}},
         ]
-        self.result = TaskResultArray(np.zeros_like(self.full), info=info)
-        self.result._initSettlement(['trigger', 'exposure'])
-        self.specs = specs if specs is not None else {'exposure': SettleSpec(0.0), 'trigger': SettleSpec(0.0)}
+
+    @staticmethod
+    def _settlement(n):
+        return {'trigger': n, 'exposure': n}
 
     def settle(self, n):
-        prev = self.result.settlement()['exposure']
         n = min(n, self.full.shape[1])
-        if n > prev:
-            self.result.asarray()[:, prev:n] = self.full[:, prev:n]
-            self.result._setSettled('exposure', n)
-            self.result._setSettled('trigger', n)
-
-    def settled(self):
-        return self.result.settlement()['exposure']
+        if n > self.nSettled:
+            self.data[:, self.nSettled:n] = self.full[:, self.nSettled:n]
+            self.nSettled = n
 
     # ResultAccumulator interface used by DAQGenericTask
     def partialResult(self):
-        return self.result
+        return TaskResultArray(self.data, info=self._info(), settled=self._settlement(self.nSettled))
 
     def getResult(self):
         self.settle(self.full.shape[1])
-        self.result._setComplete()
-        return self.result
+        return self.final
 
     def settleSpecs(self):
         return dict(self.specs)

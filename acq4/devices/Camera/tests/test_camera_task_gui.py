@@ -54,9 +54,10 @@ def test_live_image_is_the_newest_settled_frame(qtbot, dock):
     assert len(x) == NPTS // 2
 
     task._future.arrive(makeFrames(5)[3:])
-    dock.handlePartialResult(task.partialResult(), {})
+    newer = task.partialResult()
+    dock.handlePartialResult(newer, {})
     waitPainted(qtbot, dock)
-    np.testing.assert_array_equal(dock.ui.imageView.image, res.frames()[4].data())
+    np.testing.assert_array_equal(dock.ui.imageView.image, newer.frames()[4].data())
 
 
 def test_no_live_image_when_display_is_off(qtbot, dock):

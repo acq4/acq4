@@ -82,13 +82,25 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
     prev = 0
     finalFrames = final.frames()
     for res, settled, frames, complete in snaps:
-        assert res is final and not complete
+        assert not complete
         assert len(frames) == settled >= prev
         assert all(a is b for a, b in zip(frames, finalFrames))
         prev = settled
     assert 0 < prev <= len(finalFrames)
     assert final.isComplete() and final.settlement() == {'frames': len(finalFrames)}
     _checkSameAsLegacy(final, legacyGetResult(finalFrames, final.daqResult(), task.tasks['Camera']), ORDERS[1])
+
+
+def test_camera_only_task_gets_partials_on_the_timer(rig):
+    """No DAQ task notifies the emitter, so its timer delivers the frames as they arrive."""
+    dm, cam = rig
+    settled = []
+    command = {'protocol': {'duration': NPTS / RATE, 'updateInterval': 0.05}, 'Camera': {'record': True, 'params': {}}}
+    task, result = runTask(dm, command, lambda payload: settled.append(payload['Camera'].settlement()['frames']))
+    final = result['Camera']
+    assert task.partialResultErrors == []
+    assert settled == sorted(set(settled))
+    assert len([s for s in settled if 0 < s < len(final.frames())]) >= 2
 
 
 @pytest.mark.parametrize('interval', [None, 0.05])
@@ -144,8 +156,7 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
 
 
 def test_reexecuted_task_returns_the_new_run(rig):
-    # camera only: DAQGenericTask drops its channels' lowLevelConf after a run, so a re-executed
-    # task loses the mock exposure wave
+    # camera only: a re-executed NiDAQ task would create its DAQmx channels a second time
     dm, cam = rig
     command = {'protocol': {'duration': NPTS / RATE}, 'Camera': {'record': True, 'params': {}}}
     task, result = runTask(dm, command)

@@ -1,4 +1,5 @@
 """Results of DAQGenericTask subclasses (Laser, MockClamp) on the mock NiDAQ, against their original getResult."""
+import math
 import threading
 
 import numpy as np
@@ -13,7 +14,7 @@ from acq4.tests.task_fakes import FakeManager
 from acq4.devices.DAQGeneric.tests.legacy_subclass_results import legacyLaserGetResult, legacyMockClampGetResult
 from acq4.devices.Laser.Laser import LaserTask
 from acq4.devices.MockClamp.MockClamp import MockClampTask, ivModes
-from acq4.util.partial_results import TaskResultArray
+from acq4.util.partial_results import SettleSpec, TaskResultArray
 
 RATE = 50_000.0
 NPTS = 10_000  # 0.2 s
@@ -83,7 +84,8 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
     final = result['Laser1']
 
     assert len(rec.calls) >= 2 and all('Laser1' not in call['keys'] for call in rec.calls)
-    assert laserTask.partialResult() is None and laserTask.settleSpecs() == {}
+    assert laserTask.partialResult() is None
+    assert task.settleSpecs()['Laser1'] == {'': SettleSpec(math.inf, "laser result is assembled when the task ends")}
     assert type(final) is MetaArray
     assert laser.lastResult is final
 
@@ -93,10 +95,11 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
         def writeFile(self, obj, name):
             written.append(obj)
 
-    laserTask.storeResult(_Dir())  # calls getResult() again
-    assert laserTask.getResult() is final and written == [final]
-    assert final._info[0]['cols'] == [{'name': 'shutter', 'units': None}, column]
-    assert final.shape == (2, NPTS // ds)
+    laserTask.storeResult(_Dir())  # calls getResult() again: the same result, column appended once
+    for res in (final, written[0]):
+        assert res._info[0]['cols'] == [{'name': 'shutter', 'units': None}, column]
+        assert res.shape == (2, NPTS // ds)
+    np.testing.assert_array_equal(written[0].asarray(), final.asarray())
     assertSameResult(final, legacyLaserGetResult(laserTask), buffered=['shutter'])
 
 
@@ -152,7 +155,7 @@ class FakeMockClamp:
 
 
 @pytest.mark.parametrize('interval', [INTERVAL, None])
-def test_mock_clamp_result_is_the_partial_object(dm, interval):
+def test_mock_clamp_partials_and_result(dm, interval):
     clamp = FakeMockClamp(dm)
     rec = PartialRecorder('Clamp1')
     protocol = {'duration': NPTS / RATE}
@@ -168,7 +171,6 @@ def test_mock_clamp_result_is_the_partial_object(dm, interval):
     final = result['Clamp1']
 
     assert isinstance(final, TaskResultArray)
-    assert clampTask.getResult() is final
     assert final._info[-1]['ClampState'] is clampTask.ampState
     assert final._info[-1]['startTime'] == final._info[-1]['DAQ']['command']['startTime'] is not None
     if interval is None:
@@ -180,7 +182,7 @@ def test_mock_clamp_result_is_the_partial_object(dm, interval):
     assertSameResult(final, legacyMockClampGetResult(clampTask), buffered=['command', 'primary'])
 
 
-def test_axopatch200_result_is_the_partial_object(qtbot, dm):
+def test_axopatch200_partials_and_result(qtbot, dm):
     from acq4.devices.AxoPatch200.AxoPatch200 import AxoPatch200
     from acq4.devices.DAQGeneric.tests.legacy_daqgeneric_result import legacyGetResult
 
@@ -215,5 +217,8 @@ def test_axopatch200_result_is_the_partial_object(qtbot, dm):
             written.append(obj)
 
     axoTask.storeResult(_Dir())
-    assert written == [final] and final._info[-1]['ClampState'] == axoTask.ampState
+    (stored,) = written
+    np.testing.assert_array_equal(stored.asarray(), final.asarray())
+    assert stored._info[-1]['ClampState'] == axoTask.ampState
+    assert stored._info[0]['cols'] == final._info[0]['cols']
     axo.modeDialog.close()

@@ -61,10 +61,10 @@ def runTask(dm, command, handler=None):
 
 
 def checkPartials(recorder, final, outputs=()):
-    """Check *recorder*'s partials against the *final* result object.
+    """Check *recorder*'s partials against the *final* result.
 
-    Every partial is *final* itself, full-length in time, with non-decreasing settlement whose
-    values equal the final ones exactly; *outputs* are settled from the first.
+    Every partial is full-length in time, with non-decreasing settlement whose values, as
+    delivered, equal the final ones exactly; *outputs* are settled from the first.
     """
     assert len(recorder.calls) >= 2
     data = final.asarray()
@@ -72,7 +72,6 @@ def checkPartials(recorder, final, outputs=()):
     n = data.shape[1]
     prev = dict.fromkeys(names, 0)
     for call in recorder.calls:
-        assert call['obj'] is final
         assert call['nTime'] == n
         assert not call['complete']
         assert set(call['settled']) == set(names)

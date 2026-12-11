@@ -1,14 +1,14 @@
 """Per-channel NI-DAQ result processing (downsampling), computed incrementally while the record is acquired."""
 
 import logging
+from typing import NamedTuple, Optional
 
 import numpy as np
 
+from acq4.drivers.nidaq.SuperTask import RAW_DTYPES
 from acq4.util.partial_results import SettleSpec
 
 _defaultLogger = logging.getLogger(__name__)
-
-_RAW_DTYPES = {'ai': np.float64, 'di': np.uint32, 'ao': np.float64, 'do': np.uint32}  # expected until known
 
 
 def checkCommand(cmd):
@@ -28,10 +28,31 @@ def checkCommand(cmd):
         raise ValueError(f"DAQ downsampling must be a whole number (got {ds!r})")
 
 
+def binSize(cmd):
+    """Return the number of input samples per output sample for DAQ task command *cmd*."""
+    ds = cmd.get('downsample', 1)
+    return int(ds) if ds > 1 else 1
+
+
+def meanDownsample(data, ds):
+    """Return the mean of each complete bin of *ds* samples of 1-D *data*; a trailing partial bin is dropped."""
+    n = data.shape[0] // ds
+    return data[: n * ds].reshape(n, ds).mean(axis=1)
+
+
 def _sameArray(a, b):
     if a.dtype != b.dtype or a.shape != b.shape:
         return False
     return np.array_equal(a, b, equal_nan=a.dtype.kind in 'fc')
+
+
+class ChannelLayout(NamedTuple):
+    """What a device task needs to know about one DAQ channel's getData() output."""
+
+    numOutput: int  # number of output samples
+    rate: float  # output sample rate (Hz)
+    dtype: np.dtype
+    settleSpec: Optional[SettleSpec]  # None for output channels: settled before the run starts
 
 
 class DaqChannelAccumulator:
@@ -44,26 +65,28 @@ class DaqChannelAccumulator:
         chanType: 'ai', 'ao', 'di' or 'do'.
         numOutput: length of output.
         outputRate: output sample rate (Hz).
-        output: 1-D array; output[:nSettled] holds final values. May be replaced by a new array
-            (reset(), setOutputWaveform(), first update()); copy out of it rather than keep it.
-        nSettled: settled output samples; never decreases within a run.
+        output: 1-D array; output[:nSettled] holds final values. Input channels get a new array
+            at each reset(), output channels at each setOutputWaveform().
+        nSettled: settled output samples; never decreases within a run. Set after the values it
+            covers are written, so output[:nSettled] may be read from another thread.
         settleDepth: input samples behind the acquisition edge at which output settles.
         settleSpec: SettleSpec for settleDepth.
 
     Output channels (ao/do) are settled by setOutputWaveform(); input channels by update().
+    *cmd* must pass checkCommand().
     """
 
     def __init__(self, channel, chanType, cmd, logger=None):
-        """*cmd* is the DAQ task command (rate, numPts, downsample); raises ValueError as checkCommand()."""
-        checkCommand(cmd)
+        """*cmd* is the DAQ task command (rate, numPts, downsample)."""
         self.channel = channel
         self.chanType = chanType
+        self.isInput = chanType in ('ai', 'di')
         self._logger = logger if logger is not None else _defaultLogger
         self._numInput = int(cmd['numPts'])
         rate = cmd['rate']
         ds = cmd.get('downsample', 1)
         self._dsCmd = ds  # as given; recorded in the result info
-        self._ds = int(ds) if ds > 1 else 1
+        self._ds = binSize(cmd)
         if self._ds == 1:
             self._method = None
         else:
@@ -71,7 +94,7 @@ class DaqChannelAccumulator:
         self.numOutput = self._outputCount(self._numInput)
         self.outputRate = rate / ds if ds > 1 else rate
 
-        if chanType in ('ao', 'do'):
+        if not self.isInput:
             self.settleDepth, reason = 0, "output waveform"
         elif self._method == 'mean':
             self.settleDepth, reason = self._ds - 1, f"{self._ds}x mean downsampling"
@@ -79,8 +102,16 @@ class DaqChannelAccumulator:
             self.settleDepth, reason = 0, ""
         self.settleSpec = SettleSpec(self.settleDepth / rate, reason)
 
-        self.output = np.empty(self.numOutput, dtype=self._outputDtype(_RAW_DTYPES[chanType]))
         self.reset()
+
+    def layout(self):
+        """Return this channel's ChannelLayout. For output channels, valid once setOutputWaveform() ran."""
+        return ChannelLayout(
+            self.numOutput,
+            self.outputRate,
+            self.output.dtype,
+            self.settleSpec if self.isInput else None,
+        )
 
     def _outputCount(self, nIn):
         """Return the number of output samples computable from the first *nIn* input samples."""
@@ -90,47 +121,37 @@ class DaqChannelAccumulator:
             return -(-nIn // self._ds)
         return nIn
 
-    def _outputDtype(self, rawDtype):
-        if self._method == 'mean':
-            return np.zeros((1, self._ds), dtype=rawDtype).mean(axis=1).dtype
-        return np.dtype(rawDtype)
-
     def _compute(self, raw, j0, j1):
         """Return output samples [j0, j1) from *raw*, which holds at least the input they need."""
         ds = self._ds
         if self._method == 'mean':
-            return raw[j0 * ds:j1 * ds].reshape(j1 - j0, ds).mean(axis=1)
+            return meanDownsample(raw[j0 * ds : j1 * ds], ds)
         if self._method == 'subsample':
-            return raw[j0 * ds:j1 * ds:ds]
+            return raw[j0 * ds : j1 * ds : ds]
         return raw[j0:j1]
 
-    def reset(self, rawDtype=None):
-        """Start a new run: discard settled values.
-
-        *rawDtype* is the dtype of the channel's raw buffer, if known.
-        """
+    def reset(self):
+        """Start a new run: discard settled values."""
         self._finalized = False
         self.nSettled = 0
-        if rawDtype is not None:
-            self._useRawDtype(rawDtype)
-
-    def _useRawDtype(self, rawDtype):
-        dtype = self._outputDtype(rawDtype)
-        if self.chanType in ('ai', 'di') and self.output.dtype != dtype:
+        if self.isInput:
+            probe = np.zeros((1, self._ds), dtype=RAW_DTYPES[self.chanType])
+            dtype = probe.mean(axis=1).dtype if self._method == 'mean' else probe.dtype
             self.output = np.empty(self.numOutput, dtype=dtype)
+        else:
+            self.output = None  # until setOutputWaveform()
 
     def _checkLength(self, data):
         if data.shape != (self._numInput,):
-            raise ValueError(f"{self.channel}: expected {self._numInput} samples, got shape {data.shape}")
+            raise ValueError(
+                f"{self.channel}: expected {self._numInput} samples, got shape {data.shape}"
+            )
 
     def setOutputWaveform(self, waveform):
         """Fill output from the full *waveform* written to this output channel and mark it all settled."""
         waveform = np.asarray(waveform)
         self._checkLength(waveform)
-        values = self._compute(waveform, 0, self.numOutput)
-        if self.output.dtype != values.dtype:
-            self.output = np.empty(self.numOutput, dtype=values.dtype)
-        self.output[...] = values
+        self.output = np.array(self._compute(waveform, 0, self.numOutput))
         self.nSettled = self.numOutput
 
     def update(self, raw, nAcquired):
@@ -139,7 +160,7 @@ class DaqChannelAccumulator:
         *raw* is the channel's full-length raw buffer. Called on the DAQ reader thread with
         non-decreasing *nAcquired*. No-op for output channels and once finalized.
         """
-        if self._finalized or self.chanType not in ('ai', 'di'):
+        if self._finalized or not self.isInput:
             return
         self._advance(raw, nAcquired)
 
@@ -150,8 +171,6 @@ class DaqChannelAccumulator:
         if j1 <= j0:
             return
         self._checkLength(raw)
-        if j0 == 0:
-            self._useRawDtype(raw.dtype)
         self.output[j0:j1] = self._compute(raw, j0, j1)
         self.nSettled = j1
 
@@ -164,10 +183,10 @@ class DaqChannelAccumulator:
         Safe to call more than once.
         """
         raw = res['data']
-        if self.chanType in ('ai', 'di'):
+        if self.isInput:
             self._checkLength(raw)
             self._advance(raw, self._numInput)
-        elif self.nSettled < self.numOutput:
+        elif self.output is None:
             self.setOutputWaveform(raw)
         else:
             self._checkLength(raw)

@@ -6,6 +6,7 @@ import time
 import numpy as np
 import pytest
 
+from acq4.drivers.nidaq import SuperTask as superTaskModule
 from acq4.drivers.nidaq.mock import MockNIDAQ
 from acq4.tests.task_fakes import readerThreads, waitUntil
 
@@ -88,13 +89,9 @@ def assertMatchesMockData(result, nPts):
     np.testing.assert_array_equal(ao[0], np.clip(aoWave(nPts), -10, 10))
 
 
-def test_no_chunk_handler_no_reader_and_legacy_result():
+def test_no_chunk_handler_no_reader_and_whole_record_result():
     nPts = 1003
     st = makeSuperTask(nPts)
-    for key in (AI_KEY, DI_KEY):
-        def readInto(*args):
-            raise AssertionError("readInto used without a chunk handler")
-        st.tasks[key].readInto = readInto
     assert st.samplesAcquired() == 0
     st.start()
     assert readerThreads() == []
@@ -157,24 +154,53 @@ def test_chunked_run_matches_unchunked_run():
     assert readerThreads() == []
 
 
-def test_failing_handler_is_logged_once_and_reading_continues(superTaskLog):
+def test_failing_handler_stops_chunked_reads_and_is_reported_once():
     nPts, chunk = 5000, 500
     st = makeSuperTask(nPts)
-    calls = []
+    calls, errors = [], []
 
     def onChunk(nAcquired):
         calls.append(nAcquired)
         raise RuntimeError("handler broke")
 
-    st.setChunkHandler(chunk, onChunk)
+    st.setChunkHandler(chunk, onChunk, errors.append)
     st.start()
-    waitUntil(lambda: st.samplesAcquired() == nPts)
+    waitUntil(lambda: readerThreads() == [])
+    assert st.samplesAcquired() == chunk
     waitUntil(st.isDone)
     st.stop()
 
     assert calls == [chunk]
-    assert len(superTaskLog) == 1 and "handler" in superTaskLog[0].getMessage()
-    assertMatchesMockData(st.getResult(), nPts)
+    assert [str(e) for e in errors] == ["handler broke"]
+    assertMatchesMockData(st.getResult(), nPts)  # the final read gets the rest
+
+
+def test_reader_outliving_the_join_timeout_is_logged_and_exits_at_its_next_check(superTaskLog, monkeypatch):
+    monkeypatch.setattr(superTaskModule, "_READER_JOIN_TIMEOUT", 0.05)
+    st = makeSuperTask(60_000)  # 0.6 s
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def onChunk(nAcquired):
+        calls.append(nAcquired)
+        entered.set()
+        release.wait(5)
+
+    st.setChunkHandler(1000, onChunk)
+    st.start()
+    (reader,) = readerThreads()
+    try:
+        assert entered.wait(2)
+        st.stop(abort=True)  # returns although the reader is still in its handler
+        assert reader.is_alive()
+        assert [r.getMessage() for r in superTaskLog] == [
+            "NI-DAQ chunk reader did not exit within 0.05 s; continuing without it"
+        ]
+    finally:
+        release.set()
+    reader.join(2)
+    assert not reader.is_alive()
+    assert calls == [1000]  # stopped at its next check, without reading on
 
 
 def test_slow_handler_loses_no_data():
@@ -249,11 +275,11 @@ def test_reader_waits_on_unstarted_clock_and_stops_promptly():
     assert not reader.is_alive()
 
 
-def test_read_error_ends_reader_and_is_reported_by_final_read(superTaskLog):
+def test_read_error_ends_reader_and_is_reported_by_final_read():
     nPts = 5000
     st = makeSuperTask(nPts)
     task = st.tasks[DI_KEY]
-    reads = []
+    reads, errors = [], []
 
     def readInto(out, offset, timeout, orig=task.readInto):
         reads.append(offset)
@@ -263,10 +289,10 @@ def test_read_error_ends_reader_and_is_reported_by_final_read(superTaskLog):
 
     task.readInto = readInto
     stops = recordTaskStops(st)
-    st.setChunkHandler(500, lambda n: None)
+    st.setChunkHandler(500, lambda n: None, errors.append)
     st.start()
     waitUntil(lambda: readerThreads() == [])
-    assert any("chunk" in r.getMessage() for r in superTaskLog)
+    assert [str(e) for e in errors] == ["boom"]
     nReads = len(reads)
 
     waitUntil(st.isDone)
@@ -291,6 +317,24 @@ def test_output_channel_data_and_channel_errors():
     result = runToCompletion(st)
     np.testing.assert_array_equal(st.getResult(AO_CHAN)["data"], out)
     np.testing.assert_array_equal(result[AO_KEY]["data"][0], out)
+
+
+def test_output_channel_data_matches_the_result_for_mixed_dtypes():
+    """Waveforms of different dtypes on one task: each channel's outputChannelData() is its result row."""
+    nPts = 1000
+    st = MockNIDAQ().createSuperTask()
+    st.addChannel("/Dev1/ai0", "ai")
+    st.addChannel("/Dev1/ao0", "ao")
+    st.addChannel("/Dev1/ao1", "ao")
+    st.setWaveform("/Dev1/ao0", np.arange(nPts, dtype=np.int16) % 7)
+    st.setWaveform("/Dev1/ao1", np.linspace(-12.0, 3.0, nPts, dtype=np.float32))
+    st.configureClocks(rate=RATE, nPts=nPts)
+    before = {ch: st.outputChannelData(ch) for ch in ("/Dev1/ao0", "/Dev1/ao1")}
+    runToCompletion(st)
+    for ch, data in before.items():
+        row = st.getResult(ch)["data"]
+        assert data.dtype == row.dtype == np.float32
+        np.testing.assert_array_equal(data, row)
 
 
 def test_rerun_keeps_previous_result():

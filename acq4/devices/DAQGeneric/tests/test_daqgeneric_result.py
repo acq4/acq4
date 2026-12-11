@@ -11,7 +11,7 @@ from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
     WaveDAQ, PartialRecorder, assertSameResult, assertSameValue, checkPartials, runTask, stripValidSamples,
 )
-from acq4.tests.task_fakes import FakeManager, readerThreads, waitUntil
+from acq4.tests.task_fakes import FakeManager, emitterThreads, readerThreads, waitUntil
 from acq4.devices.DAQGeneric.tests.legacy_daqgeneric_result import legacyGetResult
 from acq4.util.partial_results import TaskResultArray
 
@@ -85,7 +85,7 @@ def taskCommand(daqCmd=None, interval=None, channels=('In0', 'In1', 'Dig', 'Out'
 
 
 @pytest.mark.parametrize('variant', list(DAQ_VARIANTS))
-def test_partials_are_the_final_object_and_final_matches_original(rig, variant):
+def test_partials_are_settled_prefixes_of_the_final_result_and_final_matches_original(rig, variant):
     dm, gen = rig
     rec = PartialRecorder('Gen')
     task, result = runTask(dm, taskCommand(DAQ_VARIANTS[variant], interval=INTERVAL), rec)
@@ -96,18 +96,19 @@ def test_partials_are_the_final_object_and_final_matches_original(rig, variant):
     assert task.partialResultErrors == []
     checkPartials(rec, final, outputs=('Out', 'DOut'))
     assert all(call['keys'] == {'protocol', 'Gen'} for call in rec.calls)
-    assert genTask.getResult() is final
-    assert genTask.partialResult() is final
 
     specs = genTask.settleSpecs()
     assert set(specs) == {'In0', 'In1', 'Dig'}
-    last = rec.calls[-1]['settled']
-    for ch, spec in specs.items():
-        assert spec.updates
-        assert last[ch] == final.shape[1]  # the last chunk settles everything
+    assert all(spec.updates for spec in specs.values())
     assert any(0 < call['settled']['In0'] < final.shape[1] for call in rec.calls)
 
     assertSameResult(final, legacyGetResult(genTask), buffered=['In0', 'In1', 'Dig', 'Out', 'DOut'])
+
+    again = genTask.getResult()  # equal, with info of its own
+    np.testing.assert_array_equal(again.asarray(), final.asarray())
+    again._info[0]['cols'].append({'name': 'extra'})
+    again._info[-1]['extra'] = True
+    assert len(final._info[0]['cols']) == 5 and 'extra' not in final._info[-1]
 
 
 @pytest.mark.parametrize('variant', ['plain', 'downsample3', 'downsample10'])
@@ -120,7 +121,7 @@ def test_no_update_interval_is_inert_and_matches_original(rig, variant):
     assert rec.calls == []
     assert isinstance(final, TaskResultArray) and final.isComplete()
     assert final.settlement() == dict.fromkeys(['In0', 'In1', 'Dig', 'Out', 'DOut'], final.shape[1])
-    assert genTask.getResult() is final and genTask.partialResult() is final
+    assert rec.calls == [] and emitterThreads() == []
     assertSameResult(final, legacyGetResult(genTask), buffered=['In0', 'In1', 'Dig', 'Out', 'DOut'])
 
 
@@ -155,45 +156,76 @@ def test_no_buffered_channels_returns_none(rig):
     assert len(rec.calls) >= 2
 
 
-def test_mismatched_lengths_raise_as_before(rig):
+def test_mismatched_lengths_raise_as_before(rig, caplog):
     """ai is mean-downsampled to floor(n/3) samples but di is subsampled to ceil(n/3): the original raises."""
     dm, gen = rig
-    task, result = runTask(dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'Dig'),
-                                           npts=NPTS + 1))
+    with caplog.at_level(logging.ERROR, logger='acq4'):
+        task, result = runTask(dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'Dig'),
+                                               npts=NPTS + 1))
     genTask = task.tasks['Gen']
     assert result['Gen'] is None  # Manager.Task logged the error
-    assert genTask.partialResult() is None
+    (msg,) = task.partialResultErrors  # the first partial raised too, once
+    assert "device 'Gen'" in msg and 'different lengths' in msg
+    assert any(r.getMessage() == msg for r in caplog.records)
+    assert any(r.getMessage().startswith("Error getting result for task Gen") for r in caplog.records)
+    with pytest.raises(ValueError):
+        genTask.partialResult()
     with pytest.raises(ValueError):
         genTask.getResult()
     with pytest.raises(ValueError):
         legacyGetResult(genTask)
 
 
-def test_partial_layout_mismatch_raises(rig, caplog):
+def test_channels_on_two_daqs(rig):
+    """One device's channels split over two DAQ devices, each with its own chunk reader."""
     dm, gen = rig
-    rec = PartialRecorder('Gen')
-    task, _ = runTask(dm, taskCommand(interval=INTERVAL, channels=('In0', 'Out')), rec)
-    genTask = task.tasks['Gen']
-    partial = rec.calls[-1]['obj']
-    # stand-in for a partial result whose layout disagrees with the final data
-    genTask._resultAcc._complete = False
-    genTask._resultAcc._result = TaskResultArray(np.zeros((2, 5)), info=partial.infoCopy()[:1] + [{}, {}])
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        with pytest.raises(RuntimeError, match="layout"):
-            genTask.getResult()
-    assert any('layout' in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+    WaveDAQ(dm, name='DAQ2', waves={AI1: aiWave(1.0)})
+    channels = {
+        'In0': dict(CHANNELS['In0']),
+        'In1': dict(CHANNELS['In1'], device='DAQ2'),
+        'Out': dict(CHANNELS['Out']),
+    }
+    DAQGeneric(dm, {'channels': channels}, 'Split')
+    command = taskCommand({'downsample': 3}, interval=INTERVAL, channels=())
+    del command['Gen']
+    command['DAQ2'] = dict(command['DAQ'])
+    command['Split'] = genCommand(('In0', 'In1', 'Out'))
+    task = ManagerTask(dm, command)
+    wakes = []
+    emit = task._emitPartialResults
+    task._emitPartialResults = lambda: (wakes.append(None), emit())
+    rec = PartialRecorder('Split')
+    task.addPartialResultHandler(rec)
+    task.execute(block=False)
+    waitUntil(task.isDone)
+    final = task.getResult()['Split']
+    waitUntil(lambda: readerThreads() == [])
+    splitTask = task.tasks['Split']
+
+    assert {ch: t.devName() for ch, t in splitTask.daqTasks.items()} == {'In0': 'DAQ', 'In1': 'DAQ2', 'Out': 'DAQ'}
+    assert task.partialResultErrors == []
+    checkPartials(rec, final, outputs=('Out',))
+    assert len(rec.calls) <= len(wakes)  # at most one emission per wake
+    for ch in ('In0', 'In1'):
+        assert any(0 < call['settled'][ch] < final.shape[1] for call in rec.calls), ch
+    assertSameResult(final, legacyGetResult(splitTask), buffered=['In0', 'In1', 'Out'])
 
 
-def test_settled_values_that_disagree_with_the_final_data_raise(rig, caplog):
+def test_get_result_leaves_the_command_intact(rig):
+    """The result's 'Protocol' info omits waveforms without removing them from the task's command."""
     dm, gen = rig
-    task, result = runTask(dm, taskCommand(interval=INTERVAL, channels=('In0', 'Out')), PartialRecorder('Gen'))
-    genTask = task.tasks['Gen']
-    genTask._resultAcc._complete = False  # as if getResult() had not run yet
-    result['Gen'].asarray()[0, 0] += 1.0
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        with pytest.raises(RuntimeError, match="differs from its published settled values"):
-            genTask.getResult()
-    assert any(r.levelno == logging.ERROR for r in caplog.records)
+    command = taskCommand(interval=INTERVAL, channels=('In0', 'Out'))
+    wave = command['Gen']['Out']['command']
+    results = []
+    for _ in range(2):  # a second task from the same command
+        task, result = runTask(dm, command)
+        task.tasks['Gen'].getResult()  # as storeResult() does
+        results.append(result['Gen'])
+        assert command['Gen']['Out']['command'] is wave
+    first, second = results
+    assert 'command' not in first._info[-1]['Protocol']['Out']
+    assert first.listColumns('Channel') == second.listColumns('Channel') == ['In0', 'Out']
+    np.testing.assert_array_equal(second['Out'].asarray(), first['Out'].asarray())
 
 
 def test_failed_partials_are_flagged_and_final_matches_original(rig):
@@ -203,20 +235,20 @@ def test_failed_partials_are_flagged_and_final_matches_original(rig):
     task.addPartialResultHandler(rec)
     daqTask = task.tasks['DAQ']
     calls = []
-    origAccumulator = daqTask.channelAccumulator
+    origAddChannel = daqTask.addChannel
 
-    def channelAccumulator(channel):
-        acc = origAccumulator(channel)
-        if acc.channel == AI1 and 'update' not in vars(acc):
+    def addChannel(channel, *args, **kwargs):
+        origAddChannel(channel, *args, **kwargs)
+        acc = daqTask._accumulators[daqTask.st.absChanName(channel)]
+        if acc.channel == AI1:
             def flakyUpdate(raw, n, orig=acc.update):
                 calls.append(n)
                 if len(calls) == 3:
                     raise RuntimeError("transient accumulator failure")
                 return orig(raw, n)
             acc.update = flakyUpdate
-        return acc
 
-    daqTask.channelAccumulator = channelAccumulator
+    daqTask.addChannel = addChannel
     task.execute(block=False)
     waitUntil(task.isDone)
     final = task.getResult()['Gen']
@@ -228,7 +260,7 @@ def test_failed_partials_are_flagged_and_final_matches_original(rig):
     assert daq['In1']['partialsFailed'] is True
     assert 'partialsFailed' not in daq['In0'] and 'partialsFailed' not in daq['Out']
     assert len(task.partialResultErrors) == 1 and AI1 in task.partialResultErrors[0]
-    assert rec.calls[-1]['settled']['In1'] < final.shape[1] == rec.calls[-1]['settled']['In0']
+    assert max(c['settled']['In1'] for c in rec.calls) < max(c['settled']['In0'] for c in rec.calls)
     checkPartials(rec, final, outputs=('Out',))
     legacy = legacyGetResult(genTask)  # the same DAQ task, so its info is flagged too
     assertSameResult(final, legacy, buffered=['In0', 'In1', 'Out'])
@@ -238,7 +270,7 @@ def test_failed_partials_are_flagged_and_final_matches_original(rig):
     np.testing.assert_array_equal(final.asarray(), unfailed['Gen'].asarray())
 
 
-def test_store_result_writes_the_same_object(rig, tmp_path):
+def test_store_result_writes_the_final_result(rig, tmp_path):
     from acq4.util import DataManager
     dm, gen = rig
     task, result = runTask(dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'Out')))
@@ -252,7 +284,10 @@ def test_store_result_writes_the_same_object(rig, tmp_path):
             written.append((obj, name))
 
     genTask.storeResult(_Dir())
-    assert written == [(final, 'Gen')]
+    ((obj, name),) = written
+    assert name == 'Gen'
+    np.testing.assert_array_equal(obj.asarray(), final.asarray())
+    assertSameValue(obj.infoCopy(), final.infoCopy())
 
     dh = DataManager.getDirHandle(str(tmp_path))
     dh.writeFile(final, 'Gen')
@@ -286,21 +321,6 @@ def test_filter_commands_are_refused(rig, daqCmd):
         ManagerTask(dm, taskCommand(daqCmd, interval=INTERVAL))
 
 
-def test_get_result_raises_for_a_stuck_listener(rig, caplog, monkeypatch):
-    from acq4.devices.DAQGeneric import resultAccumulator
-    monkeypatch.setattr(resultAccumulator, '_FINISH_LOCK_TIMEOUT', 0.05)
-    dm, gen = rig
-    task, _ = runTask(dm, taskCommand(interval=INTERVAL, channels=('In0', 'Out')), PartialRecorder('Gen'))
-    genTask = task.tasks['Gen']
-    genTask._resultAcc._complete = False  # as if getResult() had not run yet
-    with genTask._resultAcc._lock:  # held by a chunk listener that never returns
-        with caplog.at_level(logging.ERROR, logger='acq4'):
-            with pytest.raises(RuntimeError, match="did not finish updating"):
-                genTask.getResult()
-    assert any('did not finish updating' in r.getMessage() and r.levelno == logging.ERROR
-               for r in caplog.records)
-
-
 class _TelegraphUnitsGeneric(DAQGeneric):
     """DAQGeneric whose getChanUnits() stands in for a hardware read; records the calling threads."""
 
@@ -323,4 +343,5 @@ def test_device_units_are_only_read_on_the_task_thread():
     checkPartials(rec, final)
     assert gen.unitThreads and set(gen.unitThreads) == {threading.current_thread()}
     assert final._info[0]['cols'] == [{'name': 'In0', 'units': 'A'}]
+    assert all(call['obj']._info[0]['cols'] == final._info[0]['cols'] for call in rec.calls)
     assertSameResult(final, legacyGetResult(task.tasks['Gen']), buffered=['In0'])

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
+from typing import Callable
 
 from MetaArray import MetaArray
+
+EMITTER_THREAD_PREFIX = "Task partial results"  # PartialResultEmitter thread names start with this
 
 
 @dataclass(frozen=True)
@@ -31,49 +35,78 @@ class SettleSpec:
 
 
 class SettlementMixin:
-    """Per-component count of settled (final) values on a result object.
+    """How much of a result object is settled (final), fixed when the object is made.
 
-    Components are channel names for DAQ devices, 'frames' for cameras. Producers call
-    _initSettlement() before use, then _setSettled() and _setComplete() from any one thread;
-    settlement() and isComplete() may be read from any thread.
+    Components are channel names for DAQ devices, 'frames' for cameras. A partial result is a
+    snapshot: its settlement never changes, and only the settled values of each component may be
+    read; they never change either, so the object may be kept and read from any thread.
     """
 
-    def _initSettlement(self, components=()) -> None:
-        """Reset settlement: every component in *components* starts at 0, not complete."""
-        self._settled = {c: 0 for c in components}
-        self._complete = False
+    def _initSettlement(self, settled=None, complete=False) -> None:
+        """Set {component: number of settled values} and whether the result is complete."""
+        self._settled = {c: int(n) for c, n in (settled or {}).items()}
+        self._complete = bool(complete)
 
     def settlement(self) -> dict[str, int]:
         """Return a copy of {component: number of settled values}."""
         return dict(self._settled)
 
     def isComplete(self) -> bool:
-        """True once the producer has marked every component final (_setComplete)."""
+        """True for a task's final result; False for a partial result."""
         return self._complete
-
-    def _setSettled(self, component: str, n: int) -> None:
-        """Set the settled count of *component* (added if new).
-
-        Raises ValueError if *n* is negative or less than the current count.
-        """
-        n = int(n)
-        prev = self._settled.get(component, 0)
-        if n < prev:
-            raise ValueError(f"Settled count of {component!r} cannot decrease ({prev} -> {n})")
-        self._settled[component] = n
-
-    def _setComplete(self) -> None:
-        """Mark every component final."""
-        self._complete = True
 
 
 class TaskResultArray(SettlementMixin, MetaArray):
-    """MetaArray returned by DAQ-backed device tasks; same object during and after the run.
+    """MetaArray returned by DAQ-backed device tasks, as partial and as final results.
 
-    Constructed exactly like MetaArray, with no settlement components. Slicing, copy() and
-    arithmetic return plain MetaArray.
+    Constructed like MetaArray, plus *settled* ({column name: settled samples}) and *complete*.
+    Partial and final results of one run may wrap the same buffer. Slicing, copy() and arithmetic
+    return plain MetaArray.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, settled=None, complete=False, **kwargs):
         MetaArray.__init__(self, *args, **kwargs)
-        self._initSettlement()
+        self._initSettlement(settled, complete)
+
+
+class PartialResultEmitter:
+    """The thread that delivers a running task's partial results.
+
+    Calls *emit()* once per wake: when notify() reports new data, or *interval* seconds after the
+    previous wake, so components that do not notify (e.g. camera frames) are delivered too.
+    emit() always runs on this one thread, so its calls never overlap.
+    """
+
+    def __init__(
+        self, interval: float, emit: Callable[[], None], name: str = EMITTER_THREAD_PREFIX
+    ):
+        self._interval = interval
+        self._emit = emit
+        self._wake = threading.Event()
+        self._stopRequested = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def notify(self):
+        """Wake the thread for an emission; any thread. Notifications before a wake merge into it."""
+        self._wake.set()
+
+    def stop(self):
+        """End the thread: no emit() starts after this, and one in progress is waited for.
+
+        Called from emit() itself (e.g. a handler that stops its task), it returns without waiting.
+        """
+        self._stopRequested.set()
+        self._wake.set()
+        if threading.current_thread() is not self._thread:
+            self._thread.join()
+
+    def _run(self):
+        while True:
+            self._wake.wait(self._interval)
+            if self._stopRequested.is_set():
+                return
+            self._wake.clear()
+            self._emit()

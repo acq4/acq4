@@ -1,5 +1,5 @@
 """NiDAQ.Task partial-result wiring, driven through the real NiDAQ device on the mock driver."""
-import logging
+
 import math
 
 import numpy as np
@@ -11,6 +11,7 @@ from acq4.devices.Device import DeviceTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ
 from acq4.devices.NiDAQ.tests.legacy_getdata import legacyGetData
 from acq4.tests.task_fakes import FakeManager, readerThreads, waitUntil
+from acq4.util.partial_results import SettleSpec, SettlementMixin
 
 RATE = 100_000.0
 NPTS = 20_000  # 0.2 s
@@ -18,12 +19,17 @@ AI = '/Dev1/ai0'
 AI2 = '/Dev1/ai1'
 DI = '/Dev1/port0/line1'
 AO = '/Dev1/ao0'
+AO2 = '/Dev1/ao1'
 DS10 = {'downsample': 10}
 
 
 def aiWave(n, rate=RATE, phase=0.0):
     t = np.arange(n) / rate
-    return -0.81 + 0.5 * np.sin(2 * np.pi * 40 * t + phase) + 0.02 * np.random.default_rng(n).standard_normal(n)
+    return (
+        -0.81
+        + 0.5 * np.sin(2 * np.pi * 40 * t + phase)
+        + 0.02 * np.random.default_rng(n).standard_normal(n)
+    )
 
 
 def diWave(n, rate=RATE):
@@ -35,48 +41,56 @@ def aoWave(n):
 
 
 class _FakeParentTask:
+    """The parts of Manager.Task a NiDAQ.Task uses; records notifications and reported failures."""
+
     def __init__(self, interval=None, events=None):
         self.tasks = {}
         self.interval = interval
         self.events = [] if events is None else events
-        self.emitError = None
-        self.partialResultErrors = []
+        self.failures = []
+        self.onNotify = None
 
     def updateInterval(self):
         return self.interval
 
-    def emitPartialResults(self):
-        self.events.append('emit')
-        if self.emitError is not None:
-            raise self.emitError
+    def notifyPartialData(self):
+        self.events.append('notify')
+        if self.onNotify is not None:
+            self.onNotify()
+
+    def reportPartialFailure(self, source, exc):
+        self.failures.append((source, exc))
+
+
+class _Snapshot(SettlementMixin):
+    def __init__(self, settled):
+        self._initSettlement(settled)
 
 
 class _RecorderTask(DeviceTask):
-    """Device task that records DAQ channels through accumulators and snapshots them per chunk."""
+    """Device task that records DAQ channels and snapshots their settled data at each notification."""
+
+    channels = (AI, AI2, DI, AO)
 
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
-        self.events = cmd.get('events', [])
         self.snapshots = []
-        self.accs = {}
+        self.waves = cmd.get('waves', {AO: aoWave})
 
     def createChannels(self, daqTask):
         daqTask.addChannel(AI, 'ai', mockFunc=lambda n, rate: aiWave(n, rate))
         daqTask.addChannel(AI2, 'ai', mockFunc=lambda n, rate: aiWave(n, rate, phase=1.0))
         daqTask.addChannel(DI, 'di', mockFunc=lambda n, rate: diWave(n, rate))
-        daqTask.addChannel(AO, 'ao')
-        for ch in (AI, AI2, DI, AO):
-            self.accs[ch] = daqTask.channelAccumulator(ch)
-        daqTask.setWaveform(AO, aoWave(daqTask.cmd['numPts']))
-        daqTask.addChunkListener(self.onChunk)
+        for ch, wave in self.waves.items():
+            daqTask.addChannel(ch, 'ao')
+            daqTask.setWaveform(ch, wave(daqTask.cmd['numPts']))
         self.daqTask = daqTask
 
-    def onChunk(self):
-        self.events.append('listener')
-        self.snapshots.append({ch: acc.output[:acc.nSettled].copy() for ch, acc in self.accs.items()})
+    def snapshot(self):
+        self.snapshots.append({ch: self.daqTask.settledData(ch).copy() for ch in self.channels})
 
     def partialResult(self):
-        return {ch: acc.nSettled for ch, acc in self.accs.items()}
+        return _Snapshot({ch: len(self.daqTask.settledData(ch)) for ch in self.channels})
 
 
 class _RecorderDevice:
@@ -95,29 +109,31 @@ def daq():
     return NiDAQ(FakeManager(), {'mock': True}, 'DAQ')
 
 
-def makeTasks(daq, interval=None, **cmd):
-    events = []
-    parent = _FakeParentTask(interval, events)
+def makeTasks(daq, interval=None, recCmd=None, **cmd):
+    parent = _FakeParentTask(interval)
     daqCmd = {'rate': RATE, 'numPts': NPTS, **cmd}
     daqTask = daq.createTask(daqCmd, parent)
-    rec = _RecorderTask(_RecorderDevice(), {'events': events}, parent)
+    rec = _RecorderTask(_RecorderDevice(), recCmd or {}, parent)
     parent.tasks = {'DAQ': daqTask, 'Recorder': rec}
+    parent.onNotify = rec.snapshot
     chunkCalls = []
     origSet = daqTask.st.setChunkHandler
 
-    def setChunkHandler(chunkSize, handler):
+    def setChunkHandler(chunkSize, handler, onError):
         chunkCalls.append(chunkSize)
-        return origSet(chunkSize, handler)
+        return origSet(chunkSize, handler, onError)
 
     daqTask.st.setChunkHandler = setChunkHandler
     return parent, daqTask, rec, chunkCalls
 
 
-def instrumentUpdates(rec):
-    for ch, acc in rec.accs.items():
+def instrumentUpdates(daqTask, events):
+    for ch, acc in daqTask._accumulators.items():
+
         def update(raw, n, orig=acc.update, ch=ch):
-            rec.events.append(('update', ch))
+            events.append(('update', ch))
             return orig(raw, n)
+
         acc.update = update
 
 
@@ -127,34 +143,41 @@ def run(daqTask):
     daqTask.stop()
 
 
-@pytest.mark.parametrize("cmd", [DS10, {'downsample': 3}, {}], ids=['downsample10', 'downsample3', 'plain'])
+@pytest.mark.parametrize(
+    "cmd", [DS10, {'downsample': 3}, {}], ids=['downsample10', 'downsample3', 'plain']
+)
 def test_partial_run_settles_prefix_and_final_matches_original(daq, cmd):
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01, **cmd)
     daqTask.configure()
     assert chunkCalls == [{1: 1000, 3: 1002, 10: 1000}[cmd.get('downsample', 1)]]
     assert daqTask.settleSpecs() == {}
-    assert rec.accs[AI].settleSpec.updates
 
-    ao = rec.accs[AO]
-    assert ao.nSettled == ao.numOutput  # outputs are settled before the run starts
-    instrumentUpdates(rec)
+    layout = daqTask.channelLayout(AO)
+    assert layout.settleSpec is None  # outputs are settled before the run starts
+    assert len(daqTask.settledData(AO)) == layout.numOutput
+    assert len(daqTask.settledData(AI)) == 0
+    instrumentUpdates(daqTask, parent.events)
     run(daqTask)
 
-    # per chunk: input accumulators, then the listener, then emit
+    # per chunk: every input accumulator, then one notification
     inputs = {('update', ch) for ch in (AI, AI2, DI)}
     nChunks = len(rec.snapshots)
     assert nChunks >= 2
-    assert len(rec.events) == nChunks * 5
+    assert len(parent.events) == nChunks * 4
     for i in range(nChunks):
-        chunk = rec.events[5 * i:5 * i + 5]
-        assert set(chunk[:3]) == inputs and chunk[3:] == ['listener', 'emit']
+        chunk = parent.events[4 * i : 4 * i + 4]
+        assert set(chunk[:3]) == inputs and chunk[3] == 'notify'
+    assert parent.failures == []
 
     finals = {}
     for ch in (AI, AI2, DI, AO):
         result = daqTask.getData(ch)
         assertSameChannelResult(result, legacyGetData(daqTask, ch))
         finals[ch] = result['data'].copy()
-    assert finals[AO].shape == (ao.numOutput,)  # the clipped waveform, processed like every channel
+        assert np.array_equal(daqTask.settledData(ch), finals[ch])
+    assert finals[AO].shape == (
+        layout.numOutput,
+    )  # the clipped waveform, processed like every channel
     assert daqTask.getData(AO)['info']['startTime'] == daqTask.st.startTime is not None
 
     for ch in (AI, AI2, DI, AO):
@@ -163,11 +186,23 @@ def test_partial_run_settles_prefix_and_final_matches_original(daq, cmd):
             part = snap[ch]
             assert len(part) >= prev
             prev = len(part)
-            assert part.dtype == finals[ch].dtype and np.array_equal(part, finals[ch][:len(part)])
+            assert part.dtype == finals[ch].dtype and np.array_equal(part, finals[ch][: len(part)])
         assert prev == len(finals[ch])  # the last chunk settles everything
-        assert rec.accs[ch].settleSpec.updates
-    assert len(rec.snapshots[0][AO]) == ao.numOutput
-    assert 0 < len(rec.snapshots[0][AI]) < rec.accs[AI].numOutput
+    assert len(rec.snapshots[0][AO]) == layout.numOutput
+    assert 0 < len(rec.snapshots[0][AI]) < daqTask.channelLayout(AI).numOutput
+
+
+def test_channel_layout(daq):
+    parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01, **DS10)
+    daqTask.configure()
+    ai, di, ao = (daqTask.channelLayout(ch) for ch in (AI, DI, 'ao0'))
+    assert (ai.numOutput, ai.rate, ai.dtype) == (NPTS // 10, RATE / 10, np.float64)
+    assert ai.settleSpec == SettleSpec(9 / RATE, "10x mean downsampling")
+    assert (di.numOutput, di.dtype, di.settleSpec) == (NPTS // 10, np.uint32, SettleSpec(0.0))
+    assert (ao.numOutput, ao.dtype, ao.settleSpec) == (NPTS // 10, np.float64, None)
+    with pytest.raises(KeyError):
+        daqTask.channelLayout('/Dev1/ai3')
+    daqTask.stop(abort=True)
 
 
 def test_no_update_interval_is_inert(daq):
@@ -178,12 +213,12 @@ def test_no_update_interval_is_inert(daq):
     waitUntil(daqTask.isDone)
     daqTask.stop()
     assert chunkCalls == []
-    assert rec.events == [] and parent.events == []
+    assert parent.events == [] and rec.snapshots == []
     assert daqTask.settleSpecs() == {}
-    assert rec.accs[AI].nSettled == 0
+    assert len(daqTask.settledData(AI)) == 0
     for ch in (AI, DI, AO):
         assertSameChannelResult(daqTask.getData(ch), legacyGetData(daqTask, ch))
-    assert rec.accs[AI].nSettled == rec.accs[AI].numOutput
+    assert len(daqTask.settledData(AI)) == NPTS // 10
 
 
 def test_chunk_spanning_the_record_disables_updates(daq):
@@ -194,12 +229,14 @@ def test_chunk_spanning_the_record_disables_updates(daq):
     assert list(specs) == ['']
     assert specs[''].delay == math.inf and "update interval" in specs[''].reason
     run(daqTask)
-    assert rec.events == []
+    assert parent.events == []
     assertSameChannelResult(daqTask.getData(AI), legacyGetData(daqTask, AI))
 
 
-@pytest.mark.parametrize("interval, ds, chunkSize", [(0.0105, 3, 1050), (0.0101, 3, 1011), (0.003, 10, 300),
-                                                     (0.00301, 10, 310)])
+@pytest.mark.parametrize(
+    "interval, ds, chunkSize",
+    [(0.0105, 3, 1050), (0.0101, 3, 1011), (0.003, 10, 300), (0.00301, 10, 310)],
+)
 def test_chunk_size_is_a_whole_number_of_bins(daq, interval, ds, chunkSize):
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=interval, downsample=ds)
     daqTask.configure()
@@ -213,36 +250,22 @@ def fillRaw(daqTask):
     daqTask.st.rawChannelData(DI)[:] = diWave(NPTS)
 
 
-def test_failing_accumulator_and_listener_are_isolated(daq, caplog):
+def test_failing_accumulator_is_reported_once_and_the_others_carry_on(daq):
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01)
-    calls = {'bad': 0, 'good': 0}
-
-    def badListener():
-        calls['bad'] += 1
-        raise RuntimeError("listener failure")
-
-    def goodListener():
-        calls['good'] += 1
-
     daqTask.configure()
-    daqTask.addChunkListener(badListener)
-    daqTask.addChunkListener(goodListener)
+    error = RuntimeError("accumulator failure")
 
     def badUpdate(raw, n):
-        raise RuntimeError("accumulator failure")
+        raise error
 
-    rec.accs[AI].update = badUpdate
+    daqTask._accumulators[AI].update = badUpdate
     fillRaw(daqTask)
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        for n in range(1000, NPTS + 1, 1000):
-            daqTask._onChunk(n)  # must not raise
-    assert calls == {'bad': 1, 'good': 20}
-    assert parent.events.count('emit') == 20 and parent.events.count('listener') == 20
-    assert rec.accs[AI].nSettled == 0
-    assert rec.accs[AI2].nSettled == rec.accs[AI2].numOutput  # the others carry on
-    messages = [r.getMessage() for r in caplog.records]
-    assert sum(AI in m for m in messages) == 1
-    assert sum('badListener' in m for m in messages) == 1
+    for n in range(1000, NPTS + 1, 1000):
+        daqTask._onChunk(n)  # must not raise
+    assert parent.failures == [(f"DAQ channel {AI}", error)]
+    assert parent.events.count('notify') == 20
+    assert len(daqTask.settledData(AI)) == 0
+    assert len(daqTask.settledData(AI2)) == NPTS  # the others carry on
     daqTask.stop(abort=True)
 
 
@@ -252,7 +275,7 @@ def test_failed_partials_complete_from_the_raw_buffer(daq, cmd, failAt):
     """A channel whose update() raised gets the values a run without the failure gives, flagged partialsFailed."""
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01, **cmd)
     daqTask.configure()
-    acc = rec.accs[AI]
+    acc = daqTask._accumulators[AI]
     calls = []
 
     def flakyUpdate(raw, n, orig=acc.update):
@@ -272,35 +295,49 @@ def test_failed_partials_complete_from_the_raw_buffer(daq, cmd, failAt):
         assert result['info'].pop('partialsFailed', False) is flagged
         assertSameChannelResult(result, expected)
         for snap in rec.snapshots:
-            assert np.array_equal(snap[ch], result['data'][:len(snap[ch])])
-    daqTask.getData(AI)  # reported once per run
-    assert len(parent.partialResultErrors) == int(failed)
-    if failed:
-        assert AI in parent.partialResultErrors[0]
+            assert np.array_equal(snap[ch], result['data'][: len(snap[ch])])
+    assert [source for source, exc in parent.failures] == ([f"DAQ channel {AI}"] if failed else [])
 
 
-def test_emit_failure_is_contained(daq, caplog):
+def test_read_error_is_reported_and_the_final_read_completes(daq):
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01)
     daqTask.configure()
-    parent.emitError = RuntimeError("emit failure")
-    fillRaw(daqTask)
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        for n in (1000, 2000, 3000):
-            daqTask._onChunk(n)
-    assert parent.events.count('emit') == 3 and len(rec.snapshots) == 3
-    assert sum('emitting partial' in r.getMessage() for r in caplog.records) == 1
-    daqTask.stop(abort=True)
+    mockTask = daqTask.st.tasks[('Dev1', 'di')]
+    reads = []
+
+    def readInto(out, offset, timeout, orig=mockTask.readInto):
+        reads.append(offset)
+        if len(reads) == 2:
+            raise RuntimeError("DAQmx read failed")
+        orig(out, offset, timeout)
+
+    mockTask.readInto = readInto
+    run(daqTask)
+    assert [(source, str(exc)) for source, exc in parent.failures] == [
+        ("DAQ 'DAQ' chunked reads", "DAQmx read failed")
+    ]
+    assert len(rec.snapshots) == 1
+    for ch in (AI, DI):
+        assertSameChannelResult(daqTask.getData(ch), legacyGetData(daqTask, ch))
 
 
-def test_channel_accumulator_create_or_get(daq):
-    parent, daqTask, rec, chunkCalls = makeTasks(daq)
+def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
+    """Two AO waveforms of different dtypes: each channel's settled data is getData()'s, and getData() succeeds."""
+    waves = {
+        AO: lambda n: (np.arange(n) % 7).astype(np.int16),
+        AO2: lambda n: np.linspace(-12, 3, n, dtype=np.float32),
+    }
+    parent, daqTask, rec, chunkCalls = makeTasks(
+        daq, interval=0.01, recCmd={'waves': waves}, downsample=4
+    )
     daqTask.configure()
-    acc = daqTask.channelAccumulator('ai0')
-    assert acc is rec.accs[AI] and acc.channel == AI and acc.chanType == 'ai'
-    assert daqTask.channelAccumulator(AI) is acc
-    with pytest.raises(ValueError):
-        daqTask.channelAccumulator('/Dev1/ai3')
-    daqTask.stop(abort=True)
+    settled = {ch: daqTask.settledData(ch).copy() for ch in waves}
+    run(daqTask)
+    for ch in waves:
+        result = daqTask.getData(ch)
+        assertSameChannelResult(result, legacyGetData(daqTask, ch))
+        assert settled[ch].dtype == result['data'].dtype == np.float32
+        np.testing.assert_array_equal(settled[ch], result['data'])
 
 
 def test_manager_task_delivers_partials_and_final(daq):
@@ -314,17 +351,17 @@ def test_manager_task_delivers_partials_and_final(daq):
     }
     task = ManagerTask(dm, command)
     payloads = []
-    task.addPartialResultHandler(lambda result: payloads.append({k: dict(v) if isinstance(v, dict) else v
-                                                                for k, v in result.items()}))
+    task.addPartialResultHandler(lambda result: payloads.append(dict(result)))
     task.execute(block=False)
     waitUntil(task.isDone)
     result = task.getResult()
-    rec = task.tasks['Recorder']
 
-    assert len(payloads) >= 2 and len(payloads) == len(rec.snapshots)
+    assert len(payloads) >= 2
     assert all(set(p) == {'protocol', 'Recorder'} for p in payloads)
-    settled = [p['Recorder'][AI] for p in payloads]
-    assert settled == sorted(settled) and settled[-1] == NPTS // 10
+    settled = [p['Recorder'].settlement()[AI] for p in payloads]
+    assert settled == sorted(settled) and any(0 < s < NPTS // 10 for s in settled)
+    for prev, p in zip(payloads, payloads[1:]):  # each emission settles more of some channel
+        assert p['Recorder'].settlement() != prev['Recorder'].settlement()
     assert result['DAQ'] is None and result['Recorder'] is None
     assertSameChannelResult(task.tasks['DAQ'].getData(AI), legacyGetData(task.tasks['DAQ'], AI))
     assert task.partialResultErrors == []

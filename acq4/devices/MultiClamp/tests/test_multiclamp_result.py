@@ -136,7 +136,7 @@ def expectedColumns(case):
 
 
 @pytest.mark.parametrize('name', list(CASES))
-def test_partials_are_the_final_object_and_final_matches_original(rig, name):
+def test_partials_are_settled_prefixes_of_the_final_result_and_final_matches_original(rig, name):
     dm, clamp = rig
     case = dict(CASES[name])
     rec = PartialRecorder('Clamp1')
@@ -149,9 +149,8 @@ def test_partials_are_the_final_object_and_final_matches_original(rig, name):
     assert [c['name'] for c in final._info[0]['cols']] == cols
     assert task.partialResultErrors == []
     checkPartials(rec, final, outputs=['command'] if 'command' in cols else ())
-    assert mcTask.getResult() is final and mcTask.partialResult() is final
     assert set(mcTask.settleSpecs()) == {c for c in cols if c != 'command'}
-    assert rec.calls[-1]['settled']['primary'] == final.shape[1]
+    assert any(0 < call['settled']['primary'] < final.shape[1] for call in rec.calls)
 
     assertSameResult(final, legacyGetResult(mcTask), buffered=cols)
     assert final._info[-1]['ClampState'] is mcTask.state
@@ -166,8 +165,31 @@ def test_no_update_interval_is_inert_and_matches_original(rig, name):
     mcTask = task.tasks['Clamp1']
     final = result['Clamp1']
     assert rec.calls == []
-    assert final.isComplete() and mcTask.getResult() is final
+    assert final.isComplete()
     assertSameResult(final, legacyGetResult(mcTask), buffered=expectedColumns(case))
+
+
+def test_channels_on_two_daqs(rig):
+    """Secondary and command on a second DAQ, configured after the clamp like the primary's."""
+    dm, clamp = rig
+    WaveDAQ(dm, name='DAQ2', waves={AI1: wave(2.0)})
+    for ch in ('secondary', 'command'):
+        clamp.config[f'{ch}Channel']['device'] = 'DAQ2'
+    cmd = command(**CASES['VC'])
+    cmd = {'protocol': cmd['protocol'], 'DAQ2': dict(cmd['DAQ']), **cmd}  # DAQ2 listed before the clamp
+    rec = PartialRecorder('Clamp1')
+    task, result = runTask(dm, cmd, rec)
+    mcTask = task.tasks['Clamp1']
+    final = result['Clamp1']
+
+    assert {ch: t.devName() for ch, t in mcTask.daqTasks.items()} == {
+        'primary': 'DAQ', 'secondary': 'DAQ2', 'command': 'DAQ2'
+    }
+    assert task.partialResultErrors == []
+    checkPartials(rec, final, outputs=['command'])
+    for ch in ('primary', 'secondary'):
+        assert any(0 < call['settled'][ch] < final.shape[1] for call in rec.calls), ch
+    assertSameResult(final, legacyGetResult(mcTask), buffered=['primary', 'secondary', 'command'])
 
 
 def test_partial_result_shows_the_primary_column_for_the_dock(rig):

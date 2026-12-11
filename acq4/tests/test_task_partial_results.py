@@ -1,4 +1,4 @@
-"""Manager.Task partial-result API, with a stand-in manager and fake device tasks."""
+"""Manager.Task partial-result API and emitter thread, with a stand-in manager and fake device tasks."""
 
 import logging
 import threading
@@ -8,30 +8,42 @@ import pytest
 
 from acq4.Manager import Task
 from acq4.devices.Device import DeviceTask
-from acq4.tests.task_fakes import FakeManager
-from acq4.util.partial_results import SettleSpec
+from acq4.tests.task_fakes import FakeManager, emitterThreads, waitUntil
+from acq4.util.partial_results import EMITTER_THREAD_PREFIX, SettleSpec, SettlementMixin
 
 TIMEOUT = 5.0
 
 
+class _Partial(SettlementMixin):
+    def __init__(self, n=0):
+        self._initSettlement({'x': n})
+
+
 class _FakeDeviceTask(DeviceTask):
+    """Partial result: cmd['partial'] (a value, or a callable giving one); cmd['partialError'] raises."""
+
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.partial = cmd.get('partial')
         self.partialError = cmd.get('partialError')
         self.specs = cmd.get('specs', {})
         self.partialCalls = 0
+        self.partialThreads = set()
 
     def partialResult(self):
         self.partialCalls += 1
+        self.partialThreads.add(threading.current_thread().name)
         if self.partialError is not None:
             raise self.partialError
-        return self.partial
+        return self.partial() if callable(self.partial) else self.partial
 
     def settleSpecs(self):
         if isinstance(self.specs, Exception):
             raise self.specs
         return self.specs
+
+    def getResult(self):
+        return 'final'
 
 
 class _PlainDeviceTask(DeviceTask):
@@ -59,20 +71,41 @@ def _makeTask(devCmds, protocol=None, devClasses=None):
     return Task(FakeManager(devices), command)
 
 
+class _Counter:
+    """A partial result source whose settlement the test advances."""
+
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self):
+        return _Partial(self.n)
+
+
 class _Recorder:
     def __init__(self, fail=0):
         self.calls = []
+        self.threads = []
         self.fail = fail  # number of upcoming calls that raise
 
     def __call__(self, result):
         self.calls.append(result)
+        self.threads.append(threading.current_thread().name)
         if self.fail > 0:
             self.fail -= 1
             raise RuntimeError("handler failure")
 
 
+@pytest.fixture(autouse=True)
+def noLeakedEmitters():
+    yield
+    waitUntil(lambda: emitterThreads() == [], timeout=TIMEOUT)
+
+
+# ---- one emission (called directly, as the emitter thread does) ------------------------------
+
+
 def test_payload_shape():
-    objA = object()
+    objA = _Partial(3)
     task = _makeTask(
         {'A': {'partial': objA}, 'B': {}, 'C': {}, 'D': {}},
         devClasses={'C': _PlainDeviceTask, 'D': None},
@@ -81,264 +114,305 @@ def test_payload_shape():
     task.startTime = 12.5
     handler = _Recorder()
     task.addPartialResultHandler(handler)
-    task.emitPartialResults()
+    task._resetPartialResults()  # as execute() does
+    task._emitPartialResults()
 
-    assert len(handler.calls) == 1
-    payload = handler.calls[0]
-    assert payload == {'protocol': {'startTime': 12.5}, 'A': objA}
-    assert payload['A'] is objA
+    assert handler.calls == [{'protocol': {'startTime': 12.5}, 'A': objA}]
+    assert handler.calls[0]['A'] is objA
 
 
 def test_every_handler_called_in_order():
     order = []
-    task = _makeTask({'A': {'partial': 1}})
+    task = _makeTask({'A': {'partial': _Partial(1)}})
     task.addPartialResultHandler(lambda r: order.append('first'))
     task.addPartialResultHandler(lambda r: order.append('second'))
-    task.emitPartialResults()
+    task._resetPartialResults()
+    task._emitPartialResults()
     assert order == ['first', 'second']
 
 
-def test_no_handler_fast_path():
-    task = _makeTask({'A': {'partial': 1}})
-    task.emitPartialResults()
-    assert task.tasks['A'].partialCalls == 0
-
+def test_emission_skipped_until_some_settlement_changes():
+    counter = _Counter()
+    task = _makeTask({'A': {'partial': counter}, 'B': {}})
     handler = _Recorder()
     task.addPartialResultHandler(handler)
-    task.removePartialResultHandler(handler)
-    task.emitPartialResults()
-    assert task.tasks['A'].partialCalls == 0
+    task._resetPartialResults()
+    for n in (0, 0, 1, 1, 1, 5):
+        counter.n = n
+        task._emitPartialResults()
+    assert [call['A'].settlement() for call in handler.calls] == [{'x': 0}, {'x': 1}, {'x': 5}]
+
+
+def test_no_emission_without_device_partials():
+    task = _makeTask({'A': {}, 'C': {}}, devClasses={'C': _PlainDeviceTask})
+    handler = _Recorder()
+    task.addPartialResultHandler(handler)
+    task._resetPartialResults()
+    task._emitPartialResults()
     assert handler.calls == []
 
 
-def test_remove_bound_method_handler():
-    class Consumer:
-        def __init__(self):
-            self.n = 0
-
-        def onPartial(self, result):
-            self.n += 1
-
-    consumer = Consumer()
-    task = _makeTask({'A': {'partial': 1}})
-    task.addPartialResultHandler(consumer.onPartial)
-    task.emitPartialResults()
-    task.removePartialResultHandler(consumer.onPartial)
-    task.emitPartialResults()
-    assert consumer.n == 1
-
-
-def test_handler_removed_after_three_consecutive_failures(caplog):
-    task = _makeTask({'A': {'partial': 1}})
+def test_failing_handler_is_disabled_for_the_run_and_reported_once(caplog):
+    counter = _Counter()
+    task = _makeTask({'A': {'partial': counter}})
     bad = _Recorder(fail=100)
     good = _Recorder()
     task.addPartialResultHandler(bad)
     task.addPartialResultHandler(good)
+    task._resetPartialResults()
 
     with caplog.at_level(logging.ERROR, logger='acq4'):
-        for _ in range(3):
-            task.emitPartialResults()  # must not raise
-    assert len(bad.calls) == 3
-    assert len(task.partialResultErrors) == 1
-    assert repr(bad) in task.partialResultErrors[0]
-    assert task.partialResultErrors[0] in caplog.text
-
-    task.emitPartialResults()
-    assert len(bad.calls) == 3
+        for n in range(4):
+            counter.n = n
+            task._emitPartialResults()  # must not raise
+    assert len(bad.calls) == 1
     assert len(good.calls) == 4
-
-
-def test_handler_success_resets_failure_count():
-    task = _makeTask({'A': {'partial': 1}})
-    handler = _Recorder(fail=2)
-    task.addPartialResultHandler(handler)
-    for _ in range(3):  # fail, fail, succeed
-        task.emitPartialResults()
-    handler.fail = 2
-    for _ in range(2):  # fail, fail
-        task.emitPartialResults()
-    assert len(handler.calls) == 5
-    assert task.partialResultErrors == []
-
-    handler.fail = 1
-    task.emitPartialResults()  # third consecutive failure
-    task.emitPartialResults()
-    assert len(handler.calls) == 6
     assert len(task.partialResultErrors) == 1
+    msg = task.partialResultErrors[0]
+    assert repr(bad) in msg and 'handler failure' in msg
+    assert [r.getMessage() for r in caplog.records] == [msg]
+    assert caplog.records[0].exc_info is not None
 
 
-def test_handler_can_remove_itself():
-    task = _makeTask({'A': {'partial': 1}})
-    calls = []
-
-    def handler(result):
-        calls.append(result)
-        task.removePartialResultHandler(handler)
-
+def test_disabled_handler_is_reenabled_by_the_next_execute():
+    counter = _Counter()
+    task = _makeTask({'A': {'partial': counter}})
+    handler = _Recorder(fail=1)
     task.addPartialResultHandler(handler)
-    task.emitPartialResults()
-    task.emitPartialResults()
-    assert len(calls) == 1
+
+    for run in range(2):
+        task.execute(block=False)
+        for n in (1, 2):
+            counter.n = 10 * run + n
+            task._emitPartialResults()
+        task.stop()
+    assert [call['A'].settlement()['x'] for call in handler.calls] == [1, 11, 12]
 
 
-def test_reentrant_emit_returns_immediately():
-    task = _makeTask({'A': {'partial': 1}})
-    calls = []
-
-    def handler(result):
-        calls.append(result)
-        task.emitPartialResults()
-
-    task.addPartialResultHandler(handler)
-    task.emitPartialResults()
-    assert len(calls) == 1
-    assert task.partialResultErrors == []
-
-
-def test_raising_device_skipped_for_rest_of_run(caplog):
-    task = _makeTask({'A': {'partial': 'a'}, 'B': {'partialError': RuntimeError("broken device")}})
+def test_failing_device_is_disabled_for_the_run_and_reported_once(caplog):
+    counter = _Counter()
+    task = _makeTask(
+        {'A': {'partial': counter}, 'B': {'partialError': RuntimeError("broken device")}}
+    )
     handler = _Recorder()
     task.addPartialResultHandler(handler)
+    task._resetPartialResults()
 
     with caplog.at_level(logging.ERROR, logger='acq4'):
-        for _ in range(3):
-            task.emitPartialResults()
+        for n in range(3):
+            counter.n = n
+            task._emitPartialResults()
 
     assert task.tasks['B'].partialCalls == 1
     assert [sorted(c) for c in handler.calls] == [['A', 'protocol']] * 3
     assert len(task.partialResultErrors) == 1
-    assert "'B'" in task.partialResultErrors[0]
+    assert (
+        "device 'B'" in task.partialResultErrors[0]
+        and 'broken device' in task.partialResultErrors[0]
+    )
     assert len([r for r in caplog.records if 'broken device' in r.getMessage()]) == 1
 
-
-def test_execute_resets_per_run_state():
-    task = _makeTask({'A': {'partial': 1}, 'B': {'partialError': RuntimeError("broken")}})
-    handler = _Recorder(fail=2)
-    task.addPartialResultHandler(handler)
-    task.emitPartialResults()
-    task.emitPartialResults()
-    previousErrors = task.partialResultErrors
-    assert len(previousErrors) == 1  # device B disabled; handler at 2 consecutive failures
-
-    task.execute(block=False)
+    task.execute(block=False)  # the next run tries B again
     try:
         assert task.partialResultErrors == []
-        assert len(previousErrors) == 1
-        handler.fail = 2
-        task.emitPartialResults()
-        task.emitPartialResults()
-        # B is retried (and disabled again); the handler's count restarted, so it survives.
+        task._emitPartialResults()
         assert task.tasks['B'].partialCalls == 2
         assert len(task.partialResultErrors) == 1
-        task.emitPartialResults()
-        assert len(handler.calls) == 5
     finally:
         task.stop()
 
 
-def test_handlers_never_run_concurrently():
-    task = _makeTask({'A': {'partial': 1}})
-    state = {'active': 0, 'maxActive': 0, 'calls': 0}
-    lock = threading.Lock()
-
-    def handler(result):
-        with lock:
-            state['active'] += 1
-            state['maxActive'] = max(state['maxActive'], state['active'])
-            state['calls'] += 1
-        time.sleep(0.002)
-        with lock:
-            state['active'] -= 1
-
-    task.addPartialResultHandler(handler)
-    nPerThread = 25
-    barrier = threading.Barrier(2)
-
-    def reader():
-        barrier.wait(TIMEOUT)
-        for _ in range(nPerThread):
-            task.emitPartialResults()
-
-    threads = [threading.Thread(target=reader, daemon=True) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(TIMEOUT)
-        assert not t.is_alive()
-    assert state['calls'] == 2 * nPerThread
-    assert state['maxActive'] == 1
+def test_report_partial_failure(caplog):
+    task = _makeTask({'A': {}})
+    errors = task.partialResultErrors
+    with caplog.at_level(logging.ERROR, logger='acq4'):
+        try:
+            raise ValueError("bad chunk")
+        except ValueError as exc:
+            task.reportPartialFailure("DAQ channel /Dev1/ai0", exc)
+    assert errors == [
+        "Partial results from DAQ channel /Dev1/ai0 disabled for this run: ValueError('bad chunk')"
+    ]
+    (record,) = caplog.records
+    assert record.getMessage() == errors[0] and record.exc_info[1].args == ("bad chunk",)
 
 
-def test_emit_does_not_take_task_lock():
-    task = _makeTask({'A': {'partial': 1}})
-    handler = _Recorder()
-    task.addPartialResultHandler(handler)
-
-    task.taskLock.lock()
-    try:
-        t = threading.Thread(target=task.emitPartialResults, daemon=True)
-        t.start()
-        t.join(TIMEOUT)
-        assert not t.is_alive()
-    finally:
-        task.taskLock.unlock()
-    assert len(handler.calls) == 1
-
-
-class _ReaderDeviceTask(_FakeDeviceTask):
-    """Like a DAQ reader: emits once, then once more while stop() joins it."""
-
-    def start(self):
-        self._stopRequested = threading.Event()
-        self.joined = None
-        task = self.parentTask()
-
-        def run():
-            task.emitPartialResults()
-            self._stopRequested.wait(TIMEOUT)
-            task.emitPartialResults()  # Task.stop() holds taskLock here
-
-        self._reader = threading.Thread(target=run, daemon=True)
-        self._reader.start()
-
-    def stop(self, abort=False):
-        self._stopRequested.set()
-        self._reader.join(TIMEOUT)
-        self.joined = not self._reader.is_alive()
-
-
-def test_stop_joins_emitting_reader_thread():
-    task = _makeTask({'A': {'partial': 1}}, devClasses={'A': _ReaderDeviceTask})
-    handler = _Recorder()
-    task.addPartialResultHandler(handler)
-    task.execute(block=False)
-    task.stop()
-    assert task.tasks['A'].joined is True
-    assert len(handler.calls) == 2
-
-
-@pytest.mark.parametrize('protocol, expected', [
-    ({}, None),
-    ({'updateInterval': None}, None),
-    ({'updateInterval': 0}, None),
-    ({'updateInterval': -0.05}, None),
-    ({'updateInterval': 0.05}, 0.05),
-    ({'updateInterval': 1}, 1.0),
-])
+@pytest.mark.parametrize(
+    'protocol, expected',
+    [
+        ({}, None),
+        ({'updateInterval': None}, None),
+        ({'updateInterval': 0}, None),
+        ({'updateInterval': -0.05}, None),
+        ({'updateInterval': 0.05}, 0.05),
+        ({'updateInterval': 1}, 1.0),
+    ],
+)
 def test_update_interval(protocol, expected):
     task = _makeTask({'A': {}}, protocol=protocol)
     assert task.updateInterval() == expected
 
 
-def test_settle_specs_aggregation(caplog):
+def test_settle_specs_aggregation_reports_a_failing_device(caplog):
     specA = {'primary': SettleSpec(0.0335, '10x mean downsampling'), 'command': SettleSpec(0.0)}
     task = _makeTask(
-        {'A': {'specs': specA}, 'B': {'specs': {}}, 'C': {}, 'D': {'specs': RuntimeError('bad')}},
+        {
+            'A': {'specs': specA, 'partial': _Partial(1)},
+            'B': {'specs': {}},
+            'C': {},
+            'D': {'specs': RuntimeError('bad'), 'partial': _Partial(1)},
+        },
         devClasses={'C': _PlainDeviceTask},
     )
     with caplog.at_level(logging.ERROR, logger='acq4'):
         specs = task.settleSpecs()
+        task.settleSpecs()
     assert specs == {'A': specA}
-    assert "D" in caplog.text
+    assert len(task.partialResultErrors) == 1 and "device 'D'" in task.partialResultErrors[0]
     specs['A']['primary'] = None
     assert task.tasks['A'].specs['primary'] == SettleSpec(0.0335, '10x mean downsampling')
+
+    handler = _Recorder()
+    task.addPartialResultHandler(handler)
+    task._runHandlers.append(handler)  # registered mid-run, for this check only
+    task._emitPartialResults()
+    assert set(handler.calls[0]) == {'protocol', 'A'}  # D's partials are off for the run
+
+
+# ---- the emitter thread ----------------------------------------------------------------------
+
+
+def test_no_emitter_without_update_interval():
+    task = _makeTask({'A': {'partial': _Partial(1)}}, protocol={'duration': 0.2})
+    handler = _Recorder()
+    task.addPartialResultHandler(handler)
+    task.execute(block=False)
+    try:
+        assert emitterThreads() == []
+        task.notifyPartialData()
+        time.sleep(0.05)
+    finally:
+        task.stop()
+    assert handler.calls == [] and task.tasks['A'].partialCalls == 0
+
+
+def test_emitter_delivers_on_the_timer_without_data_notifications():
+    """Like a camera-only task: nothing calls notifyPartialData(), settlement grows on its own."""
+    start = time.perf_counter()
+    task = _makeTask(
+        {'A': {'partial': lambda: _Partial(int((time.perf_counter() - start) / 0.01))}},
+        protocol={'duration': 0.3, 'updateInterval': 0.02},
+    )
+    handler = _Recorder()
+    task.addPartialResultHandler(handler)
+    task.execute(block=False)
+    try:
+        waitUntil(lambda: len(handler.calls) >= 3)
+    finally:
+        task.stop()
+    assert all(name.startswith(EMITTER_THREAD_PREFIX) for name in handler.threads)
+    assert task.tasks['A'].partialThreads == {handler.threads[0]}
+    counts = [c['A'].settlement()['x'] for c in handler.calls]
+    assert counts == sorted(set(counts))
+
+
+def test_notifications_during_an_emission_merge_into_one_wake():
+    """Two DAQ boards notifying while a handler runs give one more emission, with both boards' data."""
+    counter = _Counter()
+    task = _makeTask(
+        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': 30.0}
+    )
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+
+    def handler(result):
+        seen.append(result['A'].settlement()['x'])
+        entered.set()
+        assert release.wait(TIMEOUT)
+
+    task.addPartialResultHandler(handler)
+    task.execute(block=False)
+    try:
+        counter.n = 1
+        task.notifyPartialData()
+        assert entered.wait(TIMEOUT)
+        counter.n = 2
+        task.notifyPartialData()  # board 1
+        counter.n = 3
+        task.notifyPartialData()  # board 2
+        release.set()
+        waitUntil(lambda: len(seen) == 2)
+        time.sleep(0.1)
+        assert seen == [1, 3]
+    finally:
+        release.set()
+        task.stop()
+
+
+def _runningTask(handler):
+    counter = _Counter()
+    task = _makeTask(
+        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': 30.0}
+    )
+    task.addPartialResultHandler(handler)
+    task.execute(block=False)
+    counter.n = 1
+    task.notifyPartialData()
+    return task, counter
+
+
+def test_handler_may_stop_its_task():
+    calls = []
+
+    def handler(result):
+        calls.append(result)
+        task.stop()
+
+    task, counter = _runningTask(handler)
+    waitUntil(lambda: task.stopped)
+    waitUntil(lambda: emitterThreads() == [])
+    assert len(calls) == 1
+    assert task.result == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
+    t0 = time.perf_counter()
+    task.stop()
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_handler_calling_isDone_and_getResult_does_not_stall_stop():
+    entered, release = threading.Event(), threading.Event()
+    got = []
+
+    def handler(result):
+        entered.set()
+        assert release.wait(TIMEOUT)
+        got.append(task.isDone())
+        got.append(task.getResult())
+
+    task, counter = _runningTask(handler)
+    assert entered.wait(TIMEOUT)
+    stopper = threading.Thread(target=task.stop, daemon=True)
+    stopper.start()
+    time.sleep(0.05)
+    assert stopper.is_alive()  # waits for the handler call in progress...
+    assert task.taskLock.tryLock()  # ...without holding taskLock
+    task.taskLock.unlock()
+    t0 = time.perf_counter()
+    release.set()
+    stopper.join(TIMEOUT)
+    assert not stopper.is_alive() and time.perf_counter() - t0 < 1.0
+    assert got == [
+        False,
+        {'protocol': {'startTime': task.startTime}, 'A': 'final'},
+    ]  # duration not elapsed
+
+
+def test_no_emission_after_stop_returns():
+    handler = _Recorder()
+    task, counter = _runningTask(handler)
+    waitUntil(lambda: len(handler.calls) == 1)
+    task.stop()
+    assert emitterThreads() == []
+    counter.n = 2
+    task.notifyPartialData()
+    time.sleep(0.05)
+    assert len(handler.calls) == 1

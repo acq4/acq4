@@ -87,7 +87,7 @@ def test_cancel_drops_trailing_repaint(qtbot):
     assert rec.calls[-1] == (3,)
 
 
-def test_failure_logged_once_until_cancel(qtbot, caplog):
+def test_failure_disables_repaints_until_cancel(qtbot, caplog):
     rec = _Recorder(fail=True)
     throttle = RepaintThrottle(rec, maxRate=100.0)
 
@@ -95,14 +95,19 @@ def test_failure_logged_once_until_cancel(qtbot, caplog):
         return [r for r in caplog.records if 'Error in repaint' in r.getMessage()]
 
     with caplog.at_level(logging.ERROR, logger='acq4'):
-        for i in range(3):
+        throttle.submit(0)
+        qtbot.waitUntil(lambda: len(rec.calls) == 1, timeout=1000)
+        for i in range(1, 3):
             throttle.submit(i)
-            qtbot.waitUntil(lambda: len(rec.calls) == i + 1, timeout=1000)
+            assert not throttle.isPending()
+        qtbot.wait(50)
+        assert rec.calls == [(0,)]
         assert len(failures()) == 1
 
         throttle.cancel()
         throttle.submit(3)
-        qtbot.waitUntil(lambda: len(rec.calls) == 4, timeout=1000)
+        qtbot.waitUntil(lambda: len(rec.calls) == 2, timeout=1000)
+        assert rec.calls[-1] == (3,)
         assert len(failures()) == 2
 
 

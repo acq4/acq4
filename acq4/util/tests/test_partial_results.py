@@ -1,12 +1,17 @@
 import dataclasses
 import math
+import threading
+import time
 
 import numpy as np
 import pytest
 from MetaArray import MetaArray
 
 import acq4.util.DataManager as DataManager
-from acq4.util.partial_results import SettleSpec, SettlementMixin, TaskResultArray
+from acq4.tests.task_fakes import emitterThreads, waitUntil
+from acq4.util.partial_results import (
+    EMITTER_THREAD_PREFIX, PartialResultEmitter, SettleSpec, SettlementMixin, TaskResultArray,
+)
 
 
 def _info():
@@ -59,55 +64,31 @@ def test_settle_spec_rejects_invalid_delay(delay):
 
 
 class _Result(SettlementMixin):
-    def __init__(self, components=()):
-        self._initSettlement(components)
+    def __init__(self, settled=None, complete=False):
+        self._initSettlement(settled, complete)
 
 
-def test_settlement_starts_at_zero():
-    r = _Result(['primary', 'command'])
-    assert r.settlement() == {'primary': 0, 'command': 0}
+def test_settlement_defaults_to_nothing_settled():
+    r = _Result()
+    assert r.settlement() == {}
     assert not r.isComplete()
-    assert _Result().settlement() == {}
 
 
-def test_settlement_returns_copy():
-    r = _Result(['primary'])
+def test_settlement_is_a_snapshot():
+    counts = {'primary': np.int64(250), 'command': 1000}
+    r = _Result(counts)
+    counts['primary'] = 999  # the producer's own counts move on
     s = r.settlement()
-    s['primary'] = 99
+    assert s == {'primary': 250, 'command': 1000}
+    assert type(s['primary']) is int
+    s['primary'] = 1
     s['other'] = 1
-    assert r.settlement() == {'primary': 0}
-    r._setSettled('primary', 10)
-    assert s['primary'] == 99
-
-
-def test_set_settled():
-    r = _Result(['primary'])
-    r._setSettled('primary', 100)
-    r._setSettled('primary', 100)
-    r._setSettled('primary', np.int64(250))
-    assert r.settlement() == {'primary': 250}
-    assert type(r.settlement()['primary']) is int
-    r._setSettled('frames', 3)
-    assert r.settlement() == {'primary': 250, 'frames': 3}
-
-
-def test_set_settled_never_decreases():
-    r = _Result(['primary'])
-    r._setSettled('primary', 100)
-    with pytest.raises(ValueError):
-        r._setSettled('primary', 99)
-    with pytest.raises(ValueError):
-        r._setSettled('new', -1)
-    assert r.settlement() == {'primary': 100}
+    assert r.settlement() == {'primary': 250, 'command': 1000}
 
 
 def test_is_complete():
-    r = _Result(['primary'])
-    r._setComplete()
-    assert r.isComplete()
-    r._initSettlement(['primary'])
-    assert not r.isComplete()
-    assert r.settlement() == {'primary': 0}
+    assert _Result({'frames': 3}, complete=True).isComplete()
+    assert not _Result({'frames': 3}).isComplete()
 
 
 # TaskResultArray
@@ -130,8 +111,12 @@ def test_task_result_array_constructs_like_metaarray():
     shaped = TaskResultArray((2, 3), dtype=np.float32)
     assert shaped.shape == (2, 3) and shaped.dtype == np.float32
 
-    t._initSettlement(['primary', 'command'])
-    wrapped = MetaArray(t)
+    partial = TaskResultArray(arr, info=_info(), settled={'primary': 2, 'command': 6})
+    assert partial.asarray() is arr and partial.settlement() == {'primary': 2, 'command': 6}
+    assert not partial.isComplete()
+    final = TaskResultArray(arr, info=_info(), settled={'primary': 6, 'command': 6}, complete=True)
+    assert final.isComplete()
+    wrapped = MetaArray(final)
     assert type(wrapped) is MetaArray and wrapped.asarray() is arr
 
 
@@ -151,8 +136,7 @@ def test_task_result_array_in_place_fill_is_visible():
     ('Time', slice(0, 3)),
 ])
 def test_task_result_array_slices_are_plain_metaarray(index):
-    t = TaskResultArray(np.ones((2, 6)), info=_info())
-    t._initSettlement(['primary'])
+    t = TaskResultArray(np.ones((2, 6)), info=_info(), settled={'primary': 3})
     if isinstance(index, tuple) and isinstance(index[0], str):
         sub = t[index[0]:index[1]]
     else:
@@ -170,10 +154,7 @@ def test_task_result_array_derived_objects_are_plain_metaarray():
 
 def test_task_result_array_storage_round_trip(tmp_path):
     arr = np.random.default_rng(0).normal(size=(2, 6))
-    t = TaskResultArray(arr.copy(), info=_info())
-    t._initSettlement(['primary', 'command'])
-    t._setSettled('primary', 6)
-    t._setComplete()
+    t = TaskResultArray(arr.copy(), info=_info(), settled={'primary': 6, 'command': 6}, complete=True)
 
     dh = DataManager.getDirHandle(str(tmp_path))
     fh = dh.writeFile(t, 'clamp1')
@@ -189,3 +170,33 @@ def test_task_result_array_storage_round_trip(tmp_path):
     assert readBack.dtype == arr.dtype
     _assertInfoEqual(readBack.infoCopy(), plainReadBack.infoCopy())
     _assertInfoEqual(readBack.infoCopy(), _info())
+
+
+# PartialResultEmitter
+
+
+def test_emitter_stop_from_emit_returns_and_ends_the_thread():
+    calls = []
+
+    def emit():
+        calls.append(threading.current_thread().name)
+        emitter.stop()  # e.g. a handler stopping its task
+
+    emitter = PartialResultEmitter(30.0, emit, name=f"{EMITTER_THREAD_PREFIX} (test)")
+    emitter.start()
+    emitter.notify()
+    waitUntil(lambda: emitterThreads() == [])
+    emitter.notify()
+    emitter.stop()  # from another thread: joins, at once
+    assert calls == [f"{EMITTER_THREAD_PREFIX} (test)"]
+
+
+def test_emitter_wakes_on_its_timer():
+    calls = []
+    emitter = PartialResultEmitter(0.01, lambda: calls.append(time.perf_counter()))
+    emitter.start()
+    try:
+        waitUntil(lambda: len(calls) >= 3)
+    finally:
+        emitter.stop()
+    assert emitterThreads() == []

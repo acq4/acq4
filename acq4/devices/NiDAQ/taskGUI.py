@@ -48,7 +48,18 @@ class NiDAQTask(TaskGui):
         return self.stateGroup.state()
         
     def restoreState(self, state):
-        """Restore a saveState() state; keys for removed controls (e.g. old filter settings) are ignored."""
+        """Restore a saveState() state; keys for removed controls are ignored.
+
+        Raises ValueError for a state that requests filtering ('filterMethod' or 'denoiseMethod'
+        other than 'None'), which the NI-DAQ device no longer does.
+        """
+        for key in ('filterMethod', 'denoiseMethod'):
+            method = state.get(key, 'None')
+            if method != 'None':
+                raise ValueError(
+                    f"This DAQ task configuration requests {key}={method!r}, but the NI-DAQ device no longer "
+                    "filters data; set it to 'None' in the saved task, and filter the data downstream"
+                )
         block = self._block_update
         try:
             self._block_update = True

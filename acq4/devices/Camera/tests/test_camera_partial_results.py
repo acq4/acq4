@@ -1,7 +1,6 @@
 """CameraTask partial results over fake frames and a synthetic exposure trace, against the original result."""
+import logging
 import math
-import threading
-import time
 
 import numpy as np
 import pytest
@@ -80,7 +79,7 @@ def test_settled_frames_follow_complete_pulses_across_chunks(mode, seed):
     assert prev == len(pulses)  # the two extra frames wait for the final result
 
     final = task.getResult()
-    assert final is res
+    assert final.frames() == frames
     assert final.isComplete() and final.settlement() == {'frames': len(frames)}
 
 
@@ -101,8 +100,8 @@ def test_edge_detection_never_rescans_settled_samples():
     daq = SyntheticDaq(trace)
     future = FakeFuture(makeFrames(len(PULSES)))
     task = makeTask(PRECISE, daq, future)
-    data = daq.result.asarray()
-    expRow = daq.result.listColumns('Channel').index('exposure')
+    data = daq.data
+    expRow = daq.final.listColumns('Channel').index('exposure')
     for n in range(97, NPTS, 97):
         daq.settle(n)
         settled = task.partialResult().settlement()['frames']
@@ -145,7 +144,8 @@ def test_no_daq_channels_settles_every_arrived_frame():
     task = makeTask(NORMAL, None, future)
     res = task.partialResult()
     assert res.settlement() == {'frames': 4} and res.daqResult() is None
-    assert task.getResult() is res
+    final = task.getResult()
+    assert final.frames() == res.frames() and final.isComplete()
 
 
 def test_no_partial_before_acquisition_exists():
@@ -160,10 +160,10 @@ def test_fixed_frame_count_has_no_partial_frames():
     daq.settle(NPTS // 2)
     res = task.partialResult()
     assert res.settlement() == {'frames': 0} and res.frames() == []
-    assert res.daqResult() is daq.result
+    assert res.daqResult().asarray() is daq.data
     assert task.settleSpecs()['frames'] == SettleSpec(math.inf, task.settleSpecs()['frames'].reason)
     final = task.getResult()
-    assert final is res and final.frames() == frames
+    assert final.frames() == frames and res.frames() == []
 
 
 def test_settle_specs():
@@ -243,9 +243,8 @@ def test_final_matches_legacy(mode, order, usePartialCaches):
                 assert res.info()['validFrames'] == settled
 
     final = task.getResult()
-    assert final is res and isinstance(final, CameraTaskResult)
-    assert task.partialResult() is final and task.getResult() is final
-    legacy = legacyGetResult(future.wait(), None if daq is None else daq.result, task)
+    assert isinstance(final, CameraTaskResult) and task.getResult() is final
+    legacy = legacyGetResult(future.wait(), None if daq is None else daq.final, task)
     _checkSameAsLegacy(final, legacy, ORDERS[order])
     assert final.settlement() == {'frames': len(frames)} and final.isComplete()
 
@@ -271,45 +270,26 @@ def test_partial_frame_times_are_final_times():
         np.testing.assert_array_equal(times, finalTimes[:len(times)])
 
 
-def test_reader_does_not_wait_for_a_busy_result():
+def test_partials_are_snapshots():
     daq = SyntheticDaq(pulseTrace(PULSES))
     future = FakeFuture(makeFrames(2))
     task = makeTask(NORMAL, daq, future)
-    res = task.partialResult()
-    assert res.settlement()['frames'] == 2
-
-    locked, release = threading.Event(), threading.Event()
-
-    def holdLock():
-        res.lock.lock()
-        locked.set()
-        release.wait(5)
-        res.lock.unlock()
-
-    t = threading.Thread(target=holdLock)
-    t.start()
-    try:
-        locked.wait(5)
-        future.arrive(makeFrames(5)[2:])
-        start = time.perf_counter()
-        assert task.partialResult() is res
-        assert time.perf_counter() - start < 0.5
-        assert res.settlement()['frames'] == 2  # update skipped, not lost
-    finally:
-        release.set()
-        t.join(5)
-    assert task.partialResult().settlement()['frames'] == 5
+    first = task.partialResult()
+    future.arrive(makeFrames(5)[2:])
+    second = task.partialResult()
+    assert first.settlement() == {'frames': 2} and len(first.frames()) == 2 and not first.isComplete()
+    assert second.settlement() == {'frames': 5} and second.frames()[:2] == first.frames()
 
 
-def test_final_frames_that_do_not_extend_the_partial_give_a_new_object(caplog):
+def test_final_frames_that_do_not_extend_the_partial_are_logged(caplog):
     future = FakeFuture(makeFrames(3))
     task = makeTask(NORMAL, None, future)
-    partial = task.partialResult()
+    task.partialResult()
     future._frames = makeFrames(4)
-    final = task.getResult()
-    assert final is not partial
+    with caplog.at_level(logging.WARNING, logger='acq4'):
+        final = task.getResult()
     assert final.frames() == future._frames and final.isComplete()
-    assert 'do not extend' in caplog.text
+    assert [r.getMessage() for r in caplog.records] == ["Final frames do not extend the frames published as settled"]
 
 
 def test_get_result_without_partials_matches_legacy():
@@ -318,7 +298,7 @@ def test_get_result_without_partials_matches_legacy():
     task = makeTask(PRECISE, daq, future)
     final = task.getResult()
     assert final.isComplete() and final.settlement() == {'frames': len(PULSES)}
-    _checkSameAsLegacy(final, legacyGetResult(future.wait(), daq.result, task), ORDERS[0])
+    _checkSameAsLegacy(final, legacyGetResult(future.wait(), daq.final, task), ORDERS[0])
 
 
 def test_directly_constructed_result_is_complete():

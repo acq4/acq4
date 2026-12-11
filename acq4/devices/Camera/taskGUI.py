@@ -53,7 +53,7 @@ class CameraTaskGui(DAQGenericTaskGui):
 
         self._liveImageRepaint = RepaintThrottle(self._showLiveImage, parent=self)
         self._liveImageShown = False  # since the last final result
-        self._liveImageKey = None  # (id(result), settled frames) last submitted
+        self._liveFrames = 0  # settled frames of the partial result last submitted
 
     def _setFixedFrameEnable(self, enable):
         self.ui.minFrames.setEnabled(enable)
@@ -117,9 +117,9 @@ class CameraTaskGui(DAQGenericTaskGui):
     def handlePartialResult(self, result, params):
         if result is None:
             return
-        key = (id(result), result.settlement().get('frames', 0))
-        if key[1] > 0 and key != self._liveImageKey:
-            self._liveImageKey = key
+        nFrames = result.settlement().get('frames', 0)
+        if nFrames > self._liveFrames:
+            self._liveFrames = nFrames
             self._liveImageRepaint.submit(result)
         DAQGenericTaskGui.handlePartialResult(self, result.daqResult(), params)
 
@@ -134,7 +134,7 @@ class CameraTaskGui(DAQGenericTaskGui):
     def handleResult(self, result, params):
         self._liveImageRepaint.cancel()
         self._liveImageShown = False
-        self._liveImageKey = None
+        self._liveFrames = 0
         state = self.stateGroup.state()
         if state['displayCheck']:
             if result is None or len(result.frames()) == 0:

@@ -41,7 +41,8 @@ class _FakeClamp(Qt.QObject):
         }
 
 
-def _makeResult(seed=0):
+def _makeResult(seed=0, complete=False, **settled):
+    """A partial result with *settled* counts (others 0), or the final one; equal *seed* gives equal data."""
     rng = np.random.default_rng(seed)
     cols = ['primary', 'secondary', 'command']
     info = [
@@ -49,9 +50,8 @@ def _makeResult(seed=0):
         {'name': 'Time', 'units': 's', 'values': np.arange(N) / RATE},
         {'ClampState': {}, 'DAQ': {}},
     ]
-    result = TaskResultArray(rng.normal(size=(3, N)), info=info)
-    result._initSettlement(['primary', 'secondary', 'command'])
-    return result
+    counts = {c: N if complete else settled.get(c, 0) for c in cols}
+    return TaskResultArray(rng.normal(size=(3, N)), info=info, settled=counts, complete=complete)
 
 
 @pytest.fixture
@@ -70,11 +70,9 @@ def _curves(gui):
 
 
 def test_live_curve_shows_settled_primary_prefix(qtbot, dock):
-    result = _makeResult()
-    result._setSettled('primary', 250)
-    result._setSettled('secondary', 900)
-    dock.handlePartialResult(result, {})
-    result._setSettled('primary', 300)  # read at paint time
+    dock.handlePartialResult(_makeResult(primary=250, secondary=900), {})
+    result = _makeResult(primary=300, secondary=900)
+    dock.handlePartialResult(result, {})  # arrives before the coalesced repaint runs
     waitPainted(qtbot, dock)
 
     assert _curves(dock) == [dock.liveCurve.curve]
@@ -88,12 +86,10 @@ def test_live_curve_shows_settled_primary_prefix(qtbot, dock):
 
 
 def test_final_replaces_live_curve_and_cancels_pending(qtbot, dock):
-    result = _makeResult()
-    result._setSettled('primary', 100)
-    dock.handlePartialResult(result, {})
+    dock.handlePartialResult(_makeResult(primary=100), {})
     waitPainted(qtbot, dock)
-    result._setSettled('primary', 200)
-    dock.handlePartialResult(result, {})  # still pending when the final arrives
+    dock.handlePartialResult(_makeResult(primary=200), {})  # still pending when the final arrives
+    result = _makeResult(complete=True)
     dock.handleResult(result, {})
     qtbot.wait(150)
 
@@ -109,10 +105,8 @@ def test_reset_inp_plots_honoured(qtbot, dock):
 
     dock.taskSequenceStarted()
     for run in range(2):
-        result = _makeResult(seed=10 + run)
-        result._setSettled('primary', 100)
-        dock.handlePartialResult(result, {})
+        dock.handlePartialResult(_makeResult(seed=10 + run, primary=100), {})
         waitPainted(qtbot, dock)
         assert len(_curves(dock)) == run + 1
-        dock.handleResult(result, {})
+        dock.handleResult(_makeResult(seed=10 + run, complete=True), {})
         assert len(_curves(dock)) == run + 1

@@ -1,12 +1,13 @@
 """Frozen copies of the original LaserTask.getResult and MockClampTask.getResult: test oracles.
 
-Each calls the frozen DAQGenericTask.getResult where the original called DAQGenericTask.getResult.
+Each calls the frozen DAQGenericTask.getResult where the original called DAQGenericTask.getResult,
+and the frozen NiDAQ.meanResample where the original called NiDAQ.meanResample.
 """
 import numpy as np
 
 from MetaArray import MetaArray
 from acq4.devices.DAQGeneric.tests.legacy_daqgeneric_result import legacyGetResult
-from acq4.devices.NiDAQ.nidaq import NiDAQ
+from acq4.devices.NiDAQ.tests.legacy_getdata import LegacyNiDAQ as NiDAQ
 
 
 def legacyLaserGetResult(self):

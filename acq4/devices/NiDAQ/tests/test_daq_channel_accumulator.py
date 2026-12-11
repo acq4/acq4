@@ -32,6 +32,9 @@ class _FakeSuperTask:
     def absChanName(self, chan):
         return chan
 
+    def addChannel(self, chan, typ, mode=None, **kwargs):
+        assert (chan, typ) == (CHAN, self.typ)
+
     def rawChannelData(self, chan):
         return self.raw[:, self.index]
 
@@ -55,17 +58,16 @@ class _RecordingLogger:
 class _FakeParent:
     tasks = {}
 
-    def __init__(self):
-        self.partialResultErrors = []
-
 
 def makeTask(cmd, typ, data, nChans=4):
+    """A NiDAQ.Task over a fake SuperTask whose one channel CHAN, of type *typ*, holds *data*."""
     st = _FakeSuperTask(typ, data, nChans)
     dev = types.SimpleNamespace(n=types.SimpleNamespace(createSuperTask=lambda: st), logger=_RecordingLogger(),
-                                config={})
+                                config={}, _defaultAIRange=[-10, 10], _defaultAORange=[-10, 10])
     parent = _FakeParent()
     task = NiDAQTask(dev, cmd, parent)
     task._testParent = parent  # DeviceTask keeps only a weakref
+    task.addChannel(CHAN, typ)
     return task
 
 
@@ -126,7 +128,7 @@ def test_getData_matches_original(params):
     task = makeTask(cmd, typ, data)
     result = task.getData(CHAN)
     assertSameChannelResult(result, expected)
-    acc = task.channelAccumulator(CHAN)
+    acc = task._accumulators[CHAN]
     assert acc.nSettled == acc.numOutput == len(expected['data'])
 
     again = task.getData(CHAN)  # repeat calls give the same result
@@ -147,7 +149,7 @@ def test_settled_values_are_final(typ, ds, seed, nChans):
 
     for name, ends in schedules(nPts, ds, rng).items():
         task = makeTask(cmd, typ, data, nChans)
-        acc = task.channelAccumulator(CHAN)
+        acc = task._accumulators[CHAN]
         raw = task.st.rawChannelData(CHAN)
         published = []  # (start, values) of each newly settled run, copied as published
         prefixes = []
@@ -182,15 +184,15 @@ def test_filter_commands_raise(cmd):
     with pytest.raises(ValueError, match="filtering was removed"):
         checkCommand(cmd)
     with pytest.raises(ValueError, match="filtering was removed"):
-        DaqChannelAccumulator(CHAN, 'ai', cmd)
-    with pytest.raises(ValueError, match="filtering was removed"):
         makeTask(cmd, 'ai', makeSignal('ai', 1000))
 
 
 def test_non_integer_downsampling_raises():
     cmd = {'rate': RATE, 'numPts': 1000, 'downsample': 2.5}
     with pytest.raises(ValueError, match="whole number"):
-        DaqChannelAccumulator(CHAN, 'ai', cmd)
+        checkCommand(cmd)
+    with pytest.raises(ValueError, match="whole number"):
+        makeTask(cmd, 'ai', makeSignal('ai', 1000))
     acc = DaqChannelAccumulator(CHAN, 'ai', {**cmd, 'downsample': 4.0})
     assert acc.numOutput == 250 and acc.settleDepth == 3
 
@@ -232,7 +234,7 @@ def test_output_waveform_changed_after_settling_raises():
     cmd = makeCmd(1, nPts)
     wave = makeSignal('ao', nPts)
     task = makeTask(cmd, 'ao', wave)
-    acc = task.channelAccumulator(CHAN)
+    acc = task._accumulators[CHAN]
     acc.setOutputWaveform(wave + 1)
     with pytest.raises(RuntimeError, match="changed after"):
         task.getData(CHAN)

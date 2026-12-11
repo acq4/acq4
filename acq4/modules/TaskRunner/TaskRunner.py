@@ -152,9 +152,11 @@ class TaskRunner(Module):
         warnBtn.setSizePolicy(policy)
         warnBtn.setStyleSheet('QToolButton {border: 2px solid #F00; border-radius: 3px}')
         warnBtn.hide()
-        # (updateInterval, settle specs, errors) of the current run, for the warning button
-        self._partialUpdateState = (None, {}, [])
-        self._partialDispatchFailures = set()  # devices whose partial handling raised this run
+        # the current run's live-update report, for the warning button
+        self._updateInterval = None
+        self._settleSpecs = {}
+        self._partialErrors = []
+        self._failedPartialDocks = set()  # docks whose handlePartialResult() raised this run
 
         try:
             try:
@@ -908,49 +910,49 @@ class TaskRunner(Module):
     def handlePartialFrame(self, frame):
         """Pass a partial frame to each device dock, then emit sigPartialFrame.
 
-        *frame* is {'params', 'cmd', 'result'}, where result holds the live result objects of the
-        running task. A dock's failure is logged once per run.
+        *frame* is {'params', 'cmd', 'result'}, where result holds the running task's partial
+        results. A dock whose handlePartialResult() raises gets no more partials this run, and
+        the failure is shown in the live-update report.
         """
         params = frame['params']
         for d, result in frame['result'].items():
-            if d == 'protocol':
+            if d == 'protocol' or d in self._failedPartialDocks:
                 continue
             try:
                 self.docks[d].widget().handlePartialResult(result, params)
-            except Exception:
-                if d not in self._partialDispatchFailures:
-                    self._partialDispatchFailures.add(d)
-                    logger.exception(f"Error while handling partial result from device '{d}'")
+            except Exception as exc:
+                self._failedPartialDocks.add(d)
+                msg = f"Partial results to the '{d}' dock disabled for this run: {exc!r}"
+                logger.exception(msg)
+                self.taskPartialResultErrors([msg])
         self.sigPartialFrame.emit(frame)
 
     maxPartialResultErrors = 10
 
     def taskSettleSpecs(self, updateInterval, specs):
         """Show the settle specs of a task that has just started; earlier errors stay listed."""
-        self._partialDispatchFailures = set()
-        self._partialUpdateState = (updateInterval, specs, self._partialUpdateState[2])
+        self._failedPartialDocks = set()
+        self._updateInterval = updateInterval
+        self._settleSpecs = specs
         self.updatePartialUpdateWarning()
 
     def taskPartialResultErrors(self, errors):
-        """Add the partial-result errors reported by a task that has just ended.
+        """Add partial-result errors: those of a task that has just ended, or of a dock.
 
         Errors accumulate across the runs of a sequence or loop until clearPartialResultErrors();
         duplicates are dropped and only the newest maxPartialResultErrors are kept.
         """
-        updateInterval, specs, current = self._partialUpdateState
-        merged = list(current)
-        merged.extend(msg for msg in errors if msg not in merged)
-        self._partialUpdateState = (updateInterval, specs, merged[-self.maxPartialResultErrors:])
+        merged = self._partialErrors + [msg for msg in errors if msg not in self._partialErrors]
+        self._partialErrors = merged[-self.maxPartialResultErrors:]
         self.updatePartialUpdateWarning()
 
     def clearPartialResultErrors(self):
         """Forget reported partial-result errors; called when the user starts a run."""
-        updateInterval, specs, _ = self._partialUpdateState
-        self._partialUpdateState = (updateInterval, specs, [])
+        self._partialErrors = []
         self.updatePartialUpdateWarning()
 
     def updatePartialUpdateWarning(self):
-        text = partialUpdateReport(*self._partialUpdateState)
+        text = partialUpdateReport(self._updateInterval, self._settleSpecs, self._partialErrors)
         btn = self.ui.protoUpdateWarnBtn
         btn.setToolTip(text)
         btn.setVisible(bool(text))
@@ -1082,7 +1084,7 @@ class Task:
 class TaskThread(Thread):
     sigPaused = Qt.Signal()
     sigNewFrame = Qt.Signal(object)
-    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result'}; emitted on a DAQ reader thread
+    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result'}; emitted on the task's emitter thread
     sigSettleSpecs = Qt.Signal(object, object)  # (updateInterval or None, {devName: {component: SettleSpec}})
     sigPartialResultErrors = Qt.Signal(object)  # [message, ...] from a task that has ended; only if any
     sigExitFromError = Qt.Signal()
@@ -1274,26 +1276,16 @@ class TaskThread(Thread):
         prof.finish()
 
     def _emitPartialFrame(self, params, cmd, result):
-        """Partial-result handler; runs on a DAQ reader thread."""
+        """Partial-result handler; runs on the task's emitter thread."""
         self.sigPartialFrame.emit({'params': params, 'cmd': cmd, 'result': result})
 
     def _emitSettleSpecs(self, task):
-        try:
-            interval = task.updateInterval()
-            specs = task.settleSpecs() if interval is not None else {}
-        except Exception:
-            logger.exception("Error reading settle specs of the started task")
-            interval, specs = None, {}
-        self.sigSettleSpecs.emit(interval, specs)
+        interval = task.updateInterval()
+        self.sigSettleSpecs.emit(interval, task.settleSpecs() if interval is not None else {})
 
     def _emitPartialResultErrors(self, task):
-        try:
-            errors = list(task.partialResultErrors)
-        except Exception:
-            logger.exception("Error reading partial-result errors of the finished task")
-            return
-        if errors:
-            self.sigPartialResultErrors.emit(errors)
+        if task.partialResultErrors:
+            self.sigPartialResultErrors.emit(list(task.partialResultErrors))
 
     def checkStop(self):
         with self.lock:

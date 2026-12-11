@@ -321,17 +321,26 @@ class DeviceTask(object):
         return None
 
     def partialResult(self):
-        """Return the object getResult() will return, while the task is running.
+        """Return the settled part of this task's result so far, or None (the default) if there is none.
 
-        Called on a DAQ reader thread, without the parent task's taskLock. Returns None
-        (the default) if this device has no partial results.
+        The returned object has settlement() and isComplete() (see
+        acq4.util.partial_results.SettlementMixin) and is otherwise shaped like getResult()'s.
+        Its settled part is final: it equals the values getResult() will return, bit for bit, and
+        it may be read from any thread at any time; values past it are undefined. It may share
+        memory with later partial results and with the final result.
+
+        Called on the parent task's emitter thread while the task runs (after every device was
+        configured and started), one call at a time, never concurrently with getResult(). A
+        device that cannot provide values during the run returns None and declares that in
+        settleSpecs().
         """
         return None
 
     def settleSpecs(self) -> dict[str, SettleSpec]:
         """Return {component: SettleSpec} for this task's partial-result components.
 
-        Valid after configure(). Component '' means the device as a whole. Default {}.
+        Valid after configure(). Component '' means the device as a whole; a component that
+        will not update during the run declares SettleSpec(math.inf, reason). Default {}.
         """
         return {}
 
@@ -454,9 +463,9 @@ class TaskGui(Qt.QWidget):
     def handlePartialResult(self, result, params):
         """Display a partial result while the task runs. Default: no-op.
 
-        Called on the GUI thread for every partial update. *result* is the live object that
-        handleResult() will later receive; only its settled part (see its settlement()) may be
-        read. Docks that are expensive to redraw should coalesce repaints.
+        Called on the GUI thread for every partial update. *result* is this device's
+        partialResult() (see DeviceTask.partialResult): only its settled part (see its
+        settlement()) may be read. Docks that are expensive to redraw should coalesce repaints.
         """
         pass
 

@@ -311,8 +311,7 @@ class Task:
         Evaluated at every read, so a mockFunc may add data as the run goes on (e.g. a pulse per
         camera frame); it must not change samples that were readable at an earlier call.
         """
-        dtype = np.uint32 if 'd' in self.mode else np.float64
-        data = np.empty((self.GetTaskNumChans(), self.nPts), dtype=dtype)
+        data = np.empty((self.GetTaskNumChans(), self.nPts), dtype=SuperTask.RAW_DTYPES[self.mode])
         for (r0, r1), opts in zip(self.chRows, self.chOpts):
             data[r0:r1] = opts['mockFunc'](self.nPts, self.rate) if 'mockFunc' in opts else 0
         return data

@@ -1,8 +1,9 @@
-"""Shared stand-ins and waits for tests that run tasks: a Manager fake, polling, NI-DAQ reader threads."""
+"""Shared stand-ins and waits for tests that run tasks: a Manager fake, polling, reader and emitter threads."""
 import threading
 import time
 
 from acq4.drivers.nidaq.SuperTask import READER_THREAD_PREFIX
+from acq4.util.partial_results import EMITTER_THREAD_PREFIX
 
 TIMEOUT = 10.0
 
@@ -55,3 +56,8 @@ def waitUntil(condition, timeout=TIMEOUT):
 def readerThreads():
     """Live SuperTask chunk reader threads."""
     return [t for t in threading.enumerate() if t.name.startswith(READER_THREAD_PREFIX)]
+
+
+def emitterThreads():
+    """Live Manager.Task partial-result emitter threads."""
+    return [t for t in threading.enumerate() if t.name.startswith(EMITTER_THREAD_PREFIX)]

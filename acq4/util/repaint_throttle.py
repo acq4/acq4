@@ -40,7 +40,9 @@ class RepaintThrottle(Qt.QObject):
     it requests: pending UpdateRequest events are delivered before the paint ends, and no other
     posted events are. fn that draws into a QGraphicsScene should deliver the scene's own pending
     MetaCall events first, so the scene's repaint request is among them.
-    An exception from fn is logged once until the next cancel().
+    If fn raises, the error is logged and submissions are ignored until the next cancel(), which
+    docks call when a run ends: the one failure policy for partial results (see
+    Manager.Task.reportPartialFailure).
     """
 
     def __init__(self, fn, maxRate=20.0, parent=None, budget=None):
@@ -50,23 +52,25 @@ class RepaintThrottle(Qt.QObject):
         self._budget = _guiBudget if budget is None else budget
         self._pending = None
         self._lastPaint = -math.inf
-        self._failureLogged = False
+        self._failed = False
         self._timer = Qt.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.Qt.PreciseTimer)
         self._timer.timeout.connect(self._paint)
 
     def submit(self, *args):
-        """Replace any pending repaint with fn(*args) and schedule it."""
+        """Replace any pending repaint with fn(*args) and schedule it; ignored after a failure."""
+        if self._failed:
+            return
         self._pending = args
         if not self._timer.isActive():
             self._schedule()
 
     def cancel(self):
-        """Drop the pending repaint, if any, and re-arm failure logging."""
+        """Drop the pending repaint, if any, and accept submissions again after a failure."""
         self._pending = None
         self._timer.stop()
-        self._failureLogged = False
+        self._failed = False
 
     def isPending(self):
         return self._pending is not None
@@ -91,8 +95,7 @@ class RepaintThrottle(Qt.QObject):
             self._fn(*args)
             Qt.QCoreApplication.sendPostedEvents(None, Qt.QEvent.UpdateRequest)
         except Exception:
-            if not self._failureLogged:
-                self._failureLogged = True
-                logger.exception(f"Error in repaint {self._fn!r}")
+            self._failed = True
+            logger.exception(f"Error in repaint {self._fn!r}; repaints off until cancel()")
         finally:
             self._budget.spent(self._lastPaint, clock())

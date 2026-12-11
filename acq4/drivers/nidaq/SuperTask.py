@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 _READ_TICK = 0.1  # s; reader's read timeout, i.e. how often it checks for a stop request
 _READER_JOIN_TIMEOUT = 5.0  # s; covers one read tick plus one chunk-handler call
 _FINAL_READ_TIMEOUT = 10.0  # s; end-of-task read of samples the reader did not get to
-_RAW_DTYPES = {"ai": np.float64, "di": np.uint32}  # input task type -> raw buffer dtype
+RAW_DTYPES = {"ai": np.float64, "di": np.uint32}  # input task type -> raw buffer dtype
 READER_THREAD_PREFIX = "NI-DAQ chunk reader"  # chunk reader thread names start with this
 
 
@@ -40,6 +40,7 @@ class SuperTask:
         self._rawUsed = False
         self._chunkSize = None
         self._chunkHandler = None
+        self._chunkErrorHandler = None
         self._readerThread = None
         self._stopReader = threading.Event()
         self._finishReader = threading.Event()
@@ -247,27 +248,30 @@ class SuperTask:
         self._allocateRaw()
 
     def _inputKeys(self):
-        return [k for k in self.tasks if k[1] in _RAW_DTYPES]
+        return [k for k in self.tasks if k[1] in RAW_DTYPES]
 
     def _allocateRaw(self):
         self.raw = {}
         self._samplesRead = {}
         for key in self._inputKeys():
             nChans = self.tasks[key].GetTaskNumChans()  # a ranged channel string adds several
-            self.raw[key] = np.empty((self.numPts, nChans), dtype=_RAW_DTYPES[key[1]])
+            self.raw[key] = np.empty((self.numPts, nChans), dtype=RAW_DTYPES[key[1]])
             self._samplesRead[key] = 0
 
-    def setChunkHandler(self, chunkSize, handler):
+    def setChunkHandler(self, chunkSize, handler, onError=None):
         """Have a reader thread call ``handler(nAcquired)`` each time *chunkSize* more samples are read.
 
         *nAcquired* is the number of samples now valid in every input channel's raw buffer.
-        The handler runs on the reader thread; if it raises, the error is logged and it is not
-        called again this run. Call after configureClocks() and before start(); None disables.
+        The handler runs on the reader thread. If a read (other than a read timeout) or the
+        handler raises, the reader calls ``onError(exc)`` and stops for this run (without
+        *onError*, the exception ends the thread); getResult() then reads the samples it did not
+        get to. Call after configureClocks() and before start(); a None handler disables chunked reads.
         """
         if handler is not None and int(chunkSize) < 1:
             raise ValueError(f"chunkSize must be at least 1 (got {chunkSize})")
         self._chunkSize = None if handler is None else int(chunkSize)
         self._chunkHandler = handler
+        self._chunkErrorHandler = onError
 
     def rawChannelData(self, chan):
         """Return input channel *chan*'s full-length (nPts) raw buffer as a 1-D view.
@@ -359,10 +363,10 @@ class SuperTask:
     def _readChunks(self, stop, finish):
         """Reader thread: read all input tasks in lockstep, a chunk at a time, calling the chunk handler after each.
 
-        Exits when every sample is read, when *stop* is set, or on a read error (logged).
+        Exits when every sample is read, when *stop* is set, or on an error (passed to the error handler).
         Once *finish* is set, reads all remaining samples as one chunk.
         """
-        handler = self._chunkHandler
+        handler, onError = self._chunkHandler, self._chunkErrorHandler
         try:
             while not stop.is_set():
                 nRead = self.samplesAcquired()
@@ -379,14 +383,11 @@ class SuperTask:
                         except DAQReadTimeout:
                             continue  # not acquired yet, or still awaiting a trigger
                         self._samplesRead[key] = target
-                if handler is not None:
-                    try:
-                        handler(target)
-                    except Exception:
-                        logger.exception("NI-DAQ chunk handler failed; it will not be called again this run")
-                        handler = None
-        except Exception:
-            logger.exception("Error reading NI-DAQ chunk; chunked reads stopped for this run")
+                handler(target)
+        except Exception as exc:
+            if onError is None:
+                raise
+            onError(exc)
 
     def _joinReader(self, finish=False):
         """End the reader thread, waiting at most _READER_JOIN_TIMEOUT; no-op if there is none.
@@ -398,8 +399,6 @@ class SuperTask:
         thread = self._readerThread
         if thread is None:
             return
-        if thread is threading.current_thread():
-            raise RuntimeError("SuperTask cannot be read or stopped from its own chunk handler")
         self._readerThread = None
         (self._finishReader if finish else self._stopReader).set()
         thread.join(_READER_JOIN_TIMEOUT)
@@ -424,12 +423,7 @@ class SuperTask:
             i0 = self._samplesRead[key]
             if i0 >= self.numPts:
                 continue
-            if i0 == 0:
-                # no chunks were read: same whole-record read as before chunked reads existed
-                buf, _ = self.tasks[key].read()
-                raw[...] = buf.T
-            else:
-                self.tasks[key].readInto(raw[i0:], i0, _FINAL_READ_TIMEOUT)
+            self.tasks[key].readInto(raw[i0:], i0, _FINAL_READ_TIMEOUT)
             self._samplesRead[key] = self.numPts
         return {key: (raw.T, self.numPts) for key, raw in self.raw.items()}
 

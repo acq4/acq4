@@ -626,9 +626,8 @@ class CameraTask(DAQGenericTask):
         self.recordHandle = None
         self.stopRecording = False
         self._stopTime = 0
-        self.resultObj = None  # CameraTaskResult; created by the first partialResult() or getResult()
-        self._resultComplete = False
-        self._partialLock = threading.Lock()  # partial-result state; never held while waiting on the camera
+        self.resultObj = None  # the completed CameraTaskResult; set by getResult()
+        self._partialFrames = []  # frames last published as settled by partialResult()
         self._exposureEdges = None
         self._future = None
 
@@ -646,7 +645,7 @@ class CameraTask(DAQGenericTask):
     def configure(self):
         # per-run result state; a task may be executed more than once
         self.resultObj = None
-        self._resultComplete = False
+        self._partialFrames = []
         self._exposureEdges = None
 
         # Merge command into default values:
@@ -767,8 +766,8 @@ class CameraTask(DAQGenericTask):
             )  # restores previous settings, stops/restarts camera if needed
 
     def getResult(self):
-        """Return the completed CameraTaskResult: the object partialResult() returned, if any."""
-        if not self._resultComplete:
+        """Return the completed CameraTaskResult; repeated calls return the same object."""
+        if self.resultObj is None:
             daqResult = DAQGenericTask.getResult(self)
             while ptime.time() - self._stopTime < 1 and not self._future.is_done:
                 # Wait up to 1 second for all frames to arrive from camera thread before returning results.
@@ -777,17 +776,10 @@ class CameraTask(DAQGenericTask):
                 sleep(0.05)
             self._future.stop()  # TODO this could error for fixedFrameCount!=None
             frames = self._future.wait(timeout=1)
-            with self._partialLock:
-                result = self.resultObj
-                if result is not None and not result._isPrefixOf(frames):
-                    self.dev.logger.warning("Final frames do not extend the partial result; returning a new object")
-                    result = None
-                if result is None:
-                    result = CameraTaskResult(self, frames, daqResult)
-                else:
-                    result._finish(frames, daqResult)
-                self.resultObj = result
-                self._resultComplete = True
+            published = self._partialFrames
+            if len(published) > len(frames) or any(a is not b for a, b in zip(published, frames)):
+                self.dev.logger.warning("Final frames do not extend the frames published as settled")
+            self.resultObj = CameraTaskResult(self, frames, daqResult)
             if self._dev_needs_restart or not self._dev_was_running:
                 self.dev.stop(block=True)
                 if self._dev_was_running:
@@ -796,29 +788,19 @@ class CameraTask(DAQGenericTask):
         return self.resultObj
 
     def partialResult(self):
-        """Return the CameraTaskResult getResult() will return, holding the frames settled so far.
+        """Return a CameraTaskResult of the frames settled so far and the DAQ partial result.
 
-        Called on DAQ reader threads, so there are no partials unless the task records buffered DAQ
-        channels. Never waits on the camera. Returns None before the frame acquisition exists.
+        Runs on the parent Task's emitter thread; never waits on the camera. Returns None before
+        the frame acquisition exists.
         """
-        if self._resultComplete:
-            return self.resultObj
-        if self._future is None or not self._partialLock.acquire(blocking=False):
-            return self.resultObj
-        try:
-            if self._resultComplete:
-                return self.resultObj
-            daqResult = DAQGenericTask.partialResult(self)
-            if self.resultObj is None:
-                self.resultObj = CameraTaskResult(self, [], daqResult, complete=False)
-            # fixed-count acquisitions deliver their frames only at the end
-            peek = getattr(self._future, "peekAtResult", None)
-            arrived = peek() if peek is not None else []
-            n = self._settledFrameCount(daqResult, len(arrived))
-            self.resultObj._updatePartial(arrived[:n], daqResult)
-            return self.resultObj
-        finally:
-            self._partialLock.release()
+        if self._future is None:
+            return None
+        daqResult = DAQGenericTask.partialResult(self)
+        # fixed-count acquisitions deliver their frames only at the end
+        peek = getattr(self._future, "peekAtResult", None)
+        arrived = peek() if peek is not None else []
+        self._partialFrames = arrived[: self._settledFrameCount(daqResult, len(arrived))]
+        return CameraTaskResult(self, self._partialFrames, daqResult, complete=False)
 
     def settleSpecs(self):
         """Return the DAQ channels' SettleSpecs plus 'frames'."""
@@ -842,7 +824,7 @@ class CameraTask(DAQGenericTask):
         return triggered and "exposure" in self.bufferedChannels
 
     def _settledFrameCount(self, daqResult, nArrived):
-        """Return how many of the *nArrived* frames have final times. Reader thread."""
+        """Return how many of the *nArrived* frames have final times."""
         if not self._preciseTimingApplies():
             return nArrived
         if daqResult is None or not daqResult.hasColumn("Channel", "exposure"):
@@ -911,8 +893,8 @@ class _ExposureEdges:
 class CameraTaskResult(SettlementMixin):
     """Frames and DAQ recordings of a camera task.
 
-    While the task runs, frames() holds only the settled frames (those whose times are final) and
-    settlement()['frames'] counts them; getResult() completes the same object.
+    A partial result (complete=False) holds only the frames settled so far (those whose times are
+    final); settlement()['frames'] counts them.
     """
 
     def __init__(self, task: CameraTask, frames: list[Frame], daqResult: MetaArray | None, complete=True):
@@ -924,46 +906,7 @@ class CameraTaskResult(SettlementMixin):
         self._arr = None
         self._frameTimes = None
         self._frameTimesPrecise = False
-        self._initSettlement(["frames"])
-        if complete:
-            self._setSettled("frames", len(frames))
-            self._setComplete()
-
-    def _clearCaches(self):
-        self._marr = None
-        self._arr = None
-        self._frameTimes = None
-        self._frameTimesPrecise = False
-
-    def _updatePartial(self, frames, daqResult):
-        """Replace the settled frames with *frames*, which extend them. Skipped while the lock is held."""
-        if not self.lock.tryLock():
-            return
-        try:
-            changed = daqResult is not self._daqResult
-            self._daqResult = daqResult
-            if len(frames) > len(self._frames):
-                self._frames = frames
-                changed = True
-            if changed:
-                self._clearCaches()
-                self._setSettled("frames", len(self._frames))
-        finally:
-            self.lock.unlock()
-
-    def _isPrefixOf(self, frames):
-        """True if the current frames are the first frames of *frames*."""
-        current = self._frames
-        return len(current) <= len(frames) and all(a is b for a, b in zip(current, frames))
-
-    def _finish(self, frames, daqResult):
-        """Complete this result with the final *frames* and *daqResult*."""
-        with self.lock:
-            self._frames = frames
-            self._daqResult = daqResult
-            self._clearCaches()
-            self._setSettled("frames", len(frames))
-            self._setComplete()
+        self._initSettlement({"frames": len(frames)}, complete)
 
     def frames(self):
         """Return a list of Frame instances collected during the task"""
