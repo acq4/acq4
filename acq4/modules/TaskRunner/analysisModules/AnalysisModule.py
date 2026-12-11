@@ -26,7 +26,8 @@ class AnalysisModule(Qt.QWidget):
 
         *frame* is {'params', 'cmd', 'result'} like newFrame's, but each device result is a partial
         result (see DeviceTask.partialResult): only its settled part (see its settlement()) may be
-        read, and it may be kept and read later.
+        read, and it may be kept and read later. A frame is also sent when an error is reported, so
+        it may omit devices or repeat unchanged results.
         """
         pass
 

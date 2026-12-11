@@ -358,9 +358,10 @@ class SuperTask:
 
         *raw* and *samplesRead* are its run's buffers and read counts. Exits when every sample is
         read, when *stop* is set, or on an error (passed to the error handler). Once *finish* is
-        set, reads all remaining samples as one chunk. Once *stop* is set it calls neither handler:
-        that check, not the handlers, keeps a reader that outlives its run (see _joinReader) from
-        acting on the next run, whose state the handlers read and report to.
+        set, reads all remaining samples as one chunk. Once *stop* is set it starts no further
+        handler call, which keeps a reader that outlives its run (see _joinReader) from acting on
+        the next run, whose state the handlers read and report to. A handler call already in
+        progress when the join times out is not covered.
         """
         handler, onError = self._chunkHandler, self._chunkErrorHandler
         nPts = self.numPts

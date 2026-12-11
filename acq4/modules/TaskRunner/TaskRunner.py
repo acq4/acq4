@@ -104,7 +104,9 @@ class TaskRunner(Module):
     sigTaskPaused = Qt.Signal()
     sigTaskFinished = Qt.Signal()  ## emitted when the task thread exits (end of task, end of sequence, or exit due to error)
     sigNewFrame = Qt.Signal(object)  ## emitted at the end of each individual task
-    sigPartialFrame = Qt.Signal(object)  ## emitted for each partial result while a task runs
+    ## emitted for each partial result while a task runs; also sent when a partial-result error is
+    ## reported, so a frame may omit devices or repeat unchanged results
+    sigPartialFrame = Qt.Signal(object)
     sigTaskSequenceStarted = Qt.Signal(object)  ## called whenever single task OR task sequence has started
     ## called at start of EVERY task, including within sequences, before the task executes: a run
     ## that then fails to start is followed by an error instead of a result
