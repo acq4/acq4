@@ -1,5 +1,4 @@
 """CameraTask partial results over fake frames and a synthetic exposure trace, against the original result."""
-import logging
 import math
 
 import numpy as np
@@ -17,96 +16,110 @@ from acq4.util.partial_results import SettleSpec
 # 12 pulses, 40 samples high, every 150 samples, starting at 60
 PULSES = [(60 + 150 * k, 100 + 150 * k) for k in range(12)]
 
+# exposure samples a DAQ could still record after a settled prefix
+TAILS = [
+    lambda n: np.zeros(n),
+    lambda n: np.ones(n),
+    lambda n: np.arange(n) % 2,
+    lambda n: (np.arange(n) + 1) % 2,
+]
+
 
 pytestmark = pytest.mark.usefixtures('quietMeans')
 
 
-def completePulses(trace, n, startsHigh):
-    """Pulses of trace[:n] that frameTimes() would see as complete, computed from scratch."""
-    ex = trace[:n].astype(np.int32)
-    if len(ex) == 0:
+def framesWithFinalTimes(task, daq, frames, n):
+    """How many leading *frames* have frameTimes() that no exposure samples from *n* on can change."""
+    outcomes = []
+    for tail in TAILS:
+        data = daq.full.copy()
+        if 'exposure' in daq.channels:
+            data[daq.channels.index('exposure'), n:] = tail(data.shape[1] - n)
+        outcomes.append(CameraTaskResult(task, frames, daq.complete(data)).frameTimes())
+    if len({precise for _, precise in outcomes}) > 1:
         return 0
-    exd = ex[1:] - ex[:-1]
-    on = list(np.argwhere(exd > 0.5)[:, 0] + 1)
-    if startsHigh and ex[0] > 0.5:
-        on = [0] + on
-    off = np.argwhere(exd < -0.5)[:, 0] + 1
-    if len(off) == 0:
-        return 0
-    return sum(1 for i in on if i < off[-1])
+    k = 0
+    while k < len(frames) and len({times[k] for times, _ in outcomes}) == 1:
+        k += 1
+    return k
 
 
 def chunkSchedule(seed, npts=NPTS):
-    """Increasing settled counts in random chunks, including 1-sample chunks and edge-aligned boundaries."""
+    """Increasing settled counts below *npts* in random chunks, including 1-sample chunks and edge-aligned
+    boundaries; at least one exposure sample is always still to come."""
     rng = np.random.default_rng(seed)
-    edges = sorted({e for p in PULSES for e in p} | {e + 1 for p in PULSES for e in p})
-    points = set(rng.integers(1, npts, size=40).tolist()) | set(rng.choice(edges, size=10).tolist())
-    points |= set(range(PULSES[2][1] - 3, PULSES[2][1] + 3))
-    return sorted(points) + [npts]
+    edges = sorted({e + d for p in PULSES for e in p for d in (-1, 0, 1)})
+    points = set(rng.integers(1, npts - 1, size=40).tolist()) | set(rng.choice(edges, size=10).tolist())
+    points |= set(range(PULSES[2][0] - 3, PULSES[2][0] + 3))
+    return sorted(points) + [npts - 1]
 
 
-def runPartials(task, daq, future, schedule, frameArrivals):
-    """Advance DAQ settlement through *schedule*; frameArrivals[i] frames arrive before step i. Returns snapshots."""
-    snaps = []
-    for i, n in enumerate(schedule):
-        future.arrive(frameArrivals.get(i, []))
-        daq.settle(n)
-        res = task.partialResult()
-        snaps.append((n, len(future.peekAtResult()), res.settlement()['frames'], res, res.frames()))
-    return snaps
+MODES = {
+    'precise': (PRECISE, ('trigger', 'exposure'), False),
+    'triggerProtocol': (TRIGGER_PROTOCOL, ('trigger', 'exposure'), True),
+    'normal': (NORMAL, ('trigger', 'exposure'), False),  # exposure recorded but camera free-running
+    'noExposure': (PRECISE, ('trigger',), False),  # triggered but exposure not recorded
+}
 
 
 @pytest.mark.parametrize('seed', [0, 1, 2])
-@pytest.mark.parametrize('mode', ['precise', 'triggerProtocol'])
-def test_settled_frames_follow_complete_pulses_across_chunks(mode, seed):
-    startsHigh = mode == 'triggerProtocol'
+@pytest.mark.parametrize('mode', list(MODES))
+def test_settled_frames_are_exactly_those_with_final_times(mode, seed):
+    camCmd, channels, startsHigh = MODES[mode]
     pulses = [(0, 30)] + PULSES[1:] if startsHigh else PULSES
-    trace = pulseTrace(pulses)
-    daq = SyntheticDaq(trace)
+    daq = SyntheticDaq(pulseTrace(pulses), channels=channels)
     future = FakeFuture()
-    task = makeTask(TRIGGER_PROTOCOL if startsHigh else PRECISE, daq, future)
-    frames = makeFrames(len(pulses) + 2)  # two frames with no pulse: never settle early
-    schedule = chunkSchedule(seed)
+    task = makeTask(camCmd, daq, future)
+    frames = makeFrames(len(pulses) + 2)  # two frames with no pulse
+    schedule = [0] + chunkSchedule(seed)
     arrivals = {0: frames[:3], len(schedule) // 3: frames[3:9], 2 * len(schedule) // 3: frames[9:]}
 
-    prev = 0
-    for n, nArrived, settled, res, resFrames in runPartials(task, daq, future, schedule, arrivals):
-        assert settled == min(nArrived, completePulses(trace, n, startsHigh)), n
-        assert prev <= settled <= len(frames)
-        prev = settled
-        assert resFrames == frames[:settled]
-        assert not res.isComplete()
-    assert prev == len(pulses)  # the two extra frames wait for the final result
+    snaps = []
+    for i, n in enumerate(schedule):
+        future.arrive(arrivals.get(i, []))
+        daq.settle(n)
+        res = task.partialResult()
+        settled = res.settlement()['frames']
+        nArrived = len(future.peekAtResult())
+        assert settled == min(nArrived, framesWithFinalTimes(task, daq, frames, n)), n
+        assert res.frames() == frames[:settled] and not res.isComplete()
+        snaps.append((settled, res))
 
     final = task.getResult()
     assert final.frames() == frames
     assert final.isComplete() and final.settlement() == {'frames': len(frames)}
+    finalTimes, finalPrecise = final.frameTimes()
+    published = [(settled, res.frameTimes()) for settled, res in snaps if settled > 0]
+    assert len({settled for settled, _ in published}) >= 3
+    for settled, (times, precise) in published:
+        assert precise == finalPrecise
+        np.testing.assert_array_equal(times, finalTimes[:settled])
 
 
-def test_pulse_straddling_chunk_boundary_settles_on_its_falling_edge():
-    trace = pulseTrace(PULSES)
-    daq = SyntheticDaq(trace)
+def test_frame_settles_on_its_rising_edge():
+    daq = SyntheticDaq(pulseTrace(PULSES))
     future = FakeFuture(makeFrames(3))
     task = makeTask(PRECISE, daq, future)
     on, off = PULSES[0]
-    for n, expected in [(on, 0), (on + 1, 0), (off - 1, 0), (off, 0), (off + 1, 1), (PULSES[1][1], 1),
-                        (PULSES[1][1] + 1, 2)]:
+    for n, expected in [(on, 0), (on + 1, 1), (off, 1), (PULSES[1][0], 1), (PULSES[1][0] + 1, 2)]:
         daq.settle(n)
         assert task.partialResult().settlement()['frames'] == expected, n
 
 
 def test_edge_detection_never_rescans_settled_samples():
-    trace = pulseTrace(PULSES)
-    daq = SyntheticDaq(trace)
-    future = FakeFuture(makeFrames(len(PULSES)))
-    task = makeTask(PRECISE, daq, future)
-    data = daq.data
-    expRow = daq.final.listColumns('Channel').index('exposure')
-    for n in range(97, NPTS, 97):
-        daq.settle(n)
-        settled = task.partialResult().settlement()['frames']
-        assert settled == completePulses(trace, n, False)
-        data[expRow, :n] = 7  # garbage in already-examined samples must not matter
+    def settledCounts(scribble):
+        daq = SyntheticDaq(pulseTrace(PULSES))
+        task = makeTask(PRECISE, daq, FakeFuture(makeFrames(len(PULSES))))
+        expRow = daq.channels.index('exposure')
+        counts = []
+        for n in range(97, NPTS, 97):
+            daq.settle(n)
+            counts.append(task.partialResult().settlement()['frames'])
+            if scribble:
+                daq.data[expRow, :n] = 7  # garbage in already-examined samples must not matter
+        return counts
+
+    assert settledCounts(True) == settledCounts(False)
 
 
 def test_frames_arriving_after_their_pulses_settle_when_they_arrive():
@@ -123,14 +136,12 @@ def test_frames_arriving_after_their_pulses_settle_when_they_arrive():
     assert task.partialResult().settlement()['frames'] == len(PULSES)
 
 
-@pytest.mark.parametrize('camCmd,buffered', [
-    (NORMAL, ('exposure', 'trigger')),  # exposure recorded but camera free-running
-    (PRECISE, ('trigger',)),  # triggered but exposure not recorded
-])
-def test_camera_timestamp_mode_settles_every_arrived_frame(camCmd, buffered):
-    daq = SyntheticDaq(pulseTrace(PULSES))
+@pytest.mark.parametrize('mode', ['normal', 'noExposure'])
+def test_camera_timestamp_mode_settles_every_arrived_frame(mode):
+    camCmd, channels, _ = MODES[mode]
+    daq = SyntheticDaq(pulseTrace(PULSES), channels=channels)
     future = FakeFuture()
-    task = makeTask(camCmd, daq, future, buffered=buffered)
+    task = makeTask(camCmd, daq, future)
     frames = makeFrames(6)
     for k in range(6):
         future.arrive([frames[k]])
@@ -249,27 +260,6 @@ def test_final_matches_legacy(mode, order, usePartialCaches):
     assert final.settlement() == {'frames': len(frames)} and final.isComplete()
 
 
-def test_partial_frame_times_are_final_times():
-    trace = pulseTrace(PULSES)
-    daq = SyntheticDaq(trace)
-    frames = makeFrames(len(PULSES))
-    future = FakeFuture(frames)
-    task = makeTask(PRECISE, daq, future)
-    partialTimes = []
-    for n in range(0, NPTS, 111):
-        daq.settle(n)
-        times, precise = task.partialResult().frameTimes()
-        if times is not None:
-            assert precise
-            partialTimes.append(times.copy())
-    final = task.getResult()
-    finalTimes, precise = final.frameTimes()
-    assert precise
-    assert len(partialTimes) > 3
-    for times in partialTimes:
-        np.testing.assert_array_equal(times, finalTimes[:len(times)])
-
-
 def test_partials_are_snapshots():
     daq = SyntheticDaq(pulseTrace(PULSES))
     future = FakeFuture(makeFrames(2))
@@ -281,15 +271,50 @@ def test_partials_are_snapshots():
     assert second.settlement() == {'frames': 5} and second.frames()[:2] == first.frames()
 
 
-def test_final_frames_that_do_not_extend_the_partial_are_logged(caplog):
-    future = FakeFuture(makeFrames(3))
+def test_partial_frame_stacks_copy_each_frame_once():
+    future = FakeFuture()
     task = makeTask(NORMAL, None, future)
-    task.partialResult()
-    future._frames = makeFrames(4)
-    with caplog.at_level(logging.WARNING, logger='acq4'):
-        final = task.getResult()
-    assert final.frames() == future._frames and final.isComplete()
-    assert [r.getMessage() for r in caplog.records] == ["Final frames do not extend the frames published as settled"]
+    frames = makeFrames(40)
+    stacks = []
+    for k in range(0, 40, 3):
+        future.arrive(frames[k:k + 3])
+        res = task.partialResult()
+        stacks.append(res.asArray())
+        assert res.asMetaArray().shape == stacks[-1].shape
+    assert [f.dataReads for f in frames] == [1] * len(frames)
+    for arr in stacks:
+        np.testing.assert_array_equal(arr, np.stack([f._data for f in frames[:len(arr)]]))
+    np.testing.assert_array_equal(task.getResult().asArray(), stacks[-1])
+
+
+def test_late_partial_of_a_previous_run_leaves_the_next_run_alone():
+    """A partialResult() still running when the next run is configured works on its own run only."""
+    daq1 = SyntheticDaq(pulseTrace(PULSES))
+    daq1.settle(NPTS)
+    task = makeTask(PRECISE, daq1, FakeFuture(makeFrames(len(PULSES))))
+    daq2 = SyntheticDaq(pulseTrace(PULSES))
+    frames2 = makeFrames(3, t0=200.0)
+    future2 = FakeFuture(frames2)
+    daq1Partial = daq1.partialResult
+
+    def configureNextRunMeanwhile():
+        task._resetRunState()
+        task._resultAcc = daq2
+        task._future = future2
+        return daq1Partial()
+
+    daq1.partialResult = configureNextRunMeanwhile
+    late = task.partialResult()
+    assert late.settlement() == {'frames': len(PULSES)}
+    assert late.asArray().shape[0] == len(PULSES)
+
+    daq2.settle(PULSES[0][0])
+    assert task.partialResult().settlement() == {'frames': 0}
+    daq2.settle(PULSES[1][0] + 1)
+    res = task.partialResult()
+    assert res.frames() == frames2[:2]
+    np.testing.assert_array_equal(res.asArray(), np.stack([f._data for f in frames2[:2]]))
+    assert task.getResult().frames() == frames2
 
 
 def test_get_result_without_partials_matches_legacy():

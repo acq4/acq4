@@ -132,12 +132,11 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
     monkeypatch.setattr(MockCameraTask, 'makeExpWave', staticmethod(pulseWave))
     dm, cam = rig
     _, plain = runTask(dm, cameraCommand(triggerMode='TriggerStart'))
-    settled = []
+    partials = []
     _, chunked = runTask(
-        dm,
-        cameraCommand(interval=0.05, triggerMode='TriggerStart'),
-        lambda payload: settled.append(payload['Camera'].settlement()['frames']),
+        dm, cameraCommand(interval=0.05, triggerMode='TriggerStart'), lambda payload: partials.append(payload['Camera'])
     )
+    settled = [res.settlement()['frames'] for res in partials]
     plain, chunked = plain['Camera'], chunked['Camera']
 
     np.testing.assert_array_equal(exposureTrace(chunked), exposureTrace(plain))
@@ -150,9 +149,14 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
     np.testing.assert_allclose(chunkedTimes[:n], plainTimes[:n], rtol=0, atol=1e-12)
     np.testing.assert_allclose(chunkedTimes[:6], np.arange(6) * 0.05 + 0.02, rtol=0, atol=1e-9)
 
-    # frames settle as their pulses complete: several distinct counts while running
+    # frames settle as their pulses start: several distinct counts while running, each with its final time
     assert settled == sorted(settled)
     assert len({s for s in settled if 0 < s < 6}) >= 2
+    for res, n in zip(partials, settled):
+        if n > 0:
+            times, precise = res.frameTimes()
+            assert precise
+            np.testing.assert_array_equal(times, chunkedTimes[:n])
 
 
 def test_reexecuted_task_returns_the_new_run(rig):
