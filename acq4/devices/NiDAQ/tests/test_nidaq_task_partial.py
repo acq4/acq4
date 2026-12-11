@@ -6,10 +6,13 @@ import numpy as np
 import pytest
 
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameChannelResult
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    assertSameChannelResult,
+    channelInfo,
+    downsampled,
+)
 from acq4.devices.Device import DeviceTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ
-from acq4.devices.NiDAQ.tests.legacy_getdata import legacyGetData
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, readerThreads, waitUntil
 from acq4.util.partial_results import SettleSpec
 
@@ -38,6 +41,24 @@ def diWave(n, rate=RATE):
 
 def aoWave(n):
     return np.linspace(-12.0, 12.0, n)
+
+
+TYPES = {AI: 'ai', AI2: 'ai', DI: 'di', AO: 'ao', AO2: 'ao'}
+
+
+def expectedResult(daqTask, ch, ds=1, wave=None):
+    """getData(*ch*) of a run of _RecorderTask's channels: its signal (AO clipped to the ±10 V range),
+    downsampled by *ds*; *wave* is the signal, if not the recorder's default."""
+    if wave is None:
+        wave = {
+            AI: aiWave(NPTS),
+            AI2: aiWave(NPTS, phase=1.0),
+            DI: diWave(NPTS).astype(np.uint32),
+            AO: np.clip(aoWave(NPTS), -10, 10),
+        }[ch]
+    data = downsampled(TYPES[ch], wave, ds)
+    info = channelInfo(TYPES[ch], len(data), RATE, daqTask.st.startTime, ds)
+    return {'data': data, 'info': info}
 
 
 class _FakeParentTask:
@@ -130,7 +151,7 @@ def run(daqTask):
 @pytest.mark.parametrize(
     "cmd", [DS10, {'downsample': 3}, {}], ids=['downsample10', 'downsample3', 'plain']
 )
-def test_partial_run_settles_prefix_and_final_matches_original(daq, cmd):
+def test_partial_run_settles_prefix_and_final_is_the_downsampled_signal(daq, cmd):
     parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.01, **cmd)
     daqTask.configure()
     assert chunkCalls == [{1: 1000, 3: 1002, 10: 1000}[cmd.get('downsample', 1)]]
@@ -156,7 +177,7 @@ def test_partial_run_settles_prefix_and_final_matches_original(daq, cmd):
     finals = {}
     for ch in (AI, AI2, DI, AO):
         result = daqTask.getData(ch)
-        assertSameChannelResult(result, legacyGetData(daqTask, ch))
+        assertSameChannelResult(result, expectedResult(daqTask, ch, cmd.get('downsample', 1)))
         finals[ch] = result['data'].copy()
         assert np.array_equal(daqTask.settledData(ch), finals[ch])
     assert finals[AO].shape == (
@@ -200,7 +221,7 @@ def test_no_update_interval_is_inert(daq):
     assert parent.events == [] and rec.snapshots == []
     assert len(daqTask.settledData(AI)) == 0
     for ch in (AI, DI, AO):
-        assertSameChannelResult(daqTask.getData(ch), legacyGetData(daqTask, ch))
+        assertSameChannelResult(daqTask.getData(ch), expectedResult(daqTask, ch, 10))
     assert len(daqTask.settledData(AI)) == NPTS // 10
 
 
@@ -216,7 +237,7 @@ def test_chunk_spanning_the_record_disables_updates(daq):
     )
     run(daqTask)
     assert parent.events == []
-    assertSameChannelResult(daqTask.getData(AI), legacyGetData(daqTask, AI))
+    assertSameChannelResult(daqTask.getData(AI), expectedResult(daqTask, AI))
 
 
 def test_chunk_rounded_up_to_the_record_disables_updates(daq):
@@ -291,7 +312,7 @@ def test_failed_partials_complete_from_the_raw_buffer(daq, cmd, failAt):
     assert len(calls) == (failAt if failed else len(rec.snapshots))
     for ch in (AI, AI2, DI):
         result = daqTask.getData(ch)
-        expected = legacyGetData(daqTask, ch)
+        expected = expectedResult(daqTask, ch, cmd.get('downsample', 1))
         flagged = failed and ch == AI
         assert result['info'].pop('partialsFailed', False) is flagged
         assertSameChannelResult(result, expected)
@@ -319,7 +340,7 @@ def test_read_error_is_reported_and_the_final_read_completes(daq):
     ]
     assert len(rec.snapshots) == 1
     for ch in (AI, DI):
-        assertSameChannelResult(daqTask.getData(ch), legacyGetData(daqTask, ch))
+        assertSameChannelResult(daqTask.getData(ch), expectedResult(daqTask, ch))
 
 
 def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
@@ -336,8 +357,11 @@ def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
     run(daqTask)
     for ch in waves:
         result = daqTask.getData(ch)
-        assertSameChannelResult(result, legacyGetData(daqTask, ch))
-        assert settled[ch].dtype == result['data'].dtype == np.float32
+        wave = np.clip(waves[ch](NPTS), -10, 10).astype(
+            np.float32
+        )  # the channels' common raw dtype
+        assertSameChannelResult(result, expectedResult(daqTask, ch, 4, wave))
+        assert settled[ch].dtype == np.float32
         np.testing.assert_array_equal(settled[ch], result['data'])
 
 
@@ -364,6 +388,8 @@ def test_manager_task_delivers_partials_and_final(daq):
     for prev, p in zip(payloads, payloads[1:]):  # each emission settles more of some channel
         assert p['Recorder'].settlement() != prev['Recorder'].settlement()
     assert result['DAQ'] is None and result['Recorder'] is None
-    assertSameChannelResult(task.tasks['DAQ'].getData(AI), legacyGetData(task.tasks['DAQ'], AI))
+    assertSameChannelResult(
+        task.tasks['DAQ'].getData(AI), expectedResult(task.tasks['DAQ'], AI, 10)
+    )
     assert task.partialResultErrors == []
     assert readerThreads() == []

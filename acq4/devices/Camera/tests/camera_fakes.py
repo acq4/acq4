@@ -1,10 +1,8 @@
 """Fakes for CameraTask partial-result tests: frames, frame futures, a synthetic DAQ result, a task builder."""
 import copy
 import logging
-import warnings
 
 import numpy as np
-import pytest
 
 from MetaArray import axis
 from acq4.devices.Camera.Camera import CameraTask
@@ -12,14 +10,6 @@ from acq4.util.partial_results import SettleSpec, TaskResultArray
 
 RATE = 10_000.0
 NPTS = 2000
-
-
-@pytest.fixture
-def quietMeans():
-    """Silence RuntimeWarnings: the legacy frameTimes() oracle takes means of empty slices for short traces."""
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        yield
 
 
 class FakeFrame:

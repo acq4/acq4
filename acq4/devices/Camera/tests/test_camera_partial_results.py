@@ -1,4 +1,5 @@
-"""CameraTask partial results over fake frames and a synthetic exposure trace, against the original result."""
+"""CameraTask partial results over fake frames and a synthetic exposure trace, and the final result."""
+
 import math
 
 import numpy as np
@@ -6,10 +7,18 @@ import pytest
 
 from acq4.devices.Camera.Camera import CameraTaskResult
 from acq4.devices.Camera.tests.camera_fakes import (
-    NORMAL, PRECISE, TRIGGER_PROTOCOL, NPTS, FakeFixedFuture, FakeFuture, SyntheticDaq, makeFrames, makeTask,
-    pulseTrace, quietMeans,  # noqa: F401 (quietMeans: used by pytestmark)
+    NORMAL,
+    PRECISE,
+    TRIGGER_PROTOCOL,
+    NPTS,
+    RATE,
+    FakeFixedFuture,
+    FakeFuture,
+    SyntheticDaq,
+    makeFrames,
+    makeTask,
+    pulseTrace,
 )
-from acq4.devices.Camera.tests.legacy_camera_result import legacyGetResult
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameValue
 from acq4.util.partial_results import SettleSpec
 
@@ -23,9 +32,6 @@ TAILS = [
     lambda n: np.arange(n) % 2,
     lambda n: (np.arange(n) + 1) % 2,
 ]
-
-
-pytestmark = pytest.mark.usefixtures('quietMeans')
 
 
 def fullySettled(channels, n=NPTS):
@@ -195,30 +201,51 @@ def test_settle_specs():
     assert makeTask(NORMAL, None, FakeFuture()).settleSpecs() == {'frames': SettleSpec(0.0, 'camera timestamps')}
 
 
-def _checkSameAsLegacy(new, old, callOrder):
-    """Compare *new* against the legacy result, calling accessors in *callOrder* on both."""
+def cameraTimes(frames):
+    """The frames' camera timestamps, relative to the first frame's."""
+    return np.array([f.info()['time'] for f in frames]) - frames[0].info()['time']
+
+
+def _checkResult(result, frames, daqResult, times, precise, callOrder):
+    """Check a final camera *result* of *frames* (the very objects), with frame times *times* (precise or
+    not) and DAQ result *daqResult*, calling its accessors in *callOrder*.
+
+    info() has the first frame's info, with preciseTiming False until the frame times are computed (by
+    frameTimes() or asMetaArray()).
+    """
+    stack = np.stack([f.data() for f in frames])
+    timed = False
     for name in callOrder:
-        a, b = getattr(new, name)(), getattr(old, name)()
+        timed = timed or name in ('frameTimes', 'asMetaArray')
+        info = {**frames[0].info(), 'preciseTiming': precise and timed}
+        value = getattr(result, name)()
         if name == 'frames':
-            assert len(a) == len(b) and all(x is y for x, y in zip(a, b))
+            assert len(value) == len(frames) and all(x is y for x, y in zip(value, frames))
         elif name == 'info':
-            assert a.pop('validFrames', None) == (len(old.frames()) if b else None)
-            assertSameValue(a, b, 'info')
+            value = dict(value)
+            assert value.pop('validFrames') == len(frames)
+            assertSameValue(value, info, 'info')
         elif name == 'asMetaArray':
-            assert type(a).__name__ == 'MetaArray'
-            np.testing.assert_array_equal(a.asarray(), b.asarray())
-            assert a.dtype == b.dtype and a.shape == b.shape
-            info = [dict(x) for x in a._info]
-            assert info[-1].pop('validFrames') == len(old.frames())
-            assertSameValue(info, b._info, 'marr._info')
+            assert type(value).__name__ == 'MetaArray'
+            np.testing.assert_array_equal(value.asarray(), stack)
+            assert value.dtype == stack.dtype == np.uint16 and value.shape == stack.shape
+            timeAxis, xAxis, yAxis, last = (dict(x) for x in value._info)
+            np.testing.assert_allclose(timeAxis.pop('values'), times, rtol=0, atol=1e-12)
+            assert (timeAxis, xAxis, yAxis) == (
+                {'name': 'Time', 'units': 's'},
+                {'name': 'x'},
+                {'name': 'y'},
+            )
+            assert last.pop('validFrames') == len(frames)
+            assertSameValue(last, info, 'marr._info[-1]')
         elif name == 'frameTimes':
-            assert a[1] == b[1]
-            np.testing.assert_array_equal(a[0], b[0])
+            assert value[1] is precise
+            np.testing.assert_allclose(value[0], times, rtol=0, atol=1e-12)
         elif name == 'asArray':
-            np.testing.assert_array_equal(a, b)
-            assert a.dtype == b.dtype
+            np.testing.assert_array_equal(value, stack)
+            assert value.dtype == stack.dtype == np.uint16
         elif name == 'daqResult':
-            assert a is b
+            assert value is daqResult
 
 
 ORDERS = [
@@ -230,7 +257,7 @@ ORDERS = [
 @pytest.mark.parametrize('order', [0, 1])
 @pytest.mark.parametrize('mode', ['precise', 'triggerProtocol', 'normal', 'noDaq'])
 @pytest.mark.parametrize('usePartialCaches', [False, True])
-def test_final_matches_legacy(mode, order, usePartialCaches):
+def test_final_result(mode, order, usePartialCaches):
     startsHigh = mode == 'triggerProtocol'
     pulses = [(0, 30)] + PULSES[1:] if startsHigh else PULSES
     camCmd = {'precise': PRECISE, 'triggerProtocol': TRIGGER_PROTOCOL}.get(mode, NORMAL)
@@ -258,8 +285,20 @@ def test_final_matches_legacy(mode, order, usePartialCaches):
 
     final = task.getResult()
     assert isinstance(final, CameraTaskResult) and task.getResult() is final
-    legacy = legacyGetResult(future.wait(), None if daq is None else daq.final, task)
-    _checkSameAsLegacy(final, legacy, ORDERS[order])
+    finalTimes = {
+        # each frame at its pulse's rising edge (sample 60 + 150 k); the two frames after the last pulse
+        # follow at the mean pulse interval, 150 samples
+        'precise': ((60 + 150 * np.arange(14)) / RATE, True),
+        # the trace starts high: frame 0 at sample 0, then the rising edges 210, 360, ..., 1710; the mean
+        # interval of those 12 edges, 1710 / 11 samples, places the last two frames
+        'triggerProtocol': (
+            np.r_[0, 60 + 150 * np.arange(1, 12), 1710 + 1710 / 11 * np.arange(1, 3)] / RATE,
+            True,
+        ),
+        'normal': (cameraTimes(frames), False),  # free-running: camera timestamps
+        'noDaq': (cameraTimes(frames), False),
+    }[mode]
+    _checkResult(final, frames, None if daq is None else daq.final, *finalTimes, ORDERS[order])
     channels = () if daq is None else daq.channels
     assert final.settlement() == {**fullySettled(channels), 'frames': len(frames)} and final.isComplete()
 
@@ -343,13 +382,14 @@ def test_late_partial_of_a_previous_run_leaves_the_next_run_alone():
     assert task.getResult().frames() == frames2
 
 
-def test_get_result_without_partials_matches_legacy():
+def test_get_result_without_partials():
     daq = SyntheticDaq(pulseTrace(PULSES))
     future = FakeFuture(makeFrames(len(PULSES)))
     task = makeTask(PRECISE, daq, future)
     final = task.getResult()
     assert final.isComplete() and final.settlement() == {**fullySettled(daq.channels), 'frames': len(PULSES)}
-    _checkSameAsLegacy(final, legacyGetResult(future.wait(), daq.final, task), ORDERS[0])
+    times = (60 + 150 * np.arange(len(PULSES))) / RATE  # each frame at its pulse's rising edge
+    _checkResult(final, future.wait(), daq.final, times, True, ORDERS[0])
 
 
 def test_directly_constructed_result_is_complete():

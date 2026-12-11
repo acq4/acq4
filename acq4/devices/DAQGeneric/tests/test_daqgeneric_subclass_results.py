@@ -1,6 +1,8 @@
-"""Results of DAQGenericTask subclasses (Laser, MockClamp) on the mock NiDAQ, against their original getResult."""
+"""Results of DAQGenericTask subclasses (Laser, MockClamp, AxoPatch200) on the mock NiDAQ."""
+
 import math
 import threading
+from collections import OrderedDict
 
 import numpy as np
 import pytest
@@ -8,10 +10,15 @@ import pytest
 from MetaArray import MetaArray
 from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    WaveDAQ, PartialRecorder, assertSameResult, checkPartials, runTask,
+    WaveDAQ,
+    PartialRecorder,
+    assertResult,
+    channelInfo,
+    checkPartials,
+    downsampled,
+    runTask,
 )
 from acq4.tests.task_fakes import FakeManager
-from acq4.devices.DAQGeneric.tests.legacy_subclass_results import legacyLaserGetResult, legacyMockClampGetResult
 from acq4.devices.Laser.Laser import LaserTask
 from acq4.devices.MockClamp.MockClamp import MockClampTask, ivModes
 from acq4.util.partial_results import SettleSpec, TaskResultArray
@@ -100,7 +107,34 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
         assert res._info[0]['cols'] == [{'name': 'shutter', 'units': None}, column]
         assert res.shape == (2, NPTS // ds)
     np.testing.assert_array_equal(written[0].asarray(), final.asarray())
-    assertSameResult(final, legacyLaserGetResult(laserTask), buffered=['shutter'])
+    waveform = laserCmd.get('switchWaveform', laserCmd.get('powerWaveform'))
+    assertLaserResult(final, laserTask, waveform, ds, column)
+
+
+def assertLaserResult(result, laserTask, waveform, ds, column):
+    """The shutter opened wherever *waveform* > 0 (a digital 1 is a port sample with every line high),
+    then *waveform* itself as the appended column, both downsampled by *ds*; then DAQ and Laser info.
+    """
+    n = NPTS // ds
+    shutter = downsampled('do', (waveform > 0).astype(float), ds) * 0xFFFFFFFF
+    data = np.array([shutter, downsampled('ao', waveform, ds)])
+    startTime = laserTask.daqTasks['shutter'].st.startTime
+    daq = OrderedDict(
+        [
+            ('shutter', channelInfo('do', n, RATE, startTime, ds, validSamples=n, holding=0.0)),
+            ('power', {'holding': 0.0}),
+        ]
+    )
+    laserInfo = {
+        'currentPower': 0.5,
+        'expectedPower': 0.55,
+        'requestedWavelength': None,
+        'shutterMode': 'auto',
+        'powerCheckRequested': False,
+        'pulsesCmd': None,
+    }
+    last = {'DAQ': daq, 'Protocol': {'shutter': {}}, 'Laser': laserInfo}
+    assertResult(result, [{'name': 'shutter', 'units': None}, column], data, ds / RATE, last)
 
 
 class _FakeSimJob:
@@ -179,12 +213,35 @@ def test_mock_clamp_partials_and_result(dm, interval):
         checkPartials(rec, final, outputs=['command'])
     (job,) = clamp.simulator.jobs  # one simulation per run; the mock DAQ reads its result at each read
     assert job.resultThreads
-    assertSameResult(final, legacyMockClampGetResult(clampTask), buffered=['command', 'primary'])
+    cmd = command['Clamp1']['command']
+    assertMockClampResult(final, clampTask, cmd)
+
+
+def assertMockClampResult(result, clampTask, cmd):
+    """The command, to DAQ volts by its scale of 50 and back; the simulated primary (0.1 times the DAQ-side
+    command plus a sine, as _FakeSimJob gives) in A by its scale of 1e-9; then DAQ, clamp and start info.
+    """
+    primary = (1e-1 * (cmd * 50.0) + 2e-2 * np.sin(np.arange(NPTS) / 50.0)) * 1e-9
+    data = np.array([cmd * 50.0 * 50.0, primary])
+    startTime = clampTask.daqTasks['command'].st.startTime
+    daq = OrderedDict(
+        [
+            ('command', channelInfo('ao', NPTS, RATE, startTime, validSamples=NPTS, holding=-0.05)),
+            ('primary', channelInfo('ai', NPTS, RATE, startTime, validSamples=NPTS)),
+        ]
+    )
+    last = {
+        'DAQ': daq,
+        'Protocol': {'command': {'holding': -0.05}, 'primary': {'record': True}},
+        'startTime': startTime,
+        'ClampState': {'mode': 'VC', 'primaryUnits': 'A', 'ClampParams': {}},
+    }
+    cols = [{'name': 'command', 'units': 'V'}, {'name': 'primary', 'units': 'A'}]
+    assertResult(result, cols, data, 1 / RATE, last)
 
 
 def test_axopatch200_partials_and_result(qtbot, dm):
     from acq4.devices.AxoPatch200.AxoPatch200 import AxoPatch200
-    from acq4.devices.DAQGeneric.tests.legacy_daqgeneric_result import legacyGetResult
 
     dm.getDevice('DAQ').waves['/Dev1/ai5'] = wave
     tel = {'device': 'DAQ', 'type': 'ai'}
@@ -208,7 +265,22 @@ def test_axopatch200_partials_and_result(qtbot, dm):
 
     assert isinstance(final, TaskResultArray)
     checkPartials(rec, final, outputs=['command'])
-    assertSameResult(final, legacyGetResult(axoTask), buffered=['primary', 'command'])
+    cmd = command['Axo']['command']
+    # I-Clamp Fast with a gain of 0.05 (the mock telegraphs read 0 V): primary in V scaled by 1 / 0.05
+    data = np.array([wave(NPTS, RATE) * 20.0, cmd])
+    startTime = axoTask.daqTasks['primary'].st.startTime
+    daq = OrderedDict(
+        [
+            ('GainChannel', {}),
+            ('LPFChannel', {}),
+            ('ModeChannel', {}),
+            ('primary', channelInfo('ai', NPTS, RATE, startTime, validSamples=NPTS)),
+            ('command', channelInfo('ao', NPTS, RATE, startTime, validSamples=NPTS, holding=0.0)),
+        ]
+    )
+    last = {'DAQ': daq, 'Protocol': {'command': {}, 'primary': {'record': True}}}
+    cols = [{'name': 'primary', 'units': 'V'}, {'name': 'command', 'units': 'A'}]
+    assertResult(final, cols, data, 1 / RATE, last)
 
     written = []
 
@@ -219,6 +291,10 @@ def test_axopatch200_partials_and_result(qtbot, dm):
     axoTask.storeResult(_Dir())
     (stored,) = written
     np.testing.assert_array_equal(stored.asarray(), final.asarray())
-    assert stored._info[-1]['ClampState'] == axoTask.ampState
+    assert (
+        stored._info[-1]['ClampState']
+        == axoTask.ampState
+        == {'mode': 'I-Clamp Fast', 'LPF': 1.0, 'gain': 0.05}
+    )
     assert stored._info[0]['cols'] == final._info[0]['cols']
     axo.modeDialog.close()

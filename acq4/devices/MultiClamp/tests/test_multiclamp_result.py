@@ -1,15 +1,21 @@
-"""MultiClampTask results through a real Manager.Task and NiDAQ on the mock driver, against the original getResult."""
+"""MultiClampTask results through a real Manager.Task and NiDAQ on the mock driver."""
+
 import logging
 
 import numpy as np
 import pytest
 
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    WaveDAQ, PartialRecorder, assertSameResult, checkPartials, runTask,
+    WaveDAQ,
+    PartialRecorder,
+    assertResult,
+    channelInfo,
+    checkPartials,
+    downsampled,
+    runTask,
 )
 from acq4.tests.task_fakes import FakeManager
 from acq4.devices.MultiClamp.multiclamp import MultiClampTask
-from acq4.devices.MultiClamp.tests.legacy_multiclamp_result import legacyGetResult
 from acq4.util.partial_results import TaskResultArray
 
 RATE = 50_000.0
@@ -24,6 +30,7 @@ STATES = {
            'secondaryUnits': 'A', 'extCmdScale': 4e-10},
 }
 STATES['I=0'] = dict(STATES['IC'])
+HOLDING = {'VC': -0.065, 'IC': 0.0, 'I=0': 0.0}  # FakeMultiClamp's holding levels
 
 
 def wave(phase):
@@ -60,7 +67,7 @@ class FakeMultiClamp:
         }
         self.mc = _FakeMC()
         self.mode = 'VC'
-        self.holding = {'VC': -0.065, 'IC': 0.0, 'I=0': 0.0}
+        self.holding = dict(HOLDING)
         dm.devices[name] = self
 
     def name(self):
@@ -135,8 +142,52 @@ def expectedColumns(case):
     return cols
 
 
+def assertClampResult(result, mcTask, case):
+    """Assert *result* is *mcTask*'s result for a run of *case*: each signal downsampled and scaled by the
+    clamp state's factor (the command to DAQ volts by 1 / extCmdScale and back), and the result info.
+    """
+    mode = case['mode']
+    state = STATES[mode]
+    ds = case.get('daqCmd', {}).get('downsample', 1)
+    n = NPTS // ds
+    cols = expectedColumns(case)
+    rows = {
+        'primary': lambda: downsampled('ai', wave(0.0)(NPTS, RATE), ds)
+        * state['primaryScaleFactor'],
+        'secondary': lambda: downsampled('ai', wave(2.0)(NPTS, RATE), ds)
+        * state['secondaryScaleFactor'],
+        'command': lambda: downsampled('ao', case['command'] / state['extCmdScale'], ds)
+        * state['extCmdScale'],
+    }
+    units = {
+        'primary': state['primaryUnits'],
+        'secondary': state['secondaryUnits'],
+        'command': 'V' if mode == 'VC' else 'A',
+    }
+    types = {'primary': 'ai', 'secondary': 'ai', 'command': 'ao'}
+    daq = {}
+    for ch in cols:
+        daq[ch] = channelInfo(
+            types[ch], n, RATE, mcTask.daqTasks[ch].st.startTime, ds, validSamples=n
+        )
+    daq.setdefault('command', {})['holding'] = HOLDING[mode]
+    clampState = {'mode': mode, **state}
+    if case.get('recordState'):
+        clampState['ClampParams'] = {k: float(i) for i, k in enumerate(MultiClampTask.recordParams)}
+    protocol = {k: v for k, v in case.items() if k not in ('daqCmd', 'command')}
+    protocol.update(primary=None, secondary=None)
+    last = {
+        'ClampState': clampState,
+        'DAQ': daq,
+        'Protocol': protocol,
+        'startTime': daq['primary']['startTime'],
+    }
+    data = np.array([rows[ch]() for ch in cols])
+    assertResult(result, [{'name': ch, 'units': units[ch]} for ch in cols], data, ds / RATE, last)
+
+
 @pytest.mark.parametrize('name', list(CASES))
-def test_partials_are_settled_prefixes_of_the_final_result_and_final_matches_original(rig, name):
+def test_partials_are_settled_prefixes_of_the_expected_final_result(rig, name):
     dm, clamp = rig
     case = dict(CASES[name])
     rec = PartialRecorder('Clamp1')
@@ -152,12 +203,12 @@ def test_partials_are_settled_prefixes_of_the_final_result_and_final_matches_ori
     assert set(mcTask.settleSpecs()) == {c for c in cols if c != 'command'}
     assert any(0 < call['settled']['primary'] < final.shape[1] for call in rec.calls)
 
-    assertSameResult(final, legacyGetResult(mcTask), buffered=cols)
+    assertClampResult(final, mcTask, case)
     assert final._info[-1]['ClampState'] is mcTask.state
 
 
 @pytest.mark.parametrize('name', ['VC', 'IC_downsample4'])
-def test_no_update_interval_is_inert_and_matches_original(rig, name):
+def test_no_update_interval_is_inert_and_gives_the_expected_result(rig, name):
     dm, clamp = rig
     case = dict(CASES[name])
     rec = PartialRecorder('Clamp1')
@@ -166,7 +217,7 @@ def test_no_update_interval_is_inert_and_matches_original(rig, name):
     final = result['Clamp1']
     assert rec.calls == []
     assert final.isComplete()
-    assertSameResult(final, legacyGetResult(mcTask), buffered=expectedColumns(case))
+    assertClampResult(final, mcTask, case)
 
 
 def test_channels_on_two_daqs(rig):
@@ -189,7 +240,7 @@ def test_channels_on_two_daqs(rig):
     checkPartials(rec, final, outputs=['command'])
     for ch in ('primary', 'secondary'):
         assert any(0 < call['settled'][ch] < final.shape[1] for call in rec.calls), ch
-    assertSameResult(final, legacyGetResult(mcTask), buffered=['primary', 'secondary', 'command'])
+    assertClampResult(final, mcTask, CASES['VC'])
 
 
 def test_partial_result_shows_the_primary_column_for_the_dock(rig):

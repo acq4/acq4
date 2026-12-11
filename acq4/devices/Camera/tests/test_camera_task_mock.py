@@ -6,9 +6,7 @@ import pytest
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.Camera.Camera import Camera, CameraTaskResult
-from acq4.devices.Camera.tests.camera_fakes import quietMeans  # noqa: F401 (used by pytestmark)
-from acq4.devices.Camera.tests.legacy_camera_result import legacyGetResult
-from acq4.devices.Camera.tests.test_camera_partial_results import ORDERS, _checkSameAsLegacy
+from acq4.devices.Camera.tests.test_camera_partial_results import ORDERS, _checkResult, cameraTimes
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
 from acq4.devices.NiDAQ.nidaq import Task as NiDAQTask
 from acq4.tests.task_fakes import FakeManager, waitUntil
@@ -46,11 +44,8 @@ def cameraCommand(interval=None, triggerMode='Normal'):
     }
 
 
-pytestmark = pytest.mark.usefixtures('quietMeans')
-
-
 @pytest.mark.parametrize('triggerMode', ['Normal', 'TriggerStart'])
-def test_no_update_interval_matches_original(rig, triggerMode):
+def test_no_update_interval_gives_the_expected_result(rig, triggerMode):
     dm, cam = rig
     task, result = runTask(dm, cameraCommand(triggerMode=triggerMode))
     final = result['Camera']
@@ -58,9 +53,9 @@ def test_no_update_interval_matches_original(rig, triggerMode):
     assert final.isComplete() and final.settlement() == {'exposure': NPTS, 'frames': len(final.frames())}
     assert len(final.frames()) > 0
     assert final.daqResult().hasColumn('Channel', 'exposure')
-    camTask = task.tasks['Camera']
-    legacy = legacyGetResult(final.frames(), final.daqResult(), camTask)
-    _checkSameAsLegacy(final, legacy, ORDERS[0])
+    _checkResult(
+        final, final.frames(), final.daqResult(), *expectedTimes(final, triggerMode), ORDERS[0]
+    )
 
 
 def exposureTrace(result):
@@ -69,6 +64,19 @@ def exposureTrace(result):
 
 def onEdges(trace):
     return np.flatnonzero(np.diff(trace.astype(np.int32)) > 0.5) + 1
+
+
+def expectedTimes(result, triggerMode):
+    """(frame times, precise) of a final *result*: camera timestamps when free-running; when triggered,
+    frame k at the k-th rising edge of the exposure trace, frames past the last edge following at the
+    mean edge interval."""
+    frames = result.frames()
+    if triggerMode == 'Normal':
+        return cameraTimes(frames), False
+    on = result.daqResult().xvals('Time')[onEdges(exposureTrace(result))]
+    period = (on[-1] - on[0]) / (len(on) - 1)
+    extra = on[-1] + period * np.arange(1, len(frames) - len(on) + 1)
+    return np.concatenate([on[: len(frames)], extra]), True
 
 
 @pytest.mark.parametrize('triggerMode', ['Normal', 'TriggerStart'])
@@ -93,7 +101,9 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
         prev = settled
     assert 0 < prev <= len(finalFrames)
     assert final.isComplete() and final.settlement() == {'exposure': NPTS, 'frames': len(finalFrames)}
-    _checkSameAsLegacy(final, legacyGetResult(finalFrames, final.daqResult(), task.tasks['Camera']), ORDERS[1])
+    _checkResult(
+        final, finalFrames, final.daqResult(), *expectedTimes(final, triggerMode), ORDERS[1]
+    )
 
 
 def test_camera_only_task_gets_partials_on_the_timer(rig):
