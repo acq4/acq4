@@ -7,7 +7,6 @@ from collections import OrderedDict
 from functools import reduce
 
 import numpy as np
-import six
 
 import acq4.util.DirTreeWidget as DirTreeWidget
 import pyqtgraph as pg
@@ -886,7 +885,7 @@ class Task:
 
             if 'winState' in conf:
                 self.conf['windowState'] = conf['winState']
-            self.conf['windowState'] = Qt.QByteArray.fromPercentEncoding(six.b(self.conf['windowState']))
+            self.conf['windowState'] = Qt.QByteArray.fromPercentEncoding(bytes(self.conf['windowState'], 'utf-8'))
 
             self.devices = conf['devices']
             self.enabled = list(self.devices.keys())
