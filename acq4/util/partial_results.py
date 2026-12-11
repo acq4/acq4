@@ -93,15 +93,24 @@ class PartialResultEmitter:
         """Wake the thread for an emission; any thread. Notifications before a wake merge into it."""
         self._wake.set()
 
-    def stop(self):
-        """End the thread: no emit() starts after this, and one in progress is waited for.
+    def stop(self, timeout=None) -> bool:
+        """End the thread: no emit() starts after this; wait up to *timeout* s for one in progress.
 
-        Called from emit() itself (e.g. a handler that stops its task), it returns without waiting.
+        *timeout* None waits without limit. Returns False if the thread is still in emit() when the
+        wait ends; it exits once emit() returns, and emit() should check stopRequested() before each
+        step it must not take after stop(). Called from emit() itself (e.g. a handler that stops its
+        task), it returns True without waiting.
         """
         self._stopRequested.set()
         self._wake.set()
-        if threading.current_thread() is not self._thread:
-            self._thread.join()
+        if threading.current_thread() is self._thread:
+            return True
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def stopRequested(self) -> bool:
+        """True once stop() was called."""
+        return self._stopRequested.is_set()
 
     def _run(self):
         while True:

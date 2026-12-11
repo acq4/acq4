@@ -1,6 +1,7 @@
 import argparse
 import atexit
 import contextlib
+import functools
 import gc
 import getpass
 import importlib
@@ -991,6 +992,21 @@ def getManager() -> Manager:
     return Manager.single
 
 
+_EMITTER_JOIN_TIMEOUT = 5.0  # s; Task.stop() waits this long for a partial-result call in progress
+
+
+class _PartialRun:
+    """One run's partial-result state; an emitter thread that outlives its run touches only its own."""
+
+    def __init__(self, tasks, handlers):
+        self.devs = dict(tasks)  # devices whose partial results are enabled
+        self.handlers = list(handlers)  # handlers enabled
+        self.lastSettlement = None  # {devName: settlement()} of the last emission
+        self.errors = []  # Task.partialResultErrors
+        self.emitter = None  # PartialResultEmitter, when the task has an updateInterval
+        self.emitterAbandoned = False  # stop() stopped waiting for the emitter
+
+
 class Task:
     id = 0
 
@@ -1009,10 +1025,11 @@ class Task:
         self.abortRequested = False
         self._done = False
 
-        # Partial results: handlers, and the per-run state _resetPartialResults() sets. They never
-        # involve taskLock; stop() joins the emitter thread before taking taskLock.
+        # Partial results: handlers, and the per-run state in _partialRun. They never involve
+        # taskLock; stop() stops the emitter thread before taking taskLock.
         self._partialHandlers = []
-        self._partialLock = threading.Lock()  # guards the handler list, per-run devices and errors
+        self._partialLock = threading.Lock()  # guards the handler list and each run's state
+        self._partialRun = None
 
         # self.reserved = False
         try:
@@ -1163,10 +1180,13 @@ class Task:
 
                 interval = self.updateInterval()
                 if interval is not None:
-                    self._partialEmitter = PartialResultEmitter(
-                        interval, self._emitPartialResults, name=f"{EMITTER_THREAD_PREFIX} (Task[{self.id}])"
+                    run = self._partialRun
+                    run.emitter = PartialResultEmitter(
+                        interval,
+                        functools.partial(self._emitPartialResults, run),
+                        name=f"{EMITTER_THREAD_PREFIX} (Task[{self.id}])",
                     )
-                    self._partialEmitter.start()
+                    run.emitter.start()
 
                 if not block:
                     prof.finish()
@@ -1278,7 +1298,7 @@ class Task:
         """Stop all tasks and read data. If abort is True, do not attempt to collect results from the task.
 
         Must not be called with taskLock held: it first stops the partial-result emitter and waits
-        for a handler call in progress, which may itself take taskLock.
+        up to _EMITTER_JOIN_TIMEOUT for a handler call in progress, which may itself take taskLock.
         """
         self._stopPartialEmitter()
         with self.taskLock:
@@ -1371,11 +1391,16 @@ class Task:
             try:
                 devSpecs = task.settleSpecs()
             except Exception as exc:
-                self._disablePartialDevice(devName, exc)
+                self._disablePartialDevice(self._partialRun, devName, exc)
                 continue
             if devSpecs:
                 specs[devName] = dict(devSpecs)
         return specs
+
+    @property
+    def partialResultErrors(self):
+        """Messages about partial results that failed during the current (or last) run."""
+        return self._partialRun.errors
 
     def reportPartialFailure(self, source, exc):
         """Report that partial results from *source* failed with *exc* and are off for the rest of this run.
@@ -1385,67 +1410,89 @@ class Task:
         failure and reported here once. Logs the error and appends one message to
         partialResultErrors, which TaskRunner shows in its live-update report. Any thread.
         """
+        self._reportPartialFailure(self._partialRun, source, exc)
+
+    def _reportPartialFailure(self, run, source, exc):
         msg = f"Partial results from {source} disabled for this run: {exc!r}"
         with self._partialLock:
-            self.partialResultErrors.append(msg)
+            run.errors.append(msg)
         logger.error(msg, exc_info=exc)
 
     def notifyPartialData(self):
         """Wake the emitter: a device acquired data that may settle more of its partial result. Any thread."""
-        emitter = self._partialEmitter
+        emitter = self._partialRun.emitter
         if emitter is not None:
             emitter.notify()
 
-    def _disablePartialDevice(self, devName, exc):
+    def _disablePartialDevice(self, run, devName, exc):
         with self._partialLock:
-            enabled = self._partialDevs.pop(devName, None) is not None
+            enabled = run.devs.pop(devName, None) is not None
         if enabled:
-            self.reportPartialFailure(f"device '{devName}'", exc)
+            self._reportPartialFailure(run, f"device '{devName}'", exc)
 
-    def _emitPartialResults(self):
-        """Emitter thread: collect the enabled devices' partial results and pass them to the enabled handlers.
+    def _emitPartialResults(self, run):
+        """Emitter thread: collect *run*'s enabled devices' partial results and pass them to its enabled handlers.
 
-        Skipped when no device has a partial result or none's settlement changed since the last emission.
+        Skipped when no device has a partial result or none's settlement changed since the last
+        emission. Once the emitter is asked to stop, no further device or handler is called.
         """
+
+        def stopped():
+            return run.emitter is not None and run.emitter.stopRequested()
+
         result = {'protocol': {'startTime': self.startTime}}
         settlement = {}
         with self._partialLock:
-            devs = list(self._partialDevs.items())
+            devs = list(run.devs.items())
         for devName, task in devs:
+            if stopped():
+                return
             try:
                 devResult = task.partialResult()
                 if devResult is not None:
                     settlement[devName] = devResult.settlement()
             except Exception as exc:
-                self._disablePartialDevice(devName, exc)
+                self._disablePartialDevice(run, devName, exc)
                 continue
             if devResult is not None:
                 result[devName] = devResult
-        if not settlement or settlement == self._lastSettlement:
+        if not settlement or settlement == run.lastSettlement:
             return
-        self._lastSettlement = settlement
+        run.lastSettlement = settlement
 
-        for fn in list(self._runHandlers):
+        for fn in list(run.handlers):
+            if stopped():
+                return
             try:
                 fn(result)
             except Exception as exc:
-                self._runHandlers.remove(fn)
-                self.reportPartialFailure(f"handler {fn!r}", exc)
+                run.handlers.remove(fn)
+                self._reportPartialFailure(run, f"handler {fn!r}", exc)
 
     def _resetPartialResults(self):
         """Start a run's partial-result state: every device and handler enabled, no errors."""
         with self._partialLock:
-            self._partialEmitter = None
-            self._partialDevs = dict(self.tasks)  # devices whose partial results are enabled this run
-            self._runHandlers = list(self._partialHandlers)  # handlers enabled this run
-            self._lastSettlement = None  # {devName: settlement()} of the last emission
-            self.partialResultErrors = []
+            self._partialRun = _PartialRun(self.tasks, self._partialHandlers)
 
     def _stopPartialEmitter(self):
-        """Stop the emitter thread and wait for it; returns at once on the emitter thread itself."""
-        emitter = self._partialEmitter
-        if emitter is not None:
-            emitter.stop()
+        """Stop the current run's emitter, waiting up to _EMITTER_JOIN_TIMEOUT for a call in progress.
+
+        Returns at once on the emitter thread itself. An emitter still busy after the wait (a hung
+        handler or device) is reported once and left behind: it calls nothing more once that call
+        returns, and touches only its own run's state.
+        """
+        run = self._partialRun
+        if run.emitter is None or run.emitterAbandoned or run.emitter.stop(_EMITTER_JOIN_TIMEOUT):
+            return
+        with self._partialLock:
+            first = not run.emitterAbandoned
+            run.emitterAbandoned = True
+        if first:
+            exc = TimeoutError(
+                f"a partial-result handler or device did not return within {_EMITTER_JOIN_TIMEOUT:g} s;"
+                " the task was stopped without waiting for it"
+            )
+            self._reportPartialFailure(run, "the emitter thread", exc)
 
     def reserveDevices(self, reserver: str = None):
         if reserver is None:

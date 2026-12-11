@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+import acq4.Manager as managerModule
 from acq4.Manager import Task
 from acq4.devices.Device import DeviceTask
 from acq4.tests.task_fakes import FakeManager, emitterThreads, waitUntil
@@ -115,7 +116,7 @@ def test_payload_shape():
     handler = _Recorder()
     task.addPartialResultHandler(handler)
     task._resetPartialResults()  # as execute() does
-    task._emitPartialResults()
+    task._emitPartialResults(task._partialRun)
 
     assert handler.calls == [{'protocol': {'startTime': 12.5}, 'A': objA}]
     assert handler.calls[0]['A'] is objA
@@ -127,7 +128,7 @@ def test_every_handler_called_in_order():
     task.addPartialResultHandler(lambda r: order.append('first'))
     task.addPartialResultHandler(lambda r: order.append('second'))
     task._resetPartialResults()
-    task._emitPartialResults()
+    task._emitPartialResults(task._partialRun)
     assert order == ['first', 'second']
 
 
@@ -139,7 +140,7 @@ def test_emission_skipped_until_some_settlement_changes():
     task._resetPartialResults()
     for n in (0, 0, 1, 1, 1, 5):
         counter.n = n
-        task._emitPartialResults()
+        task._emitPartialResults(task._partialRun)
     assert [call['A'].settlement() for call in handler.calls] == [{'x': 0}, {'x': 1}, {'x': 5}]
 
 
@@ -148,7 +149,7 @@ def test_no_emission_without_device_partials():
     handler = _Recorder()
     task.addPartialResultHandler(handler)
     task._resetPartialResults()
-    task._emitPartialResults()
+    task._emitPartialResults(task._partialRun)
     assert handler.calls == []
 
 
@@ -164,7 +165,7 @@ def test_failing_handler_is_disabled_for_the_run_and_reported_once(caplog):
     with caplog.at_level(logging.ERROR, logger='acq4'):
         for n in range(4):
             counter.n = n
-            task._emitPartialResults()  # must not raise
+            task._emitPartialResults(task._partialRun)  # must not raise
     assert len(bad.calls) == 1
     assert len(good.calls) == 4
     assert len(task.partialResultErrors) == 1
@@ -184,7 +185,7 @@ def test_disabled_handler_is_reenabled_by_the_next_execute():
         task.execute(block=False)
         for n in (1, 2):
             counter.n = 10 * run + n
-            task._emitPartialResults()
+            task._emitPartialResults(task._partialRun)
         task.stop()
     assert [call['A'].settlement()['x'] for call in handler.calls] == [1, 11, 12]
 
@@ -201,7 +202,7 @@ def test_failing_device_is_disabled_for_the_run_and_reported_once(caplog):
     with caplog.at_level(logging.ERROR, logger='acq4'):
         for n in range(3):
             counter.n = n
-            task._emitPartialResults()
+            task._emitPartialResults(task._partialRun)
 
     assert task.tasks['B'].partialCalls == 1
     assert [sorted(c) for c in handler.calls] == [['A', 'protocol']] * 3
@@ -215,7 +216,7 @@ def test_failing_device_is_disabled_for_the_run_and_reported_once(caplog):
     task.execute(block=False)  # the next run tries B again
     try:
         assert task.partialResultErrors == []
-        task._emitPartialResults()
+        task._emitPartialResults(task._partialRun)
         assert task.tasks['B'].partialCalls == 2
         assert len(task.partialResultErrors) == 1
     finally:
@@ -274,8 +275,8 @@ def test_settle_specs_aggregation_reports_a_failing_device(caplog):
 
     handler = _Recorder()
     task.addPartialResultHandler(handler)
-    task._runHandlers.append(handler)  # registered mid-run, for this check only
-    task._emitPartialResults()
+    task._partialRun.handlers.append(handler)  # registered mid-run, for this check only
+    task._emitPartialResults(task._partialRun)
     assert set(handler.calls[0]) == {'protocol', 'A'}  # D's partials are off for the run
 
 
@@ -416,3 +417,56 @@ def test_no_emission_after_stop_returns():
     task.notifyPartialData()
     time.sleep(0.05)
     assert len(handler.calls) == 1
+
+
+def test_a_hung_handler_does_not_stall_stop_and_its_emitter_calls_nothing_more(monkeypatch, caplog):
+    monkeypatch.setattr(managerModule, '_EMITTER_JOIN_TIMEOUT', 0.05)
+    counter = _Counter()
+    task = _makeTask(
+        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': 30.0}
+    )
+    entered, release = threading.Event(), threading.Event()
+    hung = []
+
+    def hangingHandler(result):
+        hung.append(result['A'].settlement()['x'])
+        entered.set()
+        assert release.wait(TIMEOUT)
+
+    later = _Recorder()
+    task.addPartialResultHandler(hangingHandler)
+    task.addPartialResultHandler(later)
+    task.execute(block=False)
+    try:
+        counter.n = 1
+        task.notifyPartialData()
+        assert entered.wait(TIMEOUT)
+        with caplog.at_level(logging.ERROR, logger='acq4'):
+            t0 = time.perf_counter()
+            task.stop()
+            stopTime = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            assert task.getResult() == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
+            assert time.perf_counter() - t0 < 0.04  # no second wait
+        assert stopTime < 1.0
+        errors = task.partialResultErrors
+        assert errors == [
+            "Partial results from the emitter thread disabled for this run: TimeoutError('a partial-result handler"
+            " or device did not return within 0.05 s; the task was stopped without waiting for it')"
+        ]
+        assert [r.getMessage() for r in caplog.records] == errors
+        assert len(emitterThreads()) == 1  # still in the handler
+
+        task.execute(block=False)  # the next run, while the old emitter is still in its handler
+        counter.n = 2
+        task.notifyPartialData()
+    finally:
+        release.set()
+    waitUntil(
+        lambda: len(later.calls) == 1
+    )  # the new run's emitter; the old one has returned and exited
+    waitUntil(lambda: len(emitterThreads()) == 1)
+    task.stop()
+    assert hung == [1, 2]  # the old emitter called nothing more once its handler returned
+    assert [c['A'].settlement()['x'] for c in later.calls] == [2]
+    assert task.partialResultErrors == [] and len(errors) == 1

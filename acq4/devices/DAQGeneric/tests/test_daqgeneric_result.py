@@ -193,7 +193,7 @@ def test_channels_on_two_daqs(rig):
     task = ManagerTask(dm, command)
     wakes = []
     emit = task._emitPartialResults
-    task._emitPartialResults = lambda: (wakes.append(None), emit())
+    task._emitPartialResults = lambda run: (wakes.append(None), emit(run))
     rec = PartialRecorder('Split')
     task.addPartialResultHandler(rec)
     task.execute(block=False)
