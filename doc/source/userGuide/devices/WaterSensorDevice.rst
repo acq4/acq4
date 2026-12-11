@@ -24,18 +24,12 @@ Example configuration::
             channel: '/Dev1/ai0'
             type: 'ai'
             mode: 'nrse'
-        method: '60hz_ground'
         interval: 5.0
-        threshold: 2.0
-        recordDuration: 0.2
+        threshold: 2.5
 
 * ``channel``: DAQ analog input configuration (required).
-* ``method``: only ``'60hz_ground'`` is supported.
 * ``interval``: polling interval in seconds (default 5.0).
-* ``threshold``: z-score threshold (default 2.0). The z-score compares the summed 3 FFT bins around
-  60 Hz (Hann window) with the standard deviation of 6 flanking bins; water is detected when the
-  z-score is below the threshold.
-* ``recordDuration``: seconds recorded per check (default 0.2).
+* ``threshold``: voltage in volts (default 2.5); water is detected when the measured voltage is below it.
 
 Features
 --------

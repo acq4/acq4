@@ -221,7 +221,15 @@ class Pipette(Device, OptomechDevice):
     sigMoveFinished = Qt.Signal(object, object)  # self, pos
     sigMoveRequested = Qt.Signal(object, object, object, object)  # self, pos, speed, opts
 
+    @staticmethod
+    def rejectRemovedConfig(config: dict):
+        """Raise if *config* sets options that were replaced and would otherwise be silently ignored."""
+        for old, new in (("idleHeight", "parkHeight"), ("idleDistance", "parkRadius")):
+            if old in config:
+                raise ValueError(f"Pipette option '{old}' is no longer supported; use '{new}' instead")
+
     def __init__(self, deviceManager, config, name):
+        self.rejectRemovedConfig(config)
         Device.__init__(self, deviceManager, config, name)
         OptomechDevice.__init__(self, deviceManager, config, name)
         self.moving = False

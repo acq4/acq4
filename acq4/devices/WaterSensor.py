@@ -49,7 +49,18 @@ class WaterSensor(Device):
 
     sigWaterDetectionChanged = Qt.Signal(object, object)  # self, waterDetected (bool)
 
+    @staticmethod
+    def rejectRemovedConfig(config: dict):
+        """Raise if *config* sets 60 Hz detection options that are no longer read."""
+        removed = [key for key in ("method", "recordDuration") if key in config]
+        if removed:
+            raise ValueError(
+                f"WaterSensor option(s) {removed} are no longer supported: water is now detected by a "
+                f"voltage below 'threshold' (in volts, not the old z-score); remove them and re-check 'threshold'"
+            )
+
     def __init__(self, dm, config, name):
+        self.rejectRemovedConfig(config)
         Device.__init__(self, dm, config, name)
         self.lock = Mutex()
 
