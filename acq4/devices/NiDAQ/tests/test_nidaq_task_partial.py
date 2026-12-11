@@ -10,8 +10,8 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameChannelResult
 from acq4.devices.Device import DeviceTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ
 from acq4.devices.NiDAQ.tests.legacy_getdata import legacyGetData
-from acq4.tests.task_fakes import FakeManager, readerThreads, waitUntil
-from acq4.util.partial_results import SettleSpec, SettlementMixin
+from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, readerThreads, waitUntil
+from acq4.util.partial_results import SettleSpec
 
 RATE = 100_000.0
 NPTS = 20_000  # 0.2 s
@@ -62,11 +62,6 @@ class _FakeParentTask:
         self.failures.append((source, exc))
 
 
-class _Snapshot(SettlementMixin):
-    def __init__(self, settled):
-        self._initSettlement(settled)
-
-
 class _RecorderTask(DeviceTask):
     """Device task that records DAQ channels and snapshots their settled data at each notification."""
 
@@ -90,18 +85,7 @@ class _RecorderTask(DeviceTask):
         self.snapshots.append({ch: self.daqTask.settledData(ch).copy() for ch in self.channels})
 
     def partialResult(self):
-        return _Snapshot({ch: len(self.daqTask.settledData(ch)) for ch in self.channels})
-
-
-class _RecorderDevice:
-    def __init__(self, name='Recorder'):
-        self._name = name
-
-    def name(self):
-        return self._name
-
-    def createTask(self, cmd, parentTask):
-        return _RecorderTask(self, cmd, parentTask)
+        return Snapshot({ch: len(self.daqTask.settledData(ch)) for ch in self.channels})
 
 
 @pytest.fixture
@@ -113,7 +97,7 @@ def makeTasks(daq, interval=None, recCmd=None, **cmd):
     parent = _FakeParentTask(interval)
     daqCmd = {'rate': RATE, 'numPts': NPTS, **cmd}
     daqTask = daq.createTask(daqCmd, parent)
-    rec = _RecorderTask(_RecorderDevice(), recCmd or {}, parent)
+    rec = _RecorderTask(FakeDevice('Recorder', _RecorderTask), recCmd or {}, parent)
     parent.tasks = {'DAQ': daqTask, 'Recorder': rec}
     parent.onNotify = rec.snapshot
     chunkCalls = []
@@ -227,10 +211,27 @@ def test_chunk_spanning_the_record_disables_updates(daq):
     assert chunkCalls == []
     specs = daqTask.settleSpecs()
     assert list(specs) == ['']
-    assert specs[''].delay == math.inf and "update interval" in specs[''].reason
+    assert specs[''] == SettleSpec(
+        math.inf,
+        f"update interval {NPTS / RATE:g} s needs {NPTS}-sample chunks; the record is only {NPTS} samples",
+    )
     run(daqTask)
     assert parent.events == []
     assertSameChannelResult(daqTask.getData(AI), legacyGetData(daqTask, AI))
+
+
+def test_chunk_rounded_up_to_the_record_disables_updates(daq):
+    """An interval just shorter than the record whose whole-bin chunk is not: the reason names the chunk."""
+    parent, daqTask, rec, chunkCalls = makeTasks(daq, interval=0.19999, downsample=3)
+    daqTask.configure()
+    assert chunkCalls == []
+    assert daqTask.settleSpecs() == {
+        '': SettleSpec(
+            math.inf,
+            "update interval 0.19999 s needs 20001-sample chunks; the record is only 20000 samples",
+        )
+    }
+    daqTask.stop(abort=True)
 
 
 @pytest.mark.parametrize(
@@ -245,6 +246,7 @@ def test_chunk_size_is_a_whole_number_of_bins(daq, interval, ds, chunkSize):
 
 
 def fillRaw(daqTask):
+    daqTask.st._allocateRaw()  # as start() does
     for ch in (AI, AI2):
         daqTask.st.rawChannelData(ch)[:] = aiWave(NPTS)
     daqTask.st.rawChannelData(DI)[:] = diWave(NPTS)
@@ -343,7 +345,7 @@ def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
 def test_manager_task_delivers_partials_and_final(daq):
     """Manager.Task + real NiDAQ on the mock: handler payloads, then the normal final result."""
     dm = daq.dm
-    dm.devices['Recorder'] = _RecorderDevice()
+    dm.devices['Recorder'] = FakeDevice('Recorder', _RecorderTask)
     command = {
         'protocol': {'duration': NPTS / RATE, 'updateInterval': 0.02},
         'DAQ': {'rate': RATE, 'numPts': NPTS, **DS10},

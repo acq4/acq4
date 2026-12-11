@@ -600,26 +600,44 @@ class MockCameraTask(CameraTask):
         if "exposure" in self._DAQCmd:
             self._DAQCmd["exposure"]["lowLevelConf"] = {"mockFunc": self.makeExpWave}
         self.frameTimes = []
-        self._exposures = []  # (time, exposure) per frame generated from configure() to stop()
+        self._exposures = []  # (time, exposure) per frame generated from start() to stop()
 
-    def configure(self):
-        CameraTask.configure(self)
+    def getStartOrder(self):
+        before, after = CameraTask.getStartOrder(self)
+        if "exposure" in self._DAQCmd:
+            daqName = self.dev.getDAQName("exposure")
+            if daqName not in before and daqName not in after:
+                # start() registers the exposure log, which must exist before the DAQ clock starts
+                after = after + [daqName]
+        return before, after
+
+    def start(self):
+        # registered here rather than in configure(): only a started task is sure to be stopped
         self._exposures = []
         with self.dev._exposureLogsLock:
             self.dev._exposureLogs[self] = self._exposures
+        try:
+            CameraTask.start(self)
+        except BaseException:
+            self._unregisterExposureLog()
+            raise
 
     def stop(self, abort=False):
         try:
             CameraTask.stop(self, abort=abort)
         finally:
-            with self.dev._exposureLogsLock:
-                self.dev._exposureLogs.pop(self, None)
+            self._unregisterExposureLog()
+
+    def _unregisterExposureLog(self):
+        with self.dev._exposureLogsLock:
+            self.dev._exposureLogs.pop(self, None)
 
     def makeExpWave(self, numPts, sampleRate):
         # Called by the mock DAQ at each read to simulate the recorded exposure signal
-        start = self.parentTask().startTime
         data = np.zeros(numPts, dtype=np.uint8)
         if self.fixedFrameCount is None:
+            # sample 0 is when the DAQ clock started, which is before the DAQ's first read
+            start = self.parentTask().tasks[self.dev.getDAQName("exposure")].st.startTime
             # frames are logged as they are generated, with times no earlier than that, so each read
             # sees every frame exposed in the samples it covers
             for t, exp in list(self._exposures):

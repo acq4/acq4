@@ -217,20 +217,25 @@ class Task(DeviceTask):
             acc.reset()
             if not acc.isInput:  # outputs are settled before the run starts
                 acc.setOutputWaveform(self.st.outputChannelData(acc.channel))
-        chunkSize = self._chunkSize()
+        chunkSize, _ = self._chunking()
         if chunkSize is not None:
             self.st.setChunkHandler(chunkSize, self._onChunk, self._onReadError)
 
-    def _chunkSize(self):
-        """Return the chunked-read size for the requested partial-result interval, or None for no chunked reads."""
+    def _chunking(self):
+        """Return (chunked-read size, None) for the requested partial-result interval, or (None, why not)."""
         interval = self.parentTask().updateInterval()
         if interval is None:
-            return None
+            return None, "no update interval"
         ds = binSize(self.cmd)
         chunkSize = math.ceil(round(interval * self.cmd['rate'] / ds, 6)) * ds  # round: float error must not add a bin
-        return chunkSize if chunkSize < self.cmd['numPts'] else None
+        numPts = self.cmd['numPts']
+        if chunkSize < numPts:
+            return chunkSize, None
+        return None, (
+            f"update interval {interval:g} s needs {chunkSize}-sample chunks; the record is only {numPts} samples"
+        )
 
-    def _onChunk(self, nAcquired):
+    def _onChunk(self, nRead):
         """SuperTask chunk handler (reader thread): update input accumulators, then notify the parent task.
 
         A channel whose update raises is reported and not updated again this run; getData() then
@@ -240,7 +245,7 @@ class Task(DeviceTask):
             if not acc.isInput or acc.channel in self._failedChannels:
                 continue
             try:
-                acc.update(self.st.rawChannelData(acc.channel), nAcquired)
+                acc.update(self.st.rawChannelData(acc.channel), nRead)
             except Exception as exc:
                 self._failedChannels.add(acc.channel)
                 self.parentTask().reportPartialFailure(f"DAQ channel {acc.channel}", exc)
@@ -260,16 +265,15 @@ class Task(DeviceTask):
         Valid after configure(); may be called from any thread.
         """
         acc = self._accumulators[self.st.absChanName(channel)]
-        output = acc.output
-        return output[: acc.nSettled]
+        return acc.output[: acc.nSettled]
 
     def settleSpecs(self):
         """Return {'': SettleSpec} if partial results were requested but cannot run, else {}."""
-        interval = self.parentTask().updateInterval()
-        if interval is None or not self.st.hasTasks() or self._chunkSize() is not None:
+        if self.parentTask().updateInterval() is None or not self.st.hasTasks():
             return {}
-        acquisition = self.cmd['numPts'] / self.cmd['rate']
-        reason = f"update interval ({interval:g} s) is not shorter than the acquisition ({acquisition:g} s)"
+        chunkSize, reason = self._chunking()
+        if chunkSize is not None:
+            return {}
         return {'': SettleSpec(math.inf, reason)}
 
     def getStartOrder(self):
@@ -292,7 +296,7 @@ class Task(DeviceTask):
 
         self.st.addChannel(channel, type, mode, **kwargs)
         chan = self.st.absChanName(channel)
-        self._accumulators[chan] = DaqChannelAccumulator(chan, type, self.cmd, logger=self.dev.logger)
+        self._accumulators[chan] = DaqChannelAccumulator(chan, type, self.cmd)
 
     def setWaveform(self, *args, **kwargs):
         return self.st.setWaveform(*args, **kwargs)

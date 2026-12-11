@@ -45,16 +45,6 @@ class _FakeSuperTask:
         }
 
 
-class _RecordingLogger:
-    def __init__(self):
-        self.messages = []
-
-    def exception(self, msg, *args, **kwargs):
-        self.messages.append(msg)
-
-    warning = info = error = exception
-
-
 class _FakeParent:
     tasks = {}
 
@@ -62,12 +52,18 @@ class _FakeParent:
 def makeTask(cmd, typ, data, nChans=4):
     """A NiDAQ.Task over a fake SuperTask whose one channel CHAN, of type *typ*, holds *data*."""
     st = _FakeSuperTask(typ, data, nChans)
-    dev = types.SimpleNamespace(n=types.SimpleNamespace(createSuperTask=lambda: st), logger=_RecordingLogger(),
-                                config={}, _defaultAIRange=[-10, 10], _defaultAORange=[-10, 10])
+    dev = types.SimpleNamespace(
+        n=types.SimpleNamespace(createSuperTask=lambda: st),
+        config={},
+        _defaultAIRange=[-10, 10],
+        _defaultAORange=[-10, 10],
+    )
     parent = _FakeParent()
     task = NiDAQTask(dev, cmd, parent)
     task._testParent = parent  # DeviceTask keeps only a weakref
     task.addChannel(CHAN, typ)
+    if typ in ('ao', 'do'):
+        task._accumulators[CHAN].setOutputWaveform(data)  # as configure() does
     return task
 
 
@@ -194,7 +190,7 @@ def test_non_integer_downsampling_raises():
     with pytest.raises(ValueError, match="whole number"):
         makeTask(cmd, 'ai', makeSignal('ai', 1000))
     acc = DaqChannelAccumulator(CHAN, 'ai', {**cmd, 'downsample': 4.0})
-    assert acc.numOutput == 250 and acc.settleDepth == 3
+    assert acc.numOutput == 250 and acc.settleSpec.delay == 3 / RATE
 
 
 def test_settle_specs():
@@ -207,9 +203,10 @@ def test_settle_specs():
     assert spec(downsample=10).delay == 9 / RATE  # a mean bin needs all of its inputs
     assert spec(downsample=10).reason == "10x mean downsampling"
     assert spec('di', downsample=10).delay == 0  # subsampling
-    assert spec('ao', downsample=10).delay == 0 and spec('ao').reason == "output waveform"
-    assert spec('do', downsample=10).delay == 0
-    assert all(spec(t, downsample=d).updates for t in ('ai', 'di', 'ao', 'do') for d in (1, 3))
+    assert all(
+        spec(t, downsample=d) is None for t in ('ao', 'do') for d in (1, 10)
+    )  # settled up front
+    assert all(spec(t, downsample=d).updates for t in ('ai', 'di') for d in (1, 3))
 
 
 @pytest.mark.parametrize("typ, ds", [('ao', 1), ('ao', 3), ('do', 1), ('do', 4)])
@@ -229,16 +226,16 @@ def test_output_waveform_settles_up_front(typ, ds):
     assert np.array_equal(acc.output, settled)
 
 
-def test_output_waveform_changed_after_settling_raises():
-    nPts = 100
-    cmd = makeCmd(1, nPts)
-    wave = makeSignal('ao', nPts)
-    task = makeTask(cmd, 'ao', wave)
+@pytest.mark.parametrize("typ", ['ai', 'di'])
+def test_input_without_downsampling_settles_into_the_raw_buffer(typ):
+    """Without downsampling, settled values are the raw buffer itself, not a copy of it."""
+    nPts = 1000
+    task = makeTask(makeCmd(1, nPts), typ, makeSignal(typ, nPts))
     acc = task._accumulators[CHAN]
-    acc.setOutputWaveform(wave + 1)
-    with pytest.raises(RuntimeError, match="changed after"):
-        task.getData(CHAN)
-    assert task.dev.logger.messages
+    raw = task.st.rawChannelData(CHAN)
+    acc.update(raw, 300)
+    assert np.shares_memory(task.settledData(CHAN), raw) and len(task.settledData(CHAN)) == 300
+    assert np.shares_memory(task.getData(CHAN)['data'], raw)
 
 
 def test_wrong_raw_length_raises():

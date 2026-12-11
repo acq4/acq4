@@ -20,6 +20,8 @@ from acq4.util.StatusBar import StatusBar
 from acq4.util.Thread import Thread
 from pyqtgraph.debug import Profiler
 from pyqtgraph.util.mutex import Mutex
+from acq4.util.partial_results import partialFailureMessage
+from acq4.util.repaint_throttle import MAX_REPAINT_RATE, RepaintBudget, RepaintThrottle
 from acq4.util.task import ManualQtFriendlyTask
 from acq4.util.ui_state import UiState
 from . import analysisModules
@@ -132,8 +134,10 @@ class TaskRunner(Module):
         self.ui.protoLeadTimeSpin.setOpts(dec=True, bounds=[0, None], step=1, minStep=10e-3, suffix='s', siPrefix=True)
         self.ui.protoCycleTimeSpin.setOpts(dec=True, bounds=[0, None], step=1, minStep=1e-3, suffix='s', siPrefix=True)
         self.ui.seqCycleTimeSpin.setOpts(dec=True, bounds=[0, None], step=1, minStep=1e-3, suffix='s', siPrefix=True)
-        self.ui.protoUpdateIntervalSpin.setOpts(dec=True, bounds=[1e-3, None], step=1, minStep=1e-3, suffix='s',
-                                                siPrefix=True)
+        # partial results arriving faster than the docks repaint would only load the GUI thread
+        self.ui.protoUpdateIntervalSpin.setOpts(
+            dec=True, bounds=[1 / MAX_REPAINT_RATE, None], step=1, minStep=1e-3, suffix='s', siPrefix=True
+        )
         self.protoStateGroup = pg.WidgetGroup([
             (self.ui.protoContinuousCheck, 'continuous'),
             (self.ui.protoDurationSpin, 'duration'),
@@ -157,6 +161,8 @@ class TaskRunner(Module):
         self._settleSpecs = {}
         self._partialErrors = []
         self._failedPartialDocks = set()  # docks whose handlePartialResult() raised this run
+        self._repaintBudget = RepaintBudget()  # GUI-thread time for the docks' live displays
+        self._partialRepaints = {}  # {dock name: RepaintThrottle passing it the newest partial}
 
         try:
             try:
@@ -475,6 +481,10 @@ class TaskRunner(Module):
             except:
                 logger.exception(f"Error while closing dock '{d}':")
         self.docks = {}
+        for throttle in self._partialRepaints.values():
+            throttle.cancel()
+            throttle.deleteLater()
+        self._partialRepaints = {}
 
         for d in list(self.analysisDocks.keys()):
             self.removeAnalysisDock(d)
@@ -860,6 +870,11 @@ class TaskRunner(Module):
         self.taskThread.pause(pause)
 
     def taskStarted(self, params):
+        # a run is starting and none of its partial frames has been handled yet
+        self._failedPartialDocks = set()
+        for throttle in self._partialRepaints.values():
+            throttle.cancel()
+
         cur = 'Current iteration:\n'
         plist = self.ui.sequenceParamList.listParams()
         try:
@@ -888,6 +903,8 @@ class TaskRunner(Module):
         for d in frame['result']:
             try:
                 if d != 'protocol':
+                    if d in self._partialRepaints:
+                        self._partialRepaints[d].cancel()
                     self.docks[d].widget().handleResult(frame['result'][d], frame['params'])
                     prof.mark('finished %s' % d)
             except:
@@ -908,36 +925,50 @@ class TaskRunner(Module):
             gc.collect()
 
     def handlePartialFrame(self, frame):
-        """Pass a partial frame to each device dock, then emit sigPartialFrame.
+        """Pass a partial frame's results to the device docks, then emit sigPartialFrame.
 
         *frame* is {'params', 'cmd', 'result'}, where result holds the running task's partial
-        results. A dock whose handlePartialResult() raises gets no more partials this run, and
-        the failure is shown in the live-update report.
+        results. Each dock gets the newest of them at most MAX_REPAINT_RATE times per second, and
+        less often when the docks' live displays take much GUI time. A dock whose
+        handlePartialResult() raises gets no more partials this run, and the failure is shown in
+        the live-update report.
         """
         params = frame['params']
         for d, result in frame['result'].items():
             if d == 'protocol' or d in self._failedPartialDocks:
                 continue
-            try:
-                self.docks[d].widget().handlePartialResult(result, params)
-            except Exception as exc:
-                self._failedPartialDocks.add(d)
-                msg = f"Partial results to the '{d}' dock disabled for this run: {exc!r}"
-                logger.exception(msg)
-                self.taskPartialResultErrors([msg])
+            self._partialRepaint(d).submit(result, params)
         self.sigPartialFrame.emit(frame)
+
+    def _partialRepaint(self, d):
+        throttle = self._partialRepaints.get(d)
+        if throttle is None:
+            show = functools.partial(self._showPartialResult, d)
+            throttle = RepaintThrottle(show, self._repaintBudget, parent=self)
+            for view in self.docks[d].widget().findChildren(Qt.QAbstractScrollArea):
+                self._repaintBudget.chargePaintsOf(view.viewport())
+            self._partialRepaints[d] = throttle
+        return throttle
+
+    def _showPartialResult(self, d, result, params):
+        try:
+            self.docks[d].widget().handlePartialResult(result, params)
+        except Exception as exc:
+            self._failedPartialDocks.add(d)
+            msg = partialFailureMessage(f"the '{d}' dock", exc)
+            logger.error(msg, exc_info=exc)
+            self.taskPartialResultErrors([msg])
 
     maxPartialResultErrors = 10
 
     def taskSettleSpecs(self, updateInterval, specs):
         """Show the settle specs of a task that has just started; earlier errors stay listed."""
-        self._failedPartialDocks = set()
         self._updateInterval = updateInterval
         self._settleSpecs = specs
         self.updatePartialUpdateWarning()
 
     def taskPartialResultErrors(self, errors):
-        """Add partial-result errors: those of a task that has just ended, or of a dock.
+        """Add partial-result errors: those of the running or just-ended task, or of a dock.
 
         Errors accumulate across the runs of a sequence or loop until clearPartialResultErrors();
         duplicates are dropped and only the newest maxPartialResultErrors are kept.
@@ -1086,7 +1117,7 @@ class TaskThread(Thread):
     sigNewFrame = Qt.Signal(object)
     sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result'}; emitted on the task's emitter thread
     sigSettleSpecs = Qt.Signal(object, object)  # (updateInterval or None, {devName: {component: SettleSpec}})
-    sigPartialResultErrors = Qt.Signal(object)  # [message, ...] from a task that has ended; only if any
+    sigPartialResultErrors = Qt.Signal(object)  # [message, ...] the run's errors not emitted yet
     sigExitFromError = Qt.Signal()
     sigTaskStarted = Qt.Signal(object)
 
@@ -1101,6 +1132,7 @@ class TaskThread(Thread):
         self._currentTask = None
         self._currentFuture = None
         self._systrace = None
+        self._partialErrorsSent = 0  # how many of the run's partialResultErrors were emitted
 
     def startTask(self, task, paramSpace=None):
         with self.lock:
@@ -1207,8 +1239,8 @@ class TaskThread(Thread):
                     cmd))
 
         task = self.dm.createTask(cmd)
-        if task.updateInterval() is not None:
-            task.addPartialResultHandler(functools.partial(self._emitPartialFrame, params, cmd))
+        task.addPartialResultHandler(functools.partial(self._emitPartialFrame, params, cmd, task))
+        self._partialErrorsSent = 0
         prof.mark('create task')
 
         self.lastRunTime = ptime.time()
@@ -1216,11 +1248,12 @@ class TaskThread(Thread):
         try:
             with self.lock:
                 self._currentTask = task
+            # before execute(), so receivers see the start before any of the run's partial frames
+            self.sigTaskStarted.emit(params)
             task.execute(block=False)
-            self._emitSettleSpecs(task)
+            self.sigSettleSpecs.emit(task.updateInterval(), task.settleSpecs())
             # record estimated end time
             endTime = time.time() + cmd['protocol']['duration']
-            self.sigTaskStarted.emit(params)
             prof.mark('execute')
         except Exception as exc:
             with self.lock:
@@ -1275,17 +1308,17 @@ class TaskThread(Thread):
         prof.mark('yield')
         prof.finish()
 
-    def _emitPartialFrame(self, params, cmd, result):
+    def _emitPartialFrame(self, params, cmd, task, result):
         """Partial-result handler; runs on the task's emitter thread."""
         self.sigPartialFrame.emit({'params': params, 'cmd': cmd, 'result': result})
-
-    def _emitSettleSpecs(self, task):
-        interval = task.updateInterval()
-        self.sigSettleSpecs.emit(interval, task.settleSpecs() if interval is not None else {})
+        self._emitPartialResultErrors(task)
 
     def _emitPartialResultErrors(self, task):
-        if task.partialResultErrors:
-            self.sigPartialResultErrors.emit(list(task.partialResultErrors))
+        """Emit the run's partial-result errors reported since the last emission, if any."""
+        new = task.partialResultErrors[self._partialErrorsSent:]
+        if new:
+            self._partialErrorsSent += len(new)
+            self.sigPartialResultErrors.emit(new)
 
     def checkStop(self):
         with self.lock:

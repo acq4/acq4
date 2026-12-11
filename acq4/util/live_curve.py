@@ -2,8 +2,6 @@
 
 from pyqtgraph import mkPen
 
-from acq4.util import Qt
-
 LIVE_PEN = mkPen(200, 200, 200)
 
 
@@ -34,9 +32,6 @@ class LiveCurve:
                 vb.setXRange(x[0], x[-1])  # disables x auto-range until _releaseXRange
                 self._holdsXRange = True
         self.curve.setData(x[:nSettled], y[:nSettled])
-        # the scene's queued dirty-item processing turns the change into a widget repaint request,
-        # which a RepaintThrottle running this then delivers and counts as the paint's cost
-        Qt.QCoreApplication.sendPostedEvents(self.curve.scene(), Qt.QEvent.MetaCall)
 
     def remove(self):
         """Take the curve off the plot, if it is shown."""

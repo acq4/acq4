@@ -213,7 +213,7 @@ class OutputChannelGui(DaqChannelGui):
     def handleResult(self, result, params):
         pass
 
-    def showLiveColumn(self, column, nSettled, params):
+    def showLiveData(self, time, data, nSettled, params):
         pass
 
     def removeLiveCurve(self):
@@ -347,24 +347,26 @@ class InputChannelGui(DaqChannelGui):
         state = self.stateGroup.state()
         return {'record': state['recordCheck'], 'recordInit': state['recordInitCheck']}
 
-    def showLiveColumn(self, column, nSettled, params):
-        """Show the first *nSettled* samples of *column*, this channel's live data, as the live curve."""
+    def showLiveData(self, time, data, nSettled, params):
+        """Show the first *nSettled* samples of *data*, this channel's live data sampled at *time*,
+        as the live curve."""
         if not self.stateGroup.state()['displayCheck']:
             return
+        self._clearIfSequenceStarted()
+        self.liveCurve.show(time, data, nSettled, params)
+
+    def _clearIfSequenceStarted(self):
+        """Clear the plot before the first trace of a new sequence."""
         if self.clearBeforeNextPlot:
             self.clearPlots()
             self.clearBeforeNextPlot = False
-        self.liveCurve.show(column.xvals('Time'), column.view(numpy.ndarray), nSettled, params)
 
     def removeLiveCurve(self):
         self.liveCurve.remove()
 
     def handleResult(self, result, params):
         if self.stateGroup.state()['displayCheck']:
-            if self.clearBeforeNextPlot:
-                self.clearPlots()
-                self.clearBeforeNextPlot = False
-
+            self._clearIfSequenceStarted()
             plot = self.plot.plot(
                 y=result.view(numpy.ndarray),
                 x=result.xvals('Time'),

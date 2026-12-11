@@ -1,5 +1,6 @@
 """A DAQ-backed device task's result buffer, filled with settled values while the task runs."""
 
+import threading
 from typing import Callable, NamedTuple, Optional
 
 import numpy as np
@@ -26,22 +27,31 @@ class ResultAccumulator:
     copying it, so a partial result's settled part equals the final values bit for bit.
 
     *columns* is fn() -> [ResultColumn, ...] in result row order; it is called once per run, when
-    the buffer is first needed, and may raise if the task cannot produce a result. *buildInfo* is
-    fn(results) -> dict, the result's metadata (info[-1]), where *results* is
-    {name: daqTask.getData() result with 'data' in device units and 'units' added}, in column
-    order, each 'info' carrying 'validSamples'.
+    the buffer is first needed (settleSpecs(), which the parent Task calls on its own thread
+    before any partial result, or getResult()), and may raise if the task cannot produce a
+    result. *buildInfo* is fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
+    {name: daqTask.getData() result's 'info'}, in column order. Each info carries 'validSamples',
+    public stored metadata: the number of valid samples in the record, currently always the full
+    record.
 
-    partialResult() runs on the parent Task's emitter thread and getResult() after that thread is
-    joined, so the two never run concurrently.
+    Any thread may call any method: partialResult() runs on the parent Task's emitter thread, and
+    a call the Task stopped waiting for may still be running during getResult() or reset(); a
+    lock serializes them.
     """
 
     def __init__(self, columns, buildInfo):
         self._columns = columns
         self._buildInfo = buildInfo
-        self.reset()
+        self._lock = threading.Lock()  # guards the run's buffer and fill state
+        with self._lock:
+            self._reset()
 
     def reset(self):
         """Forget the previous run's result; the next call allocates a new buffer."""
+        with self._lock:
+            self._reset()
+
+    def _reset(self):
         self._cols = None  # [ResultColumn] for this run, once allocated
         self._buffer = None  # (len(_cols), nSamples) array
         self._filled = []  # per row: number of leading values copied in
@@ -86,9 +96,14 @@ class ResultAccumulator:
                 self._filled[row] = n
 
     def settleSpecs(self):
-        """Return {column name: SettleSpec} for columns recorded from DAQ input channels."""
+        """Return {column name: SettleSpec} for columns recorded from DAQ input channels.
+
+        Allocates this run's buffer if not yet done: call after the DAQ tasks are configured.
+        """
         specs = {}
-        for col in self._allocate():
+        with self._lock:
+            cols = self._allocate()
+        for col in cols:
             spec = col.daqTask.channelLayout(col.channel).settleSpec
             if spec is not None:
                 specs[col.name] = spec
@@ -99,36 +114,41 @@ class ResultAccumulator:
 
         Its info holds only the Channel and Time axes; values past each column's settlement are undefined.
         """
-        cols = self._allocate()
-        if not cols:
-            return None
-        self._fill()
-        settled = {col.name: n for col, n in zip(cols, self._filled)}
-        return TaskResultArray(self._buffer, info=self._axes() + [{}], settled=settled)
+        with self._lock:
+            cols = self._allocate()
+            if not cols:
+                return None
+            self._fill()
+            settled = {col.name: n for col, n in zip(cols, self._filled)}
+            return TaskResultArray(self._buffer, info=self._axes() + [{}], settled=settled)
 
     def getResult(self):
         """Return the completed result, or None if there are no columns.
 
-        Completes each column through daqTask.getData() (call once the DAQ tasks are stopped) and
-        copies in only the values not yet in the buffer. Each call returns a new TaskResultArray
-        over the same buffer.
+        Call once the DAQ tasks are stopped. daqTask.getData() settles each column to its full
+        length; the buffer is then filled from settledData() with only the values not yet in it.
+        Raises RuntimeError if a column is still not fully settled. Each call returns a new
+        TaskResultArray over the same buffer.
         """
-        cols = self._allocate()
-        if not cols:
-            return None
-        results = {}
-        for col in cols:
-            res = col.daqTask.getData(col.channel)
-            res['units'] = col.units
-            res['info']['validSamples'] = int(len(res['data']))
-            results[col.name] = res
-        self._fill()
-        for row, col in enumerate(cols):
-            results[col.name]['data'] = self._buffer[row]
-        n = self._buffer.shape[1]
-        return TaskResultArray(
-            self._buffer,
-            info=self._axes() + [self._buildInfo(results)],
-            settled={col.name: n for col in cols},
-            complete=True,
-        )
+        with self._lock:
+            cols = self._allocate()
+            if not cols:
+                return None
+            infos = {}
+            for col in cols:
+                res = col.daqTask.getData(col.channel)
+                res['info']['validSamples'] = int(len(res['data']))
+                infos[col.name] = res['info']
+            self._fill()
+            n = self._buffer.shape[1]
+            for col, filled in zip(cols, self._filled):
+                if filled != n:
+                    raise RuntimeError(
+                        f"DAQ column {col.name!r} is settled to {filled} of {n} samples after getData()"
+                    )
+            return TaskResultArray(
+                self._buffer,
+                info=self._axes() + [self._buildInfo(infos)],
+                settled={col.name: n for col in cols},
+                complete=True,
+            )

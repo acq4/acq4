@@ -642,7 +642,8 @@ class CameraTask(DAQGenericTask):
         """Start a run's result state; a task may be executed more than once."""
         self.resultObj = None  # the completed CameraTaskResult; set by getResult()
         self._future = None  # the run's frame acquisition; created by configure() or start()
-        self._run = _CameraRun()
+        # rising edges of this run's exposure trace; partialResult() and getResult() share them
+        self._exposureEdges = _ExposureEdges(bool(self.camCmd.get("triggerProtocol", False)))
 
     def configure(self):
         self._resetRunState()
@@ -775,8 +776,9 @@ class CameraTask(DAQGenericTask):
                 sleep(0.05)
             self._future.stop()  # TODO this could error for fixedFrameCount!=None
             frames = self._future.wait(timeout=1)
-            self.resultObj = CameraTaskResult(self, frames, daqResult)
-            self._run.frameStack.release()
+            self.resultObj = CameraTaskResult(
+                frames, daqResult, onsets=self._exposureOnsets(self._exposureEdges, daqResult)
+            )
             if self._dev_needs_restart or not self._dev_was_running:
                 self.dev.stop(block=True)
                 if self._dev_was_running:
@@ -787,41 +789,68 @@ class CameraTask(DAQGenericTask):
     def partialResult(self):
         """Return a CameraTaskResult of the frames settled so far and the DAQ partial result.
 
-        A frame is settled once its time is final: with exposure timing (see
-        CameraTaskResult.timedByExposure), once its exposure's rising edge is in the settled
-        exposure prefix; otherwise when it arrives. Runs on the parent Task's emitter thread and
-        never waits on the camera; a call that outlasts its run touches only that run's state.
-        Returns None before the frame acquisition exists.
+        Frames settle as _frameSettling() says. Runs on the parent Task's emitter thread and never
+        waits on the camera; a call that outlasts its run touches only that run's state, and may
+        overlap getResult(). Returns None before the frame acquisition exists.
         """
-        run = self._run
+        edges = self._exposureEdges
         future = self._future
         if future is None:
             return None
         daqResult = DAQGenericTask.partialResult(self)
-        if self.fixedFrameCount is not None:
-            arrived = []  # fixed-count acquisitions deliver their frames only at the end
+        onsets = self._exposureOnsets(edges, daqResult)
+        settling = self._frameSettling()
+        if settling == "fixed":
+            arrived = []
+        elif settling == "exposure":
+            arrived = future.peekAtResult()[: len(onsets)]
         else:
             arrived = future.peekAtResult()
-        if daqResult is not None and CameraTaskResult.timedByExposure(
-            self.camCmd, daqResult.listColumns("Channel")
-        ):
-            arrived = arrived[: run.exposureOnsetCount(self.camCmd, daqResult)]
-        return CameraTaskResult(self, arrived, daqResult, complete=False, frameStack=run.frameStack)
+        return CameraTaskResult(arrived, daqResult, complete=False, onsets=onsets)
 
     def settleSpecs(self):
         """Return the DAQ channels' SettleSpecs plus 'frames'."""
         specs = dict(DAQGenericTask.settleSpecs(self))
-        if self.fixedFrameCount is not None:
+        settling = self._frameSettling()
+        if settling == "fixed":
             specs["frames"] = SettleSpec(
                 math.inf, "fixed frame count: frames arrive when acquisition ends"
             )
-        elif CameraTaskResult.timedByExposure(self.camCmd, self.bufferedChannels):
-            exposure = specs.get("exposure")
-            delay = math.inf if exposure is None else exposure.delay
-            specs["frames"] = SettleSpec(delay, "waits for the exposure channel")
+        elif settling == "exposure":
+            specs["frames"] = SettleSpec(specs["exposure"].delay, "waits for the exposure channel")
         else:
             specs["frames"] = SettleSpec(0.0, "camera timestamps")
         return specs
+
+    def _timedByExposure(self):
+        """True if frame times come from the exposure channel's rising edges.
+
+        That is when the camera was triggered (or triggered the protocol) and the exposure channel
+        is recorded. Frame k then has the time of rising edge k (see exposureOnsets).
+        """
+        triggerMode = self.camCmd["params"].get("triggerMode", "Normal")
+        triggered = triggerMode != "Normal" or bool(self.camCmd.get("triggerProtocol", False))
+        return triggered and "exposure" in self.bufferedChannels
+
+    def _frameSettling(self):
+        """Return when a frame settles during a run, which is when its time is final.
+
+        'fixed': never during the run; a fixed-count acquisition delivers its frames when it ends.
+        'exposure': once its exposure's rising edge is settled (see _timedByExposure).
+        'timestamps': when it arrives; its time is the camera timestamp.
+        """
+        if self.fixedFrameCount is not None:
+            return "fixed"
+        if self._timedByExposure():
+            return "exposure"
+        return "timestamps"
+
+    def _exposureOnsets(self, edges, daqResult):
+        """Return *edges*' rising edges in *daqResult*'s settled exposure samples if frames are
+        timed by exposure (see _timedByExposure), else None."""
+        if not self._timedByExposure():
+            return None
+        return edges.onsets(daqResult)
 
     def storeResult(self, dirHandle):
         result = self.getResult()
@@ -840,8 +869,9 @@ def exposureOnsets(exposure, start, stop, startsHigh):
     """Return the sample indices in [start, stop) of the rising edges of the *exposure* trace.
 
     A rising edge is a sample whose int32 value exceeds the previous sample's by more than 0.5. With
-    *startsHigh* (see CameraTaskResult.exposureStartsHigh), sample 0 is one if its int32 value is
-    above 0.5. Only samples [start - 1, stop) are read, so the edges of a settled prefix are final.
+    *startsHigh* (the camera triggered the protocol, so the trace may start inside frame 0's
+    exposure), sample 0 is one if its int32 value is above 0.5. Only samples [start - 1, stop) are
+    read, so the edges of a settled prefix are final.
     """
     ex = exposure[max(start - 1, 0) : stop].astype(np.int32)
     onsets = np.flatnonzero(ex[1:] - ex[:-1] > 0.5) + max(start, 1)
@@ -850,95 +880,61 @@ def exposureOnsets(exposure, start, stop, startsHigh):
     return onsets
 
 
-class _FrameStack:
-    """The frames of one run stacked into a growing array, each frame copied in once.
+class _ExposureEdges:
+    """The rising edges of one run's exposure trace, found as its samples settle.
 
-    view() may be called from any thread; earlier views keep their values when the stack grows.
+    Each settled sample is scanned once. onsets() may be called from any thread.
     """
 
-    def __init__(self):
+    def __init__(self, startsHigh):
+        self._startsHigh = startsHigh
         self._lock = threading.Lock()
-        self.release()
-
-    def release(self):
-        """Drop the stack; a later view() starts a new one."""
-        with self._lock:
-            self._buffer = None
-            self._count = 0
-
-    def view(self, frames):
-        """Return frames[i].data() stacked along a new first axis.
-
-        *frames* begins with the frames stacked by earlier calls (a run's frames only grow).
-        """
-        with self._lock:
-            n = len(frames)
-            if n > self._count:
-                if self._buffer is None:
-                    first = frames[0].data()
-                    self._buffer = np.empty((n,) + first.shape, dtype=first.dtype)
-                    self._buffer[0] = first
-                    self._count = 1
-                elif n > len(self._buffer):
-                    old = self._buffer
-                    self._buffer = np.empty(
-                        (max(n, 2 * len(old)),) + old.shape[1:], dtype=old.dtype
-                    )
-                    self._buffer[: self._count] = old[: self._count]
-                for i in range(self._count, n):
-                    self._buffer[i] = frames[i].data()
-                self._count = n
-            return self._buffer[:n]
-
-
-class _CameraRun:
-    """Partial-result state of one run of a CameraTask; configure() starts a new one."""
-
-    def __init__(self):
-        self.frameStack = _FrameStack()
-        self._onsets = 0  # exposure rising edges found in the samples scanned
+        self._onsets = np.empty(0, dtype=np.intp)  # replaced, never modified, when edges are found
         self._scanned = 0  # exposure samples scanned
 
-    def exposureOnsetCount(self, camCmd, daqResult):
-        """Return the number of exposure rising edges in the settled prefix of *daqResult*'s exposure row.
-
-        Scans only the samples settled since the previous call. Emitter thread.
-        """
+    def onsets(self, daqResult):
+        """Return the sample indices of the rising edges in *daqResult*'s settled exposure samples."""
         n = daqResult.settlement()["exposure"]
-        if n > self._scanned:
-            row = daqResult.asarray()[daqResult.listColumns("Channel").index("exposure")]
-            startsHigh = CameraTaskResult.exposureStartsHigh(camCmd)
-            self._onsets += len(exposureOnsets(row, self._scanned, n, startsHigh))
-            self._scanned = n
-        return self._onsets
+        with self._lock:
+            if n > self._scanned:
+                row = daqResult.asarray()[daqResult.listColumns("Channel").index("exposure")]
+                found = exposureOnsets(row, self._scanned, n, self._startsHigh)
+                if len(found) > 0:
+                    self._onsets = np.concatenate([self._onsets, found])
+                self._scanned = n
+            onsets = self._onsets
+        return onsets[: np.searchsorted(onsets, n)]
 
 
 class CameraTaskResult(SettlementMixin):
     """Frames and DAQ recordings of a camera task.
 
     A partial result (complete=False) holds only the frames settled so far (those whose times are
-    final); settlement()['frames'] counts them. Partials of one run share *frameStack*, so asArray()
-    on each partial copies in only the frames new since the previous one.
+    final). settlement() is the DAQ result's settlement plus 'frames', the number of frames.
+    *onsets*: the sample indices of the rising edges in *daqResult*'s settled exposure samples
+    when frame k has the time of edge k, or None when frames have camera timestamps.
+    info() carries 'validFrames', public metadata: the number of valid frames in this result,
+    i.e. every frame it holds. isComplete() is True only for the task's final result.
     """
 
     def __init__(
         self,
-        task: CameraTask,
         frames: list[Frame],
         daqResult: MetaArray | None,
         complete=True,
-        frameStack: _FrameStack | None = None,
+        onsets: np.ndarray | None = None,
     ):
         self.lock = Mutex(recursive=True)
-        self._task = task
         self._frames = frames
         self._daqResult = daqResult
-        self._frameStack = frameStack
+        self._onsets = onsets
         self._marr = None
         self._arr = None
         self._frameTimes = None
         self._frameTimesPrecise = False
-        self._initSettlement({"frames": len(frames)}, complete)
+        settled = {} if daqResult is None else daqResult.settlement()
+        settled["frames"] = len(frames)
+        self._initSettlement(settled, complete)
 
     def frames(self):
         """Return a list of Frame instances collected during the task"""
@@ -959,10 +955,7 @@ class CameraTaskResult(SettlementMixin):
     def asArray(self):
         with self.lock:
             if self._arr is None and len(self._frames) > 0:
-                if self._frameStack is None:
-                    self._arr = np.concatenate([f.data()[np.newaxis, ...] for f in self._frames])
-                else:
-                    self._arr = self._frameStack.view(self._frames)
+                self._arr = np.concatenate([f.data()[np.newaxis, ...] for f in self._frames])
             return self._arr
 
     def asMetaArray(self):
@@ -987,30 +980,13 @@ class CameraTaskResult(SettlementMixin):
         """Return results of DAQ channel recordings"""
         return self._daqResult
 
-    @staticmethod
-    def timedByExposure(camCmd, channels):
-        """True if frame times come from the exposure channel's rising edges.
-
-        That is when the camera was triggered (or triggered the protocol) and *channels*, the
-        recorded DAQ channel names, include 'exposure'. Frame k then has the time of rising edge k
-        (see exposureOnsets), so it is final once that edge is recorded.
-        """
-        triggerMode = camCmd["params"].get("triggerMode", "Normal")
-        triggered = triggerMode != "Normal" or bool(camCmd.get("triggerProtocol", False))
-        return triggered and "exposure" in channels
-
-    @staticmethod
-    def exposureStartsHigh(camCmd):
-        """True if the exposure trace may start inside frame 0's exposure (the camera triggered the
-        protocol), so a high sample 0 is frame 0's rising edge."""
-        return bool(camCmd.get("triggerProtocol", False))
-
     def frameTimes(self):
-        """Return (times, precise): frame times relative to the first frame, or (None, False).
+        """Return (times, precise), or (None, False) if there are no frames.
 
-        With exposure timing (see timedByExposure) and at least one rising edge in the settled
-        exposure samples, frames with an edge get its time and later frames are extrapolated at the
-        mean edge period, and *precise* is True; otherwise times are the camera timestamps.
+        With exposure timing and at least one rising edge, *precise* is True and *times* are on the
+        DAQ record's time axis (seconds from the record's first sample): frames with an edge get
+        its time, and later frames are extrapolated at the mean edge period. Otherwise *precise* is
+        False and *times* are the camera timestamps relative to the first frame.
         """
         with self.lock:
             return self._computeFrameTimes()
@@ -1024,31 +1000,22 @@ class CameraTaskResult(SettlementMixin):
             times -= times[0]
             precise = False
 
-            daqResult = self._daqResult
-            camCmd = None if daqResult is None else self._task.camCmd
-            if daqResult is not None and self.timedByExposure(
-                camCmd, daqResult.listColumns("Channel")
-            ):
-                expose = daqResult["Channel":"exposure"]
-                nSettled = daqResult.settlement()["exposure"]
-                onsets = exposureOnsets(
-                    expose.view(np.ndarray), 0, nSettled, self.exposureStartsHigh(camCmd)
-                )
-                if len(onsets) > 0:
-                    onTimes = expose.xvals("Time")[onsets]
-                    # frame 0 occurred at the first exposure onset
-                    times[: len(onTimes)] = onTimes[: len(times)]
-                    if len(times) > len(onTimes):
-                        # frames without an exposure onset: extrapolate at the mean frame period
-                        if len(onTimes) > 1:
-                            framePeriod = (onTimes[-1] - onTimes[0]) / (len(onTimes) - 1)
-                        else:
-                            framePeriod = (times[-1] - times[0]) / (len(times) - 1)
-                        lastTime = onTimes[-1]
-                        for i in range(len(onTimes), len(times)):
-                            lastTime += framePeriod
-                            times[i] = lastTime
-                    precise = True
+            onsets = self._onsets
+            if onsets is not None and len(onsets) > 0:
+                onTimes = self._daqResult.xvals("Time")[onsets]
+                # frame 0 occurred at the first exposure onset
+                times[: len(onTimes)] = onTimes[: len(times)]
+                if len(times) > len(onTimes):
+                    # frames without an exposure onset: extrapolate at the mean frame period
+                    if len(onTimes) > 1:
+                        framePeriod = (onTimes[-1] - onTimes[0]) / (len(onTimes) - 1)
+                    else:
+                        framePeriod = (times[-1] - times[0]) / (len(times) - 1)
+                    lastTime = onTimes[-1]
+                    for i in range(len(onTimes), len(times)):
+                        lastTime += framePeriod
+                        times[i] = lastTime
+                precise = True
 
             self._frameTimes = times
             self._frameTimesPrecise = precise

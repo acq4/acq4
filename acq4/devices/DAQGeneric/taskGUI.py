@@ -3,7 +3,6 @@ import weakref
 from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui, InputChannelGui
 from acq4.devices.Device import TaskGui
 from acq4.util import Qt
-from acq4.util.repaint_throttle import RepaintThrottle
 from pyqtgraph import PlotWidget
 from pyqtgraph.WidgetGroup import WidgetGroup
 
@@ -16,7 +15,6 @@ class DAQGenericTaskGui(TaskGui):
         TaskGui.__init__(self, dev, task)
         self.plots = weakref.WeakValueDictionary()
         self.channels = {}
-        self._partialRepaint = RepaintThrottle(self._plotPartialResult, parent=self)
         
         if ownUi:
             self.ui = Ui_Form()
@@ -103,6 +101,8 @@ class DAQGenericTaskGui(TaskGui):
         self.sigSequenceChanged.emit(self.dev.name())
         
     def taskStarted(self, params):  ## automatically invoked from TaskGui
+        for chGui in self.channels.values():
+            chGui.removeLiveCurve()  # left over if the last run ended without a result
         ## Pull out parameters for this device
         params = dict([(p[1], params[p]) for p in params if p[0] == self.dev.name()])
         
@@ -135,17 +135,14 @@ class DAQGenericTaskGui(TaskGui):
         return p
         
     def handlePartialResult(self, result, params):
-        if result is not None:
-            self._partialRepaint.submit(result, params)
-
-    def _plotPartialResult(self, result, params):
         settled = result.settlement()
-        for ch in self.channels:
-            if result.hasColumn(0, ch):
-                self.channels[ch].showLiveColumn(result[ch], settled.get(ch, 0), params)
+        time = result.xvals('Time')
+        data = result.asarray()
+        for i, ch in enumerate(result.listColumns('Channel')):
+            if ch in self.channels:
+                self.channels[ch].showLiveData(time, data[i], settled.get(ch, 0), params)
 
     def handleResult(self, result, params):
-        self._partialRepaint.cancel()
         for chGui in self.channels.values():
             chGui.removeLiveCurve()
         if result is None:

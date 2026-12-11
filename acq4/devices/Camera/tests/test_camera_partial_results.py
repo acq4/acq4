@@ -28,14 +28,20 @@ TAILS = [
 pytestmark = pytest.mark.usefixtures('quietMeans')
 
 
-def framesWithFinalTimes(task, daq, frames, n):
-    """How many leading *frames* have frameTimes() that no exposure samples from *n* on can change."""
+def fullySettled(channels, n=NPTS):
+    """The DAQ part of a camera result's settlement: *n* samples of each of *channels*."""
+    return dict.fromkeys(channels, n)
+
+
+def framesWithFinalTimes(camCmd, daq, frames, n):
+    """How many leading *frames* have final frame times that no exposure samples from *n* on can change."""
+    expRow = daq.channels.index('exposure') if 'exposure' in daq.channels else 0
     outcomes = []
     for tail in TAILS:
-        data = daq.full.copy()
-        if 'exposure' in daq.channels:
-            data[daq.channels.index('exposure'), n:] = tail(data.shape[1] - n)
-        outcomes.append(CameraTaskResult(task, frames, daq.complete(data)).frameTimes())
+        exposure = daq.full[expRow].copy()
+        exposure[n:] = tail(len(exposure) - n)
+        task = makeTask(camCmd, SyntheticDaq(exposure, channels=daq.channels), FakeFuture(frames))
+        outcomes.append(task.getResult().frameTimes())
     if len({precise for _, precise in outcomes}) > 1:
         return 0
     k = 0
@@ -81,13 +87,13 @@ def test_settled_frames_are_exactly_those_with_final_times(mode, seed):
         res = task.partialResult()
         settled = res.settlement()['frames']
         nArrived = len(future.peekAtResult())
-        assert settled == min(nArrived, framesWithFinalTimes(task, daq, frames, n)), n
+        assert settled == min(nArrived, framesWithFinalTimes(camCmd, daq, frames, n)), n
         assert res.frames() == frames[:settled] and not res.isComplete()
         snaps.append((settled, res))
 
     final = task.getResult()
     assert final.frames() == frames
-    assert final.isComplete() and final.settlement() == {'frames': len(frames)}
+    assert final.isComplete() and final.settlement() == {**fullySettled(channels), 'frames': len(frames)}
     finalTimes, finalPrecise = final.frameTimes()
     published = [(settled, res.frameTimes()) for settled, res in snaps if settled > 0]
     assert len({settled for settled, _ in published}) >= 3
@@ -170,7 +176,7 @@ def test_fixed_frame_count_has_no_partial_frames():
     task = makeTask({**PRECISE, 'minFrames': 3}, daq, FakeFixedFuture(frames))
     daq.settle(NPTS // 2)
     res = task.partialResult()
-    assert res.settlement() == {'frames': 0} and res.frames() == []
+    assert res.settlement() == {**fullySettled(daq.channels, NPTS // 2), 'frames': 0} and res.frames() == []
     assert res.daqResult().asarray() is daq.data
     assert task.settleSpecs()['frames'] == SettleSpec(math.inf, task.settleSpecs()['frames'].reason)
     final = task.getResult()
@@ -185,9 +191,6 @@ def test_settle_specs():
 
     normal = makeTask(NORMAL, SyntheticDaq(pulseTrace(PULSES), specs), FakeFuture()).settleSpecs()
     assert normal['frames'].delay == 0.0
-
-    noExpSpec = makeTask(PRECISE, SyntheticDaq(pulseTrace(PULSES), {}), FakeFuture()).settleSpecs()
-    assert set(noExpSpec) == {'frames'} and not noExpSpec['frames'].updates
 
     assert makeTask(NORMAL, None, FakeFuture()).settleSpecs() == {'frames': SettleSpec(0.0, 'camera timestamps')}
 
@@ -257,7 +260,8 @@ def test_final_matches_legacy(mode, order, usePartialCaches):
     assert isinstance(final, CameraTaskResult) and task.getResult() is final
     legacy = legacyGetResult(future.wait(), None if daq is None else daq.final, task)
     _checkSameAsLegacy(final, legacy, ORDERS[order])
-    assert final.settlement() == {'frames': len(frames)} and final.isComplete()
+    channels = () if daq is None else daq.channels
+    assert final.settlement() == {**fullySettled(channels), 'frames': len(frames)} and final.isComplete()
 
 
 def test_partials_are_snapshots():
@@ -267,24 +271,46 @@ def test_partials_are_snapshots():
     first = task.partialResult()
     future.arrive(makeFrames(5)[2:])
     second = task.partialResult()
-    assert first.settlement() == {'frames': 2} and len(first.frames()) == 2 and not first.isComplete()
-    assert second.settlement() == {'frames': 5} and second.frames()[:2] == first.frames()
+    assert first.settlement() == {**fullySettled(daq.channels, 0), 'frames': 2}
+    assert len(first.frames()) == 2 and not first.isComplete()
+    assert second.settlement() == {**fullySettled(daq.channels, 0), 'frames': 5}
+    assert second.frames()[:2] == first.frames()
 
 
-def test_partial_frame_stacks_copy_each_frame_once():
-    future = FakeFuture()
-    task = makeTask(NORMAL, None, future)
-    frames = makeFrames(40)
-    stacks = []
-    for k in range(0, 40, 3):
-        future.arrive(frames[k:k + 3])
-        res = task.partialResult()
-        stacks.append(res.asArray())
-        assert res.asMetaArray().shape == stacks[-1].shape
-    assert [f.dataReads for f in frames] == [1] * len(frames)
-    for arr in stacks:
-        np.testing.assert_array_equal(arr, np.stack([f._data for f in frames[:len(arr)]]))
-    np.testing.assert_array_equal(task.getResult().asArray(), stacks[-1])
+def test_settlement_includes_the_daq_channels():
+    """A partial changes when DAQ data settles, even when no frame does."""
+    daq = SyntheticDaq(pulseTrace(PULSES))
+    task = makeTask(PRECISE, daq, FakeFuture(makeFrames(len(PULSES))))
+    settlements = []
+    for n in (10, 20):
+        daq.settle(n)
+        settlements.append(task.partialResult().settlement())
+    assert settlements == [{**fullySettled(daq.channels, n), 'frames': 0} for n in (10, 20)]
+
+
+def test_frame_times_never_rescan_settled_samples():
+    """Partial and final frame times use the run's edges found as samples settled; settled
+    samples are never read again."""
+
+    def frameTimes(scribble):
+        daq = SyntheticDaq(pulseTrace(PULSES))
+        task = makeTask(PRECISE, daq, FakeFuture(makeFrames(len(PULSES) + 2)))
+        expRow = daq.channels.index('exposure')
+        times = []
+        for n in range(97, NPTS, 97):
+            daq.settle(n)
+            res = task.partialResult()
+            if scribble:
+                daq.data[expRow, :n] = 7  # garbage in already-examined samples must not matter
+            times.append(res.frameTimes())
+        times.append(task.getResult().frameTimes())
+        return times
+
+    clean, scribbled = frameTimes(False), frameTimes(True)
+    assert clean[-1][1] and len(clean[-1][0]) == len(PULSES) + 2
+    for (a, aPrecise), (b, bPrecise) in zip(clean, scribbled):
+        assert aPrecise == bPrecise
+        np.testing.assert_array_equal(a, b)
 
 
 def test_late_partial_of_a_previous_run_leaves_the_next_run_alone():
@@ -305,11 +331,11 @@ def test_late_partial_of_a_previous_run_leaves_the_next_run_alone():
 
     daq1.partialResult = configureNextRunMeanwhile
     late = task.partialResult()
-    assert late.settlement() == {'frames': len(PULSES)}
+    assert late.settlement() == {**fullySettled(daq1.channels), 'frames': len(PULSES)}
     assert late.asArray().shape[0] == len(PULSES)
 
     daq2.settle(PULSES[0][0])
-    assert task.partialResult().settlement() == {'frames': 0}
+    assert task.partialResult().settlement()['frames'] == 0
     daq2.settle(PULSES[1][0] + 1)
     res = task.partialResult()
     assert res.frames() == frames2[:2]
@@ -322,12 +348,12 @@ def test_get_result_without_partials_matches_legacy():
     future = FakeFuture(makeFrames(len(PULSES)))
     task = makeTask(PRECISE, daq, future)
     final = task.getResult()
-    assert final.isComplete() and final.settlement() == {'frames': len(PULSES)}
+    assert final.isComplete() and final.settlement() == {**fullySettled(daq.channels), 'frames': len(PULSES)}
     _checkSameAsLegacy(final, legacyGetResult(future.wait(), daq.final, task), ORDERS[0])
 
 
 def test_directly_constructed_result_is_complete():
     frames = makeFrames(3)
-    res = CameraTaskResult(None, frames, None)
+    res = CameraTaskResult(frames, None)
     assert res.isComplete() and res.settlement() == {'frames': 3}
     assert res.info()['validFrames'] == 3

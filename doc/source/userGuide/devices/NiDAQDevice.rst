@@ -62,4 +62,5 @@ NiDAQ devices do not directly store data to disk. However, they do generate a st
 * **type**: 'ai' | 'ao' | 'di' | 'do'
 * **downsampling**: downsampling factor applied to the data after it was collected
 * **downsampleMethod**: 'mean' (analog channels) or 'subsample' (digital channels), when downsampled
+* **validSamples**: the number of valid samples in this record, for channels recorded by a device task (e.g. DAQGeneric); currently always the full record
 * **partialsFailed**: True if computing partial results for this channel failed while the task ran; the stored values are unaffected

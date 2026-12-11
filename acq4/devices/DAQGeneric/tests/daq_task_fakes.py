@@ -64,8 +64,10 @@ def checkPartials(recorder, final, outputs=()):
     """Check *recorder*'s partials against the *final* result.
 
     Every partial is full-length in time, with non-decreasing settlement whose values, as
-    delivered, equal the final ones exactly; *outputs* are settled from the first.
+    delivered and as kept until now, equal the final ones exactly; *outputs* are settled from
+    the first. Partials wrap the final result's buffer rather than copies of it.
     """
+
     assert len(recorder.calls) >= 2
     data = final.asarray()
     names = [c['name'] for c in final._info[0]['cols']]
@@ -82,6 +84,8 @@ def checkPartials(recorder, final, outputs=()):
             if name in outputs:
                 assert s == n
             assert np.array_equal(call['prefix'][name], data[i, :s]), name
+            assert np.array_equal(call['obj'].asarray()[i, :s], data[i, :s]), name
+        assert np.shares_memory(call['obj'].asarray(), data)
     assert final.isComplete()
     assert final.settlement() == dict.fromkeys(names, n)
 
@@ -130,7 +134,6 @@ def assertSameResult(new, old, buffered):
         if ch not in buffered:
             assert 'validSamples' not in daq[ch]
     assertSameValue(stripValidSamples(new._info), old._info)
-
 
 
 def assertSameChannelResult(new, old):

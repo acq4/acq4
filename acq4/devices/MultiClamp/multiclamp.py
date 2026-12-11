@@ -605,9 +605,9 @@ class MultiClampTask(DeviceTask):
             ))
         return columns
 
-    def _resultInfo(self, result):
-        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel *result* dict."""
-        daqState = {ch: result[ch]['info'] for ch in result}
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
+        daqState = dict(infos)
         ## record command holding value
         if 'command' not in daqState:
             daqState['command'] = {}
@@ -618,7 +618,7 @@ class MultiClampTask(DeviceTask):
         if 'command' in taskInfo:
             del taskInfo['command']
         info['Protocol'] = taskInfo
-        info['startTime'] = result[list(result.keys())[0]]['info']['startTime']
+        info['startTime'] = next(iter(infos.values()))['startTime']
         return info
     
     def stop(self, abort=False):

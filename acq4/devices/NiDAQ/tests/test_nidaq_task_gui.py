@@ -5,7 +5,7 @@ import logging
 import pytest
 
 from acq4.devices.NiDAQ.taskGUI import NiDAQTask
-from acq4.tests.task_gui_fakes import FakeTaskRunner
+from acq4.tests.task_gui_fakes import FakeTaskRunner, disposeDock
 
 
 class _FakeManager:
@@ -43,10 +43,9 @@ OLD_STATE = {
 def gui(qtbot):
     runner = FakeTaskRunner(params={'duration': 0.2})
     gui = NiDAQTask(_FakeDev(), runner)
-    qtbot.addWidget(gui)
     gui._runner = runner
     yield gui
-    gui.quit()
+    disposeDock(gui)
 
 
 @pytest.mark.parametrize('key, method', [('filterMethod', 'Bessel'), ('denoiseMethod', 'Pointwise')])

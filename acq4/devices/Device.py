@@ -330,8 +330,10 @@ class DeviceTask(object):
         memory with later partial results and with the final result.
 
         Called on the parent task's emitter thread while the task runs (after every device was
-        configured and started), one call at a time, never concurrently with getResult(). A
-        device that cannot provide values during the run returns None and declares that in
+        configured and started), one call at a time. Task.stop() waits only a bounded time for a
+        call in progress, so a call may still be running during getResult() or the next
+        configure(); the device must keep its state consistent across such overlaps. A device
+        that cannot provide values during the run returns None and declares that in
         settleSpecs().
         """
         return None
@@ -339,8 +341,11 @@ class DeviceTask(object):
     def settleSpecs(self) -> dict[str, SettleSpec]:
         """Return {component: SettleSpec} for this task's partial-result components.
 
-        Valid after configure(). Component '' means the device as a whole; a component that
-        will not update during the run declares SettleSpec(math.inf, reason). Default {}.
+        The parent task calls it once per run, on its own thread, after every device is configured
+        and before any partialResult() call; it may prepare state partialResult() uses. A raise
+        fails the task like a configure() error. Component '' means the device as a whole; a
+        component that will not update during the run declares SettleSpec(math.inf, reason).
+        Default {}.
         """
         return {}
 
@@ -463,9 +468,11 @@ class TaskGui(Qt.QWidget):
     def handlePartialResult(self, result, params):
         """Display a partial result while the task runs. Default: no-op.
 
-        Called on the GUI thread for every partial update. *result* is this device's
+        Called on the GUI thread with the newest partial result, at most a few tens of times per
+        second; taskStarted() for the run is called first. *result* is this device's
         partialResult() (see DeviceTask.partialResult): only its settled part (see its
-        settlement()) may be read. Docks that are expensive to redraw should coalesce repaints.
+        settlement()) may be read. A run may end without handleResult(), e.g. when it is stopped,
+        so reset per-run display state in taskStarted().
         """
         pass
 

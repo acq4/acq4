@@ -46,9 +46,13 @@ def makeSuperTask(nPts, daq=None):
     return st
 
 
+def raiseError(exc):
+    raise exc
+
+
 def runToCompletion(st, chunkSize=None, handler=None):
     if handler is not None:
-        st.setChunkHandler(chunkSize, handler)
+        st.setChunkHandler(chunkSize, handler, raiseError)
     st.start()
     waitUntil(st.isDone)
     st.stop()
@@ -92,7 +96,7 @@ def assertMatchesMockData(result, nPts):
 def test_no_chunk_handler_no_reader_and_whole_record_result():
     nPts = 1003
     st = makeSuperTask(nPts)
-    assert st.samplesAcquired() == 0
+    assert st.samplesRead() == 0
     st.start()
     assert readerThreads() == []
     waitUntil(st.isDone)
@@ -105,7 +109,7 @@ def test_no_chunk_handler_no_reader_and_whole_record_result():
     np.testing.assert_array_equal(chan["data"], aiWave(AI_CHANS[1], nPts))
     assert list(chan["info"]) == ["startTime", "numPts", "rate", "type"]
     assert (chan["info"]["numPts"], chan["info"]["rate"], chan["info"]["type"]) == (nPts, RATE, "ai")
-    assert st.samplesAcquired() == nPts
+    assert st.samplesRead() == nPts
 
 
 def test_chunked_run_matches_unchunked_run():
@@ -117,18 +121,20 @@ def test_chunked_run_matches_unchunked_run():
     calls = []
     prefixes = []
 
-    def onChunk(nAcquired):
-        calls.append((nAcquired, st.samplesAcquired()))
-        prefixes.append((nAcquired, {ch: st.rawChannelData(ch)[:nAcquired].copy() for ch in AI_CHANS + DI_CHANS}))
+    def onChunk(nRead):
+        calls.append((nRead, st.samplesRead()))
+        prefixes.append(
+            (nRead, {ch: st.rawChannelData(ch)[:nRead].copy() for ch in AI_CHANS + DI_CHANS})
+        )
 
     result = runToCompletion(st, chunk, onChunk)
 
     counts = [n for n, _ in calls]
-    assert counts == sorted(set(counts)), "nAcquired must strictly increase"
+    assert counts == sorted(set(counts)), "nRead must strictly increase"
     assert counts[-1] == nPts
     assert all(n % chunk == 0 or n == nPts for n in counts)
     assert all(n == acquired for n, acquired in calls)
-    assert st.samplesAcquired() == nPts
+    assert st.samplesRead() == nPts
 
     for n, data in prefixes:
         for ch in AI_CHANS:
@@ -159,14 +165,14 @@ def test_failing_handler_stops_chunked_reads_and_is_reported_once():
     st = makeSuperTask(nPts)
     calls, errors = [], []
 
-    def onChunk(nAcquired):
-        calls.append(nAcquired)
+    def onChunk(nRead):
+        calls.append(nRead)
         raise RuntimeError("handler broke")
 
     st.setChunkHandler(chunk, onChunk, errors.append)
     st.start()
     waitUntil(lambda: readerThreads() == [])
-    assert st.samplesAcquired() == chunk
+    assert st.samplesRead() == chunk
     waitUntil(st.isDone)
     st.stop()
 
@@ -181,12 +187,12 @@ def test_reader_outliving_the_join_timeout_is_logged_and_exits_at_its_next_check
     entered, release = threading.Event(), threading.Event()
     calls = []
 
-    def onChunk(nAcquired):
-        calls.append(nAcquired)
+    def onChunk(nRead):
+        calls.append(nRead)
         entered.set()
         release.wait(5)
 
-    st.setChunkHandler(1000, onChunk)
+    st.setChunkHandler(1000, onChunk, raiseError)
     st.start()
     (reader,) = readerThreads()
     try:
@@ -208,8 +214,8 @@ def test_slow_handler_loses_no_data():
     st = makeSuperTask(nPts)
     calls = []
 
-    def onChunk(nAcquired):
-        calls.append(nAcquired)
+    def onChunk(nRead):
+        calls.append(nRead)
         time.sleep(0.02)
 
     result = runToCompletion(st, chunk, onChunk)
@@ -223,11 +229,11 @@ def test_abort_mid_run_joins_reader_before_stopping_tasks():
     firstChunk = threading.Event()
     calls = []
 
-    def onChunk(nAcquired):
-        calls.append(nAcquired)
+    def onChunk(nRead):
+        calls.append(nRead)
         firstChunk.set()
 
-    st.setChunkHandler(1000, onChunk)
+    st.setChunkHandler(1000, onChunk, raiseError)
     st.start()
     (reader,) = readerThreads()
     stops = recordTaskStops(st, reader)
@@ -260,14 +266,14 @@ def test_reader_waits_on_unstarted_clock_and_stops_promptly():
             return orig(out, offset, timeout)
         st.tasks[key].readInto = readInto
     calls = []
-    st.setChunkHandler(500, calls.append)
+    st.setChunkHandler(500, calls.append, raiseError)
     st.start()
     (reader,) = readerThreads()
 
     time.sleep(0.35)
     assert reader.is_alive()
     assert len(attempts) >= 2, "reader should keep retrying after read timeouts"
-    assert calls == [] and st.samplesAcquired() == 0
+    assert calls == [] and st.samplesRead() == 0
 
     t0 = time.time()
     st.stop(abort=True)
@@ -307,16 +313,16 @@ def test_output_channel_data_and_channel_errors():
     st = makeSuperTask(nPts)
     out = st.outputChannelData(AO_CHAN)
     np.testing.assert_array_equal(out, np.clip(aoWave(nPts), -10, 10))
-    assert st.outputChannelData("ao0") is out
+    assert np.shares_memory(st.outputChannelData("ao0"), out)
     with pytest.raises(ValueError):
         st.outputChannelData(AI_CHANS[0])
+
+    result = runToCompletion(st)
+    assert np.shares_memory(st.getResult(AO_CHAN)["data"], out)  # the data written, not a copy
+    np.testing.assert_array_equal(result[AO_KEY]["data"][0], out)
     with pytest.raises(ValueError):
         st.rawChannelData(AO_CHAN)
     assert st.rawChannelData(AI_CHANS[0]).shape == (nPts,)
-
-    result = runToCompletion(st)
-    np.testing.assert_array_equal(st.getResult(AO_CHAN)["data"], out)
-    np.testing.assert_array_equal(result[AO_KEY]["data"][0], out)
 
 
 def test_output_channel_data_matches_the_result_for_mixed_dtypes():
@@ -334,7 +340,7 @@ def test_output_channel_data_matches_the_result_for_mixed_dtypes():
     for ch, data in before.items():
         row = st.getResult(ch)["data"]
         assert data.dtype == row.dtype == np.float32
-        np.testing.assert_array_equal(data, row)
+        assert np.shares_memory(data, row)
 
 
 def test_rerun_keeps_previous_result():
@@ -351,12 +357,45 @@ def test_rerun_keeps_previous_result():
 def test_chunk_size_validation():
     st = makeSuperTask(100)
     with pytest.raises(ValueError):
-        st.setChunkHandler(0, lambda n: None)
-    st.setChunkHandler(0, None)  # disabling needs no chunk size
+        st.setChunkHandler(0, lambda n: None, raiseError)
+
+
+def test_reader_outliving_its_run_touches_nothing_of_the_next_run(superTaskLog, monkeypatch):
+    """A reader abandoned inside a read returns into its own run's buffers and calls no handler."""
+    monkeypatch.setattr(superTaskModule, "_READER_JOIN_TIMEOUT", 0.05)
+    nPts = 5000
+    st = makeSuperTask(nPts)
+    diTask = st.tasks[DI_KEY]
+    entered, release = threading.Event(), threading.Event()
+    hang = [True]
+
+    def readInto(out, offset, timeout, orig=diTask.readInto):
+        if hang[0]:
+            hang[0] = False
+            entered.set()
+            assert release.wait(5)
+            return  # the read completes once the run is long gone
+        orig(out, offset, timeout)
+
+    diTask.readInto = readInto
+    calls = []
+    st.setChunkHandler(500, lambda n: calls.append((threading.current_thread(), n)), raiseError)
     st.start()
-    assert readerThreads() == []
-    waitUntil(st.isDone)
+    (oldReader,) = readerThreads()
+    try:
+        assert entered.wait(2)
+        st.stop(abort=True)
+        assert len(superTaskLog) == 1 and oldReader.is_alive()
+        st.start()  # the next run, while the old reader is still in its read
+        waitUntil(st.isDone)
+    finally:
+        release.set()
+    oldReader.join(2)
+    assert not oldReader.is_alive()
     st.stop()
+    assert [n for thread, n in calls if thread is oldReader] == []
+    assert st.samplesRead() == nPts
+    assertMatchesMockData(st.getResult(), nPts)
 
 
 @pytest.mark.parametrize("chunkSize", [None, 300])

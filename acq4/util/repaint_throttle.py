@@ -3,31 +3,61 @@
 import math
 import time
 
-from acq4.logging_config import get_logger
 from acq4.util import Qt
 
-logger = get_logger(__name__)
+MAX_REPAINT_RATE = 20.0  # default RepaintThrottle maxRate: repaints per second
 
 
 class RepaintBudget:
     """GUI-thread time shared by the throttles whose paints compete for it.
 
-    After any of their paints ends, none of them paints again for idleFactor times that paint's
-    duration, so together they use at most 1 / (1 + idleFactor) of the GUI thread however costly
-    each paint becomes.
+    Charged with the time of the throttles' calls and of the Paint events of the widgets passed to
+    chargePaintsOf(). Each charged span of duration d pushes the time at which the throttles may
+    paint again idleFactor * d past the later of that span's end and the previous ready time, so
+    together the charged work uses at most about 1 / (1 + idleFactor) of the GUI thread however
+    costly it becomes.
     """
 
     def __init__(self, idleFactor=2.0, clock=time.perf_counter):
         self.idleFactor = idleFactor
         self.clock = clock
         self.readyAt = -math.inf
+        self._paintTimer = None
 
     def spent(self, start, end):
-        """Record a paint that ran from *start* to *end*, as read from self.clock."""
-        self.readyAt = max(self.readyAt, end + self.idleFactor * (end - start))
+        """Charge GUI-thread work that ran from *start* to *end*, as read from self.clock."""
+        self.readyAt = max(self.readyAt, end) + self.idleFactor * (end - start)
+
+    def chargePaintsOf(self, widget):
+        """Charge the time *widget* spends handling its Paint events, from now on. GUI thread only.
+
+        For widgets that throttled calls make repaint; a QAbstractScrollArea (e.g. a
+        QGraphicsView) paints in its viewport(), so pass that.
+        """
+        if self._paintTimer is None:
+            self._paintTimer = _PaintTimer(self)
+        widget.installEventFilter(self._paintTimer)
 
 
-_guiBudget = RepaintBudget()
+class _PaintTimer(Qt.QObject):
+    """Event filter that delivers each Paint event of the widgets it watches itself, timing it."""
+
+    def __init__(self, budget):
+        Qt.QObject.__init__(self)
+        self._budget = budget
+        self._delivering = set()  # ids of watched widgets whose Paint event is being delivered
+
+    def eventFilter(self, obj, ev):
+        if ev.type() != Qt.QEvent.Paint or id(obj) in self._delivering:
+            return False
+        self._delivering.add(id(obj))
+        start = self._budget.clock()
+        try:
+            Qt.QCoreApplication.sendEvent(obj, ev)  # passes through this filter, then on to obj
+        finally:
+            self._delivering.discard(id(obj))
+            self._budget.spent(start, self._budget.clock())
+        return True
 
 
 class RepaintThrottle(Qt.QObject):
@@ -35,42 +65,33 @@ class RepaintThrottle(Qt.QObject):
 
     GUI thread only. A submission after an idle period paints on the next event-loop pass;
     submissions arriving sooner are merged into one paint at the end of the interval.
-    Paints also wait until *budget* (by default one shared by all throttles) allows them, which
-    keeps costly paints from saturating the GUI thread. A paint's cost includes the widget repaints
-    it requests: pending UpdateRequest events are delivered before the paint ends, and no other
-    posted events are. fn that draws into a QGraphicsScene should deliver the scene's own pending
-    MetaCall events first, so the scene's repaint request is among them.
-    If fn raises, the error is logged and submissions are ignored until the next cancel(), which
-    docks call when a run ends: the one failure policy for partial results (see
-    Manager.Task.reportPartialFailure).
+    Paints also wait until *budget* allows them, which keeps costly paints from saturating the GUI
+    thread. The budget is charged with each call of fn; charge the repaints fn causes by passing
+    the repainted widgets to budget.chargePaintsOf(). Errors raised by fn propagate.
     """
 
-    def __init__(self, fn, maxRate=20.0, parent=None, budget=None):
+    def __init__(self, fn, budget, maxRate=MAX_REPAINT_RATE, parent=None):
         Qt.QObject.__init__(self, parent)
         self._fn = fn
         self._minInterval = 1.0 / maxRate
-        self._budget = _guiBudget if budget is None else budget
+        self._budget = budget
         self._pending = None
         self._lastPaint = -math.inf
-        self._failed = False
         self._timer = Qt.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.Qt.PreciseTimer)
         self._timer.timeout.connect(self._paint)
 
     def submit(self, *args):
-        """Replace any pending repaint with fn(*args) and schedule it; ignored after a failure."""
-        if self._failed:
-            return
+        """Replace any pending repaint with fn(*args) and schedule it."""
         self._pending = args
         if not self._timer.isActive():
             self._schedule()
 
     def cancel(self):
-        """Drop the pending repaint, if any, and accept submissions again after a failure."""
+        """Drop the pending repaint, if any."""
         self._pending = None
         self._timer.stop()
-        self._failed = False
 
     def isPending(self):
         return self._pending is not None
@@ -85,7 +106,7 @@ class RepaintThrottle(Qt.QObject):
     def _paint(self):
         if self._pending is None:
             return
-        if self._wait() > 0:  # another throttle sharing the budget painted since scheduling
+        if self._wait() > 0:  # the budget was charged since scheduling
             self._schedule()
             return
         args, self._pending = self._pending, None
@@ -93,9 +114,5 @@ class RepaintThrottle(Qt.QObject):
         self._lastPaint = clock()
         try:
             self._fn(*args)
-            Qt.QCoreApplication.sendPostedEvents(None, Qt.QEvent.UpdateRequest)
-        except Exception:
-            self._failed = True
-            logger.exception(f"Error in repaint {self._fn!r}; repaints off until cancel()")
         finally:
             self._budget.spent(self._lastPaint, clock())

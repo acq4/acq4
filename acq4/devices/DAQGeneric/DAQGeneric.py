@@ -441,20 +441,17 @@ class DAQGenericTask(DeviceTask):
                 units=self._chanUnits[ch],
                 daqTask=self.daqTasks[ch],
                 channel=self.dev._DGConfig[ch]['channel'],
-                mapping=functools.partial(self._mapFromDaq, ch),
+                mapping=functools.partial(self.mapping.mapFromDaq, ch),  ## scale/offset/invert
             )
             for ch in self.bufferedChannels
         ]
 
-    def _mapFromDaq(self, ch, data):
-        return self.mapping.mapFromDaq(ch, data)  ## scale/offset/invert
-
-    def _resultInfo(self, result):
-        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel *result* dict."""
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
         daqState = OrderedDict()
         for ch in self.dev._DGConfig:
-            if ch in result:
-                daqState[ch] = result[ch]['info']
+            if ch in infos:
+                daqState[ch] = infos[ch]
             else:
                 daqState[ch] = {}
 

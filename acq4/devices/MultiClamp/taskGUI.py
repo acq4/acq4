@@ -7,7 +7,6 @@ from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
 from acq4.util.SequenceRunner import runSequence
 from acq4.util.live_curve import LiveCurve
-from acq4.util.repaint_throttle import RepaintThrottle
 
 
 Ui_Form = Qt.importTemplate('.TaskTemplate')
@@ -26,7 +25,6 @@ class MultiClampTaskGui(TaskGui):
         self.resetInpPlots = False  ## Signals result handler to clear plots before adding a new one
         self.currentCmdPlot = None
         self._block_update = False  # blocks plotting during state changes
-        self._partialRepaint = RepaintThrottle(self._plotPartialResult, parent=self)
         
         self.ui = Ui_Form()
         self.ui.setupUi(self)
@@ -188,6 +186,7 @@ class MultiClampTaskGui(TaskGui):
         self.liveCurve.forget()
         
     def taskStarted(self, params):
+        self.liveCurve.remove()  # left over if the last run ended without a result
         ## Draw green trace for current command waveform
         if self.currentCmdPlot is not None:
             self.ui.bottomPlotWidget.removeItem(self.currentCmdPlot)
@@ -332,22 +331,20 @@ class MultiClampTaskGui(TaskGui):
             c.setCurrentIndex(ind)
         
     def handlePartialResult(self, result, params):
-        if result is not None:
-            self._partialRepaint.submit(result, params)
+        self._clearIfSequenceStarted()
+        primary = result.asarray()[result.listColumns('Channel').index('primary')]
+        nSettled = result.settlement().get('primary', 0)
+        self.liveCurve.show(result.xvals('Time'), primary, nSettled, params)
 
-    def _plotPartialResult(self, result, params):
+    def _clearIfSequenceStarted(self):
+        """Clear the input plot before the first trace of a new sequence."""
         if self.resetInpPlots:
             self.resetInpPlots = False
             self.clearInpPlots()
-        n = result.settlement().get('primary', 0)
-        self.liveCurve.show(result.xvals('Time'), result['primary'].view(numpy.ndarray), n, params)
 
     def handleResult(self, result, params):
-        self._partialRepaint.cancel()
         self.liveCurve.remove()
-        if self.resetInpPlots:
-            self.resetInpPlots = False
-            self.clearInpPlots()
+        self._clearIfSequenceStarted()
 
         ## Plot the results
         #plot = self.ui.topPlotWidget.plot(result['primary'].view(numpy.ndarray) / self.inpScale, x=result.xvals('Time'), params=params)

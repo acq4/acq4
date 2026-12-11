@@ -3,9 +3,32 @@ import threading
 import time
 
 from acq4.drivers.nidaq.SuperTask import READER_THREAD_PREFIX
-from acq4.util.partial_results import EMITTER_THREAD_PREFIX
+from acq4.util.partial_results import EMITTER_THREAD_PREFIX, SettlementMixin
 
 TIMEOUT = 10.0
+
+
+class Snapshot(SettlementMixin):
+    """A partial result that is only its settlement: {component: settled values}."""
+
+    def __init__(self, settled, complete=False):
+        self._initSettlement(settled, complete)
+
+
+class FakeDevice:
+    """A device whose createTask() makes a *taskClass*(dev, cmd, parentTask); None for no task interface."""
+
+    def __init__(self, name, taskClass):
+        self._name = name
+        self.taskClass = taskClass
+
+    def name(self):
+        return self._name
+
+    def createTask(self, cmd, parentTask):
+        if self.taskClass is None:
+            return None
+        return self.taskClass(self, cmd, parentTask)
 
 
 class FakeManager:

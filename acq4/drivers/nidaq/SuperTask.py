@@ -35,9 +35,8 @@ class SuperTask:
         self.triggerChannel = None
         self.result = None
         self.numPts = None
-        self.raw = {}  # input task key -> (nPts, nChans) buffer, filled as samples are read
-        self._samplesRead = {}  # input task key -> samples read into raw this run
-        self._rawUsed = False
+        self.raw = {}  # input task key -> (nPts, nChans) buffer, filled as read; per run
+        self._samplesRead = {}  # input task key -> samples read into raw this run; per run
         self._chunkSize = None
         self._chunkHandler = None
         self._chunkErrorHandler = None
@@ -245,12 +244,11 @@ class SuperTask:
                 # print "%s CfgSampClkTiming('', %f, Val_Rising, Val_FiniteSamps, %d)" % (str(k), rate, nPts)
                 self.tasks[k].CfgSampClkTiming("", rate, self.daq.Val_Rising, self.daq.Val_FiniteSamps, nPts)
 
-        self._allocateRaw()
-
     def _inputKeys(self):
         return [k for k in self.tasks if k[1] in RAW_DTYPES]
 
     def _allocateRaw(self):
+        """Give the run new raw buffers and read counts; the previous run's results stay intact."""
         self.raw = {}
         self._samplesRead = {}
         for key in self._inputKeys():
@@ -258,46 +256,43 @@ class SuperTask:
             self.raw[key] = np.empty((self.numPts, nChans), dtype=RAW_DTYPES[key[1]])
             self._samplesRead[key] = 0
 
-    def setChunkHandler(self, chunkSize, handler, onError=None):
-        """Have a reader thread call ``handler(nAcquired)`` each time *chunkSize* more samples are read.
+    def setChunkHandler(self, chunkSize, handler, onError):
+        """Have a reader thread call ``handler(nRead)`` each time *chunkSize* more samples are read.
 
-        *nAcquired* is the number of samples now valid in every input channel's raw buffer.
+        *nRead* is the number of samples now valid in every input channel's raw buffer.
         The handler runs on the reader thread. If a read (other than a read timeout) or the
-        handler raises, the reader calls ``onError(exc)`` and stops for this run (without
-        *onError*, the exception ends the thread); getResult() then reads the samples it did not
-        get to. Call after configureClocks() and before start(); a None handler disables chunked reads.
+        handler raises, the reader calls ``onError(exc)`` and stops for this run; getResult()
+        then reads the samples it did not get to. Call after configureClocks() and before start().
         """
-        if handler is not None and int(chunkSize) < 1:
+        if int(chunkSize) < 1:
             raise ValueError(f"chunkSize must be at least 1 (got {chunkSize})")
-        self._chunkSize = None if handler is None else int(chunkSize)
+        self._chunkSize = int(chunkSize)
         self._chunkHandler = handler
         self._chunkErrorHandler = onError
 
     def rawChannelData(self, chan):
         """Return input channel *chan*'s full-length (nPts) raw buffer as a 1-D view.
 
-        Samples before samplesAcquired() are valid; later ones are written as they are read.
+        Samples before samplesRead() are valid; later ones are written as they are read.
+        Valid from start() on; each start() allocates new buffers.
         """
         info = self.channelInfo[self.absChanName(chan)]
         if info["task"] not in self.raw:
-            raise ValueError(f"{chan} has no raw buffer (not an input channel, or clocks not configured)")
+            raise ValueError(f"{chan} has no raw buffer (not an input channel, or not started)")
         return self.raw[info["task"]][:, info["index"]]
 
     def outputChannelData(self, chan):
-        """Return the waveform written to output channel *chan* (AO values clipped to +/-10 V).
+        """Return a view of the waveform written to output channel *chan* (AO values clipped to +/-10 V).
 
-        Typed as in getResult(): the common dtype of the waveforms set on the channel's task.
+        It is the channel's row of the data written to its task and returned by getResult().
         """
-        chan = self.absChanName(chan)
-        if "data" not in self.channelInfo[chan]:
+        info = self.channelInfo[self.absChanName(chan)]
+        if "data" not in info:
             raise ValueError(f"No waveform set for {chan}")
-        chans = self.taskInfo[self.channelInfo[chan]["task"]]["chans"]
-        waves = [np.asarray(self.channelInfo[c]["data"]) for c in chans if "data" in self.channelInfo[c]]
-        dtype = np.result_type(*waves)
-        return np.asarray(self.channelInfo[chan]["data"], dtype=dtype)
+        return self.getTaskData(info["task"])[info["index"]]
 
-    def samplesAcquired(self):
-        """Return the number of samples read so far this run from every input task."""
+    def samplesRead(self):
+        """Return the number of samples read into the raw buffers so far this run, from every input task."""
         return min(self._samplesRead.values(), default=0)
 
     def setTrigger(self, trig):
@@ -320,9 +315,7 @@ class SuperTask:
         self.writeTaskData()  # Only writes if needed.
 
         self.result = None
-        if self._rawUsed:
-            self._allocateRaw()  # keep the previous run's results intact
-        self._rawUsed = True
+        self._allocateRaw()
         # TODO: Reserve all hardware needed before starting tasks
 
         keys = list(self.tasks.keys())
@@ -354,39 +347,41 @@ class SuperTask:
             devs = ", ".join(sorted({k[0] for k in self.raw}))
             self._readerThread = threading.Thread(
                 target=self._readChunks,
-                args=(self._stopReader, self._finishReader),
+                args=(self.raw, self._samplesRead, self._stopReader, self._finishReader),
                 name=f"{READER_THREAD_PREFIX} ({devs})",
                 daemon=True,
             )
             self._readerThread.start()
 
-    def _readChunks(self, stop, finish):
+    def _readChunks(self, raw, samplesRead, stop, finish):
         """Reader thread: read all input tasks in lockstep, a chunk at a time, calling the chunk handler after each.
 
-        Exits when every sample is read, when *stop* is set, or on an error (passed to the error handler).
-        Once *finish* is set, reads all remaining samples as one chunk.
+        *raw* and *samplesRead* are its run's buffers and read counts, so a reader that outlives its
+        run touches only that run. Exits when every sample is read, when *stop* is set, or on an
+        error (passed to the error handler). Once *finish* is set, reads all remaining samples as one chunk.
         """
         handler, onError = self._chunkHandler, self._chunkErrorHandler
+        nPts = self.numPts
         try:
             while not stop.is_set():
-                nRead = self.samplesAcquired()
-                if nRead >= self.numPts:
+                nRead = min(samplesRead.values())
+                if nRead >= nPts:
                     return
-                target = self.numPts if finish.is_set() else min(nRead + self._chunkSize, self.numPts)
-                for key in self.raw:
-                    while self._samplesRead[key] < target:
+                target = nPts if finish.is_set() else min(nRead + self._chunkSize, nPts)
+                for key in raw:
+                    while samplesRead[key] < target:
                         if stop.is_set():
                             return
-                        i0 = self._samplesRead[key]
+                        i0 = samplesRead[key]
                         try:
-                            self.tasks[key].readInto(self.raw[key][i0:target], i0, _READ_TICK)
+                            self.tasks[key].readInto(raw[key][i0:target], i0, _READ_TICK)
                         except DAQReadTimeout:
                             continue  # not acquired yet, or still awaiting a trigger
-                        self._samplesRead[key] = target
+                        samplesRead[key] = target
+                if stop.is_set():
+                    return
                 handler(target)
         except Exception as exc:
-            if onError is None:
-                raise
             onError(exc)
 
     def _joinReader(self, finish=False):
