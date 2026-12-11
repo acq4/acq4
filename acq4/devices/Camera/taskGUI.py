@@ -2,7 +2,6 @@
 import pyqtgraph as pg
 from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
 from acq4.util import Qt
-from acq4.util.repaint_throttle import RepaintThrottle
 
 Ui_Form = Qt.importTemplate('.TaskTemplate')
 
@@ -51,9 +50,8 @@ class CameraTaskGui(DAQGenericTaskGui):
         
         self.taskRunner.sigTaskPaused.connect(self.taskPaused)
 
-        self._liveImageRepaint = RepaintThrottle(self._showLiveImage, parent=self)
-        self._liveImageShown = False  # since the last final result
-        self._liveImageKey = None  # (id(result), settled frames) last submitted
+        self._liveImageShown = False  # during the current run
+        self._liveFrames = 0  # settled frames of the current run's last partial result
 
     def _setFixedFrameEnable(self, enable):
         self.ui.minFrames.setEnabled(enable)
@@ -93,6 +91,11 @@ class CameraTaskGui(DAQGenericTaskGui):
             task['minFrames'] = int(state['minFrames'])
         return task
         
+    def taskStarted(self, params):
+        DAQGenericTaskGui.taskStarted(self, params)
+        self._liveImageShown = False
+        self._liveFrames = 0
+
     def taskSequenceStarted(self):
         DAQGenericTaskGui.taskSequenceStarted(self)
         if self.ui.releaseAfterRadio.isChecked():
@@ -115,26 +118,22 @@ class CameraTaskGui(DAQGenericTaskGui):
         return self.stateGroup.state()
         
     def handlePartialResult(self, result, params):
-        if result is None:
-            return
-        key = (id(result), result.settlement().get('frames', 0))
-        if key[1] > 0 and key != self._liveImageKey:
-            self._liveImageKey = key
-            self._liveImageRepaint.submit(result)
-        DAQGenericTaskGui.handlePartialResult(self, result.daqResult(), params)
+        nFrames = result.settlement().get('frames', 0)
+        if nFrames > self._liveFrames:
+            self._liveFrames = nFrames
+            self._showLiveImage(result)
+        daqResult = result.daqResult()
+        if daqResult is not None:
+            DAQGenericTaskGui.handlePartialResult(self, daqResult, params)
 
     def _showLiveImage(self, result):
         """Show the newest settled frame of a partial *result*, if display is enabled."""
-        frames = result.frames()
-        if not self.ui.displayCheck.isChecked() or len(frames) == 0:
+        if not self.ui.displayCheck.isChecked():
             return
-        self.ui.imageView.setImage(frames[-1].data(), autoRange=not self._liveImageShown)
+        self.ui.imageView.setImage(result.frames()[-1].data(), autoRange=not self._liveImageShown)
         self._liveImageShown = True
 
     def handleResult(self, result, params):
-        self._liveImageRepaint.cancel()
-        self._liveImageShown = False
-        self._liveImageKey = None
         state = self.stateGroup.state()
         if state['displayCheck']:
             if result is None or len(result.frames()) == 0:
@@ -148,7 +147,7 @@ class CameraTaskGui(DAQGenericTaskGui):
                 else:
                     self.ui.imageView.setImage(result.asMetaArray())
                 
-        DAQGenericTaskGui.handleResult(self, result.daqResult(), params)
+        DAQGenericTaskGui.handleResult(self, None if result is None else result.daqResult(), params)
         
     def quit(self):
         self.ui.imageView.close()

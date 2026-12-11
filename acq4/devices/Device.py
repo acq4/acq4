@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from types import FrameType
 from typing import Optional, TYPE_CHECKING
 
+import pyqtgraph as pg
+
 import acq4
 from acq4.Interfaces import InterfaceMixin
 from acq4.logging_config import get_logger
@@ -321,17 +323,32 @@ class DeviceTask(object):
         return None
 
     def partialResult(self):
-        """Return the object getResult() will return, while the task is running.
+        """Return the settled part of this task's result so far, or None (the default) if there is none.
 
-        Called on a DAQ reader thread, without the parent task's taskLock. Returns None
-        (the default) if this device has no partial results.
+        The returned object has settlement() and isComplete() (see
+        acq4.util.partial_results.SettlementMixin) and is otherwise shaped like getResult()'s.
+        Its settled part is final: it equals the values getResult() will return, bit for bit, and
+        it may be read from any thread at any time; values past it are undefined. It may share
+        memory with later partial results and with the final result.
+
+        Called on the parent task's emitter thread while the task runs (after every device was
+        configured and started), one call at a time. Task.stop() waits only a bounded time for a
+        call in progress, so a call may still be running during getResult() or the next
+        configure(); the device must keep its state consistent across such overlaps. A device
+        that cannot provide values during the run returns None and declares that in
+        settleSpecs().
         """
         return None
 
     def settleSpecs(self) -> dict[str, SettleSpec]:
         """Return {component: SettleSpec} for this task's partial-result components.
 
-        Valid after configure(). Component '' means the device as a whole. Default {}.
+        The parent task calls it once per run, on its own thread, only when partial results are
+        on (the task has an updateInterval), after every device is configured and before any
+        partialResult() call. It may prepare state for partialResult(), but nothing else the run
+        needs: runs without partial results do not call it. A raise fails the task like a
+        configure() error. Component '' means the device as a whole; a component that will not
+        update during the run declares SettleSpec(math.inf, reason). Default {}.
         """
         return {}
 
@@ -454,11 +471,25 @@ class TaskGui(Qt.QWidget):
     def handlePartialResult(self, result, params):
         """Display a partial result while the task runs. Default: no-op.
 
-        Called on the GUI thread for every partial update. *result* is the live object that
-        handleResult() will later receive; only its settled part (see its settlement()) may be
-        read. Docks that are expensive to redraw should coalesce repaints.
+        Called on the GUI thread with the newest partial result, at most a few tens of times per
+        second; taskStarted() for the run is called first. *result* is this device's
+        partialResult() (see DeviceTask.partialResult): only its settled part (see its
+        settlement()) may be read. A run may end without handleResult(), e.g. when it is stopped,
+        so reset per-run display state in taskStarted().
         """
         pass
+
+    def liveDisplayWidgets(self):
+        """Return the widgets that handlePartialResult() repaints.
+
+        TaskRunner charges the time these widgets spend painting to the budget that paces partial
+        results across the docks, so costly live displays get fewer, not slower, repaints. It
+        asks once, when the dock gets its first partial result; widgets created later are not
+        charged. Default: the viewport of every pyqtgraph GraphicsView in this dock (PlotWidget,
+        ImageView, ...). Override to name other live views, or to leave out views that partial
+        results do not repaint.
+        """
+        return [view.viewport() for view in self.findChildren(pg.GraphicsView)]
 
     def taskSequenceStarted(self):
         """Automatically invoked before a task or sequence is started.

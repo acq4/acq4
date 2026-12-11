@@ -1,4 +1,5 @@
 from acq4.devices.Device import TaskGui
+from acq4.devices.NiDAQ.accumulator import checkCommand
 from acq4.logging_config import get_logger
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
@@ -48,7 +49,12 @@ class NiDAQTask(TaskGui):
         return self.stateGroup.state()
         
     def restoreState(self, state):
-        """Restore a saveState() state; keys for removed controls (e.g. old filter settings) are ignored."""
+        """Restore a saveState() state; keys for removed controls are ignored.
+
+        Raises ValueError for a state that the NI-DAQ device would refuse as a task command (see
+        checkCommand), e.g. one requesting filtering, which the device no longer does.
+        """
+        checkCommand(state)
         block = self._block_update
         try:
             self._block_update = True

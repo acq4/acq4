@@ -1,52 +1,12 @@
-"""Shared fakes and checks for DAQ device result tests: a stand-in Manager, the mock NiDAQ, comparisons."""
-import copy
-import threading
-import time
+"""Shared fakes and checks for DAQ device result tests: the mock NiDAQ, task runs, expected results."""
+
+from collections import OrderedDict
 
 import numpy as np
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ, Task as NiDAQTask
-
-TIMEOUT = 10.0
-
-
-class FakeManager:
-    """The parts of Manager used by Device.__init__, DAQGeneric and Manager.Task."""
-
-    class _Halt:
-        def check(self):
-            pass
-
-        def add_abort_callback(self, *args, **kwargs):
-            pass
-
-    class _Locker:
-        def lock(self):
-            pass
-
-        def unlock(self):
-            pass
-
-    def __init__(self):
-        self.devices = {}
-        self.globalHalt = self._Halt()
-
-    def declareInterface(self, name, interfaces, obj):
-        if 'device' in interfaces or name not in self.devices:
-            self.devices[name] = obj
-
-    def getDevice(self, name):
-        return self.devices[name]
-
-    def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return self._Locker()
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
+from acq4.tests.task_fakes import readerThreads, waitUntil
 
 
 class _WaveTask(NiDAQTask):
@@ -65,17 +25,6 @@ class WaveDAQ(NiDAQ):
 
     def createTask(self, cmd, parentTask):
         return _WaveTask(self, cmd, parentTask)
-
-
-def waitUntil(condition, timeout=TIMEOUT):
-    deadline = time.time() + timeout
-    while not condition():
-        assert time.time() < deadline, "timed out waiting"
-        time.sleep(1e-3)
-
-
-def readerThreads():
-    return [t for t in threading.enumerate() if t.name.startswith("NI-DAQ chunk reader")]
 
 
 class PartialRecorder:
@@ -113,18 +62,19 @@ def runTask(dm, command, handler=None):
 
 
 def checkPartials(recorder, final, outputs=()):
-    """Check *recorder*'s partials against the *final* result object.
+    """Check *recorder*'s partials against the *final* result.
 
-    Every partial is *final* itself, full-length in time, with non-decreasing settlement whose
-    values equal the final ones exactly; *outputs* are settled from the first.
+    Every partial is full-length in time, with non-decreasing settlement whose values, as
+    delivered and as kept until now, equal the final ones exactly; *outputs* are settled from
+    the first. Partials wrap the final result's buffer rather than copies of it.
     """
+
     assert len(recorder.calls) >= 2
     data = final.asarray()
     names = [c['name'] for c in final._info[0]['cols']]
     n = data.shape[1]
     prev = dict.fromkeys(names, 0)
     for call in recorder.calls:
-        assert call['obj'] is final
         assert call['nTime'] == n
         assert not call['complete']
         assert set(call['settled']) == set(names)
@@ -135,15 +85,34 @@ def checkPartials(recorder, final, outputs=()):
             if name in outputs:
                 assert s == n
             assert np.array_equal(call['prefix'][name], data[i, :s]), name
+            assert np.array_equal(call['obj'].asarray()[i, :s], data[i, :s]), name
+        assert np.shares_memory(call['obj'].asarray(), data)
     assert final.isComplete()
     assert final.settlement() == dict.fromkeys(names, n)
 
 
-def stripValidSamples(info):
-    """Return a deep copy of MetaArray *info* without info[-1]['DAQ'][ch]['validSamples']."""
-    info = copy.deepcopy(info)
-    for state in info[-1].get('DAQ', {}).values():
-        state.pop('validSamples', None)
+def downsampled(typ, data, ds):
+    """*data* downsampled by *ds* as a DAQ channel of type *typ* is: the mean of each whole bin of *ds*
+    samples for ai/ao (a trailing partial bin dropped), every *ds*-th sample for di/do."""
+    if ds == 1:
+        return data
+    if typ in ('di', 'do'):
+        return data[::ds]
+    n = len(data) // ds
+    return data[: n * ds].reshape(n, ds).mean(axis=1)
+
+
+def channelInfo(typ, numPts, rate, startTime, ds=1, **extra):
+    """The info of a NiDAQ.Task.getData() result for a channel recorded at *rate* and downsampled by *ds*
+    to *numPts* samples, followed by *extra* (e.g. validSamples, holding) as DAQGeneric results add them.
+    """
+    info = OrderedDict(
+        [('startTime', startTime), ('numPts', numPts), ('rate', rate / ds), ('type', typ)]
+    )
+    if ds > 1:
+        info['downsampling'] = ds
+        info['downsampleMethod'] = 'subsample' if typ in ('di', 'do') else 'mean'
+    info.update(extra)
     return info
 
 
@@ -169,18 +138,30 @@ def assertSameValue(a, b, path='info'):
         assert a == b, (path, a, b)
 
 
-def assertSameResult(new, old, buffered):
-    """Assert *new* equals the legacy MetaArray *old*, plus validSamples for each *buffered* channel."""
-    assert type(old).__name__ == 'MetaArray'
-    newArr, oldArr = new.asarray(), old.asarray()
-    assert newArr.dtype == oldArr.dtype and newArr.shape == oldArr.shape
-    np.testing.assert_array_equal(newArr, oldArr)
-    daq = new._info[-1]['DAQ']
-    for ch in buffered:
-        assert daq[ch]['validSamples'] == newArr.shape[1]
-        assert isinstance(daq[ch]['validSamples'], int)
-    for ch in daq:
-        if ch not in buffered:
-            assert 'validSamples' not in daq[ch]
-    assertSameValue(stripValidSamples(new._info), old._info)
+def assertResult(result, cols, data, period, last, dtype=np.float64):
+    """Assert MetaArray *result* has Channel columns *cols* ({'name', 'units'} dicts) holding *data*
+    (one row per column, of *dtype*), a Time axis in seconds stepping by *period*, and last info *last*
+    (compared exactly, types included)."""
+    assert type(result).__name__ in ('MetaArray', 'TaskResultArray')
+    arr = result.asarray()
+    assert arr.dtype == dtype and arr.shape == (len(cols), data.shape[1])
+    # Expected values are computed here in a different order than the device mapping, so they may
+    # differ in the last bits; results are not required to be bit-identical to earlier versions.
+    np.testing.assert_allclose(arr, data, rtol=1e-12, atol=0)
+    assert len(result._info) == 3
+    assert result._info[0] == {'name': 'Channel', 'cols': cols}
+    timeAxis = dict(result._info[1])
+    times = timeAxis.pop('values')
+    assert timeAxis == {'name': 'Time', 'units': 's'}
+    np.testing.assert_allclose(times, np.arange(data.shape[1]) * period, rtol=1e-12, atol=1e-15)
+    assertSameValue(result._info[-1], last)
 
+
+def assertSameChannelResult(new, expected):
+    """Assert NiDAQ.Task.getData() result *new* equals the {'data', 'info'} dict *expected*, types included."""
+    assert set(new) == {'data', 'info'}
+    assert new['data'].dtype == expected['data'].dtype
+    assert new['data'].shape == expected['data'].shape
+    assert np.array_equal(new['data'], expected['data'])
+    assert list(new['info'].items()) == list(expected['info'].items())
+    assert type(new['info']) is type(expected['info'])

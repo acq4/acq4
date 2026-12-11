@@ -3,6 +3,7 @@ from typing import Union
 
 import numpy as np
 import scipy
+import threading
 import time
 
 import acq4.util.functions as fn
@@ -87,6 +88,9 @@ class MockCamera(Camera):
         sig[20:40, 20:40] += 1
         sig[sig < 0] = 0
         self.signal = sig
+        # task -> list receiving (time, exposure) for each frame as it is generated; see MockCameraTask
+        self._exposureLogs = {}
+        self._exposureLogsLock = threading.Lock()
 
         Camera.__init__(self, manager, config, name)  # superclass will call setupCamera when it is ready.
         self.acqBuffer = None
@@ -366,6 +370,9 @@ class MockCamera(Camera):
         if nf == 0:
             return []
         self.lastFrameTime = now + exp
+        with self._exposureLogsLock:
+            for log in self._exposureLogs.values():
+                log.extend((now + i / fps, exp) for i in range(nf))
 
         prof()
         region = self.getParam("region")
@@ -593,20 +600,50 @@ class MockCameraTask(CameraTask):
         if "exposure" in self._DAQCmd:
             self._DAQCmd["exposure"]["lowLevelConf"] = {"mockFunc": self.makeExpWave}
         self.frameTimes = []
+        self._exposures = []  # (time, exposure) per frame generated from start() to stop()
+
+    def getStartOrder(self):
+        before, after = CameraTask.getStartOrder(self)
+        if "exposure" in self._DAQCmd:
+            daqName = self.dev.getDAQName("exposure")
+            if daqName not in before and daqName not in after:
+                # start() registers the exposure log, which must exist before the DAQ clock starts
+                after = after + [daqName]
+        return before, after
+
+    def start(self):
+        # registered here rather than in configure(): only a started task is sure to be stopped
+        self._exposures = []
+        with self.dev._exposureLogsLock:
+            self.dev._exposureLogs[self] = self._exposures
+        try:
+            CameraTask.start(self)
+        except BaseException:
+            self._unregisterExposureLog()
+            raise
+
+    def stop(self, abort=False):
+        try:
+            CameraTask.stop(self, abort=abort)
+        finally:
+            self._unregisterExposureLog()
+
+    def _unregisterExposureLog(self):
+        with self.dev._exposureLogsLock:
+            self.dev._exposureLogs.pop(self, None)
 
     def makeExpWave(self, numPts, sampleRate):
-        # Called by DAQGeneric to simulate a read-from-DAQ
-        # first look up the DAQ configuration so we know the sample rate / number
-        start = self.parentTask().startTime
+        # Called by the mock DAQ at each read to simulate the recorded exposure signal
         data = np.zeros(numPts, dtype=np.uint8)
         if self.fixedFrameCount is None:
-            frames = self._future.peekAtResult()  # not exact, but close enough for a mock
-            for f in frames:
-                t = f.info()["time"]
-                exp = f.info()["exposure"]
+            # sample 0 is when the DAQ clock started, which is before the DAQ's first read
+            start = self.parentTask().tasks[self.dev.getDAQName("exposure")].st.startTime
+            # frames are logged as they are generated, with times no earlier than that, so each read
+            # sees every frame exposed in the samples it covers
+            for t, exp in list(self._exposures):
                 i0 = int((t - start) * sampleRate)
                 i1 = i0 + int((exp - 0.1e-3) * sampleRate)
-                data[i0:i1] = 1
+                data[max(i0, 0) : max(i1, 0)] = 1
         else:
             n = self.fixedFrameCount
             exp = int((self.dev.getParam("exposure") - 0.1e-3) * sampleRate)

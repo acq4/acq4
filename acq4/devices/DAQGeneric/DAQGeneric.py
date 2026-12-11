@@ -4,8 +4,8 @@ from typing import Optional
 
 import numpy as np
 
-from MetaArray import MetaArray, axis
-from acq4.devices.DAQGeneric.resultAccumulator import ResultAccumulator, ResultColumn
+from MetaArray import MetaArray
+from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
 from acq4.devices.Device import Device, DeviceTask
 from acq4.util import Qt
@@ -280,7 +280,7 @@ class DAQGenericTask(DeviceTask):
         self._DAQCmd = cmd
         ## Stores the list of channels that will generate or acquire buffered samples
         self.bufferedChannels = []
-        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo, dev.logger)
+        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo)
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
@@ -294,10 +294,15 @@ class DAQGenericTask(DeviceTask):
         ## physical values and channel voltages.
 
         prof = Profiler('DAQGenericTask.configure', disabled=True)
+        ## per-run state; createChannels() fills it once per DAQ task
         self._resultAcc.reset()
-        # self.daqTasks = {}
+        self.daqTasks = {}
+        self.bufferedChannels = []
         self.mapping = self.dev.getMapping(chans=list(
             self._DAQCmd.keys()))  ## remember the mapping so we can properly translate data after it has been returned
+        ## units of every result column, read here because device overrides of getChanUnits() may access hardware
+        channels = self.dev.listChannels()
+        self._chanUnits = {ch: self.getChanUnits(ch) for ch in self._DAQCmd if ch in channels}
 
         self.initialState = {}
         self.holdingVals = {}
@@ -328,8 +333,6 @@ class DAQGenericTask(DeviceTask):
         prof.finish()
 
     def createChannels(self, daqTask):
-        self.daqTasks = {}
-
         ## Is this the correct DAQ device for any of my channels?
         ## create needed channels + info
         ## write waveform to command channel if needed
@@ -371,7 +374,6 @@ class DAQGenericTask(DeviceTask):
                     cmdData[cmdData > 0] = 0xFFFFFFFF
 
                 daqTask.addChannel(chConf['channel'], chConf['type'], **self._DAQCmd[ch].get('lowLevelConf', {}))
-                self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask  ## remember task so we can stop it later on
                 daqTask.setWaveform(chConf['channel'], cmdData)
             elif chConf['type'] == 'ai':
@@ -380,11 +382,9 @@ class DAQGenericTask(DeviceTask):
                 # mode = chConf['channel'][2]
                 daqTask.addChannel(chConf['channel'], chConf['type'], mode=mode,
                                    **self._DAQCmd[ch].get('lowLevelConf', {}))
-                self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask  ## remember task so we can stop it later on
             elif chConf['type'] == 'di':
                 daqTask.addChannel(chConf['channel'], chConf['type'], **self._DAQCmd[ch].get('lowLevelConf', {}))
-                self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask  ## remember task so we can stop it later on
 
     def getChanUnits(self, chan):
@@ -422,55 +422,36 @@ class DAQGenericTask(DeviceTask):
     def getResult(self) -> Optional[MetaArray]:
         """Return the recorded channels as a TaskResultArray, or None if no channels were buffered.
 
-        Returns the object partialResult() returned, completed; repeated calls return it again.
+        Each call returns a new TaskResultArray over the run's result buffer.
         """
         return self._resultAcc.getResult()
 
     def partialResult(self):
+        """Return the recorded channels settled so far as a TaskResultArray, or None if none are buffered."""
         return self._resultAcc.partialResult()
 
     def settleSpecs(self):
         return self._resultAcc.settleSpecs()
 
-    def _resultColumns(self, final):
-        """Return a ResultColumn per buffered channel, in result order.
-
-        Unless *final*, units are the configured ones: device getChanUnits() overrides may read hardware.
-        """
-        columns = []
-        for ch in dict.fromkeys(self.bufferedChannels):
-            if final:
-                units = self.getChanUnits(ch)
-            elif 'units' in self._DAQCmd[ch]:
-                units = self._DAQCmd[ch]['units']
-            else:
-                units = DAQGeneric.getChanUnits(self.dev, ch)
-            columns.append(ResultColumn(
+    def _resultColumns(self):
+        """Return a ResultColumn per buffered channel, in result order."""
+        return [
+            ResultColumn(
                 name=ch,
-                units=units,
+                units=self._chanUnits[ch],
                 daqTask=self.daqTasks[ch],
                 channel=self.dev._DGConfig[ch]['channel'],
-                mapping=functools.partial(self._mapFromDaq, ch),
-            ))
-        return columns
+                mapping=functools.partial(self.mapping.mapFromDaq, ch),  ## scale/offset/invert
+            )
+            for ch in self.bufferedChannels
+        ]
 
-    def _mapFromDaq(self, ch, data):
-        return self.mapping.mapFromDaq(ch, data)  ## scale/offset/invert
-
-    def _resultInfo(self, result):
-        """Return the result's MetaArray info, given ResultAccumulator's per-channel *result* dict."""
-        meta = result[list(result.keys())[0]]['info']
-        rate = meta['rate']
-        nPts = meta['numPts']
-        ## Create an array of time values
-        timeVals = np.linspace(0, float(nPts - 1) / float(rate), nPts)
-
-        cols = [(x, result[x]['units']) for x in result]
-
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
         daqState = OrderedDict()
         for ch in self.dev._DGConfig:
-            if ch in result:
-                daqState[ch] = result[ch]['info']
+            if ch in infos:
+                daqState[ch] = infos[ch]
             else:
                 daqState[ch] = {}
 
@@ -478,16 +459,13 @@ class DAQGenericTask(DeviceTask):
             if self.dev._DGConfig[ch]['type'] in ['ao', 'do']:
                 daqState[ch]['holding'] = self.holdingVals[ch]
 
-        info = [axis(name='Channel', cols=cols), axis(name='Time', units='s', values=timeVals)] + [
-            {'DAQ': daqState}]
-
         protInfo = self._DAQCmd.copy()  ## copy everything but the command arrays and low-level configuration info
         for ch in protInfo:
+            protInfo[ch] = protInfo[ch].copy()
             protInfo[ch].pop('command', None)
             protInfo[ch].pop('lowLevelConf', None)
-        info[-1]['Protocol'] = protInfo
 
-        return info
+        return {'DAQ': daqState, 'Protocol': protInfo}
 
     def storeResult(self, dirHandle):
         DeviceTask.storeResult(self, dirHandle)

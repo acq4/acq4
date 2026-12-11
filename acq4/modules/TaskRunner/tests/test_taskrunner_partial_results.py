@@ -9,13 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
+import pyqtgraph as pg
 import pyqtgraph.configfile as configfile
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.Device import DeviceTask
+from acq4.devices.Device import DeviceTask, TaskGui
 from acq4.modules.TaskRunner.TaskRunner import TaskRunner, TaskThread, partialUpdateReport
 from acq4.modules.TaskRunner.analysisModules.AnalysisModule import AnalysisModule
+from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot
 from acq4.util import Qt
-from acq4.util.partial_results import SettleSpec
+from acq4.util.partial_results import EMITTER_THREAD_PREFIX, SettleSpec, partialFailureMessage
 
 INF = math.inf
 taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
@@ -24,22 +26,30 @@ taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
 # ---- stand-ins -------------------------------------------------------------------------------
 
 class _StreamingDeviceTask(DeviceTask):
-    """Emits nPartials partial results from its own reader thread, then finishes."""
+    """Acquires nPartials chunks on its own reader thread, notifying its task after each.
+
+    Finishes once a partial result with every chunk was collected (or failed), so every run emits.
+    """
 
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.nPartials = cmd.get('nPartials', 5)
         self.failPartial = cmd.get('failPartial', False)
         self.result = object()
+        self.acquired = 0
+        self._collected = threading.Event()  # a partial with every chunk was asked for
         self._reader = None
 
     def settleSpecs(self):
         return {'ch': SettleSpec(0.01, 'causal')}
 
     def partialResult(self):
+        n = self.acquired
+        if n == self.nPartials or self.failPartial:  # a failing device is asked only once
+            self._collected.set()
         if self.failPartial:
             raise RuntimeError("partial failure")
-        return self.result
+        return Snapshot({'ch': n})
 
     def start(self):
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -47,9 +57,12 @@ class _StreamingDeviceTask(DeviceTask):
 
     def _read(self):
         parent = self.parentTask()
-        for _ in range(self.nPartials):
-            parent.emitPartialResults()
+        for i in range(self.nPartials):
+            self.acquired = i + 1
+            parent.notifyPartialData()
             time.sleep(0.002)
+        if parent.updateInterval() is not None:
+            self._collected.wait(5)
 
     def isDone(self):
         return not self._reader.is_alive()
@@ -62,47 +75,14 @@ class _StreamingDeviceTask(DeviceTask):
         return self.result
 
 
-class _FakeDevice:
-    def __init__(self, name):
-        self._name = name
-
-    def name(self):
-        return self._name
-
-    def createTask(self, cmd, parentTask):
-        return _StreamingDeviceTask(self, cmd, parentTask)
-
-
-class _FakeLocker:
-    def lock(self):
-        pass
-
-    def unlock(self):
-        pass
-
-
-class _FakeManager:
+class _FakeManager(FakeManager):
     """The parts of Manager that TaskRunner, UiState and Manager.Task use."""
 
     def __init__(self, configDir, devNames=()):
+        FakeManager.__init__(self, [FakeDevice(n, _StreamingDeviceTask) for n in devNames])
         self.configDir = configDir
-        self.devices = {n: _FakeDevice(n) for n in devNames}
-        self.globalHalt = SimpleNamespace(check=lambda: None)
         self.files = {}
         self.tasks = []
-
-    # Manager.Task
-    def getDevice(self, name):
-        return self.devices[name]
-
-    def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return _FakeLocker()
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
 
     def createTask(self, cmd):
         task = ManagerTask(self, cmd)
@@ -110,9 +90,6 @@ class _FakeManager:
         return task
 
     # TaskRunner / UiState
-    def declareInterface(self, *args):
-        pass
-
     def listDevices(self):
         return []
 
@@ -126,13 +103,11 @@ class _FakeManager:
         pass
 
 
-class _RecordingTaskGui(Qt.QWidget):
+class _RecordingTaskGui(TaskGui):
     """Dock widget that records what TaskRunner hands it."""
 
-    sigSequenceChanged = Qt.Signal(object)
-
-    def __init__(self, cmd=None, fail=False):
-        Qt.QWidget.__init__(self)
+    def __init__(self, taskRunner, cmd=None, fail=False):
+        TaskGui.__init__(self, None, taskRunner)
         self.cmd = cmd or {}
         self.fail = fail
         self.partials = []
@@ -149,21 +124,6 @@ class _RecordingTaskGui(Qt.QWidget):
     def generateTask(self, params):
         return dict(self.cmd)
 
-    def prepareTaskStart(self):
-        pass
-
-    def listSequence(self):
-        return {}
-
-    def describe(self, params=None):
-        return {}
-
-    def saveState(self):
-        return {}
-
-    def quit(self):
-        pass
-
 
 def _addDock(runner, name, gui):
     dock = Qt.QDockWidget(name)
@@ -177,11 +137,17 @@ def _addDock(runner, name, gui):
 def runner(qtbot, tmp_path, monkeypatch):
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     monkeypatch.setattr("acq4.Manager.Manager.single", manager, raising=False)
+    # the window's Log button would otherwise create the process-wide log window, whose handler
+    # stays on the root logger and keeps every later test's logged exceptions (and their frames)
+    monkeypatch.setattr(
+        "acq4.util.LogWindow.get_log_window", lambda: SimpleNamespace(raise_window=lambda: None)
+    )
     taskDir = tmp_path / 'protocols'
     taskDir.mkdir()
     tr = TaskRunner(manager, 'TaskRunner', {'taskDir': str(taskDir)})
     yield tr
     tr.taskThread.wait(5000)
+    tr.clearDocks()  # deletes the docks now, not when a later test triggers the GC
     tr.win.close()
 
 
@@ -248,15 +214,21 @@ def test_report_errors_follow_spec_problems():
 
 def _runThread(qtbot, manager, cmd):
     thread = TaskThread(SimpleNamespace(manager=manager, _reduceMemoryUsage=False))
-    rec = SimpleNamespace(partials=[], partialThreads=set(), specs=[], errors=[], frames=[])
+    rec = SimpleNamespace(
+        partials=[], partialThreads=set(), specs=[], errors=[], errorThreads=[], frames=[]
+    )
 
     def onPartial(frame):
         rec.partials.append(frame)
-        rec.partialThreads.add(threading.get_ident())
+        rec.partialThreads.add(threading.current_thread().name)
+
+    def onErrors(errors):
+        rec.errors.append(errors)
+        rec.errorThreads.append(threading.current_thread().name)
 
     thread.sigPartialFrame.connect(onPartial, type=Qt.Qt.DirectConnection)
     thread.sigSettleSpecs.connect(lambda interval, specs: rec.specs.append((interval, specs)))
-    thread.sigPartialResultErrors.connect(rec.errors.append)
+    thread.sigPartialResultErrors.connect(onErrors, type=Qt.Qt.DirectConnection)
     thread.sigNewFrame.connect(rec.frames.append)
     thread.startTask(cmd)
     assert thread.wait(5000)
@@ -268,45 +240,69 @@ def _cmd(protocol=None, **devCmd):
     return {'protocol': {'duration': 0.0, 'cycleTime': 0.0, 'timeout': None, **(protocol or {})}, 'Dev': devCmd}
 
 
+def _sigFrame(i=0, **results):
+    return {'params': {'i': i}, 'cmd': {}, 'result': {'protocol': {}, **results}}
+
+
 def test_task_thread_emits_partial_frames(qtbot, tmp_path):
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     cmd = _cmd({'updateInterval': 0.05}, nPartials=5)
     rec = _runThread(qtbot, manager, cmd)
 
-    devResult = manager.tasks[0].tasks['Dev'].result
-    assert len(rec.partials) == 5
-    assert threading.get_ident() not in rec.partialThreads  # emitted on the device's reader thread
+    devTask = manager.tasks[0].tasks['Dev']
+    assert 1 <= len(rec.partials) <= 5
+    assert all(name.startswith(EMITTER_THREAD_PREFIX) for name in rec.partialThreads)
+    counts = [frame['result']['Dev'].settlement()['ch'] for frame in rec.partials]
+    assert counts == sorted(set(counts)) and counts[-1] == 5
     for frame in rec.partials:
         assert set(frame) == {'params', 'cmd', 'result'}
         assert frame['params'] == {}
         assert frame['cmd'] is cmd
         assert set(frame['result']) == {'protocol', 'Dev'}
-        assert frame['result']['Dev'] is devResult
     assert rec.specs == [(0.05, {'Dev': {'ch': SettleSpec(0.01, 'causal')}})]
-    assert rec.frames[0]['result']['Dev'] is devResult
+    assert rec.frames[0]['result']['Dev'] is devTask.result
     assert rec.errors == []
 
 
 def test_task_thread_inert_without_update_interval(qtbot, tmp_path):
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     rec = _runThread(qtbot, manager, _cmd(nPartials=5))
-    assert manager.tasks[0]._partialHandlers == ()
     assert rec.partials == []
     assert rec.specs == [(None, {})]
     assert rec.errors == []
 
 
 def test_task_thread_reports_partial_result_errors(qtbot, tmp_path, caplog):
+    """The only device failing: the error goes out live, with a frame that holds only 'protocol'."""
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     with caplog.at_level(logging.ERROR, logger='acq4'):
         rec = _runThread(qtbot, manager, _cmd({'updateInterval': 0.05}, nPartials=3, failPartial=True))
-    qtbot.waitUntil(lambda: len(rec.errors) == 1, timeout=2000)
-    assert len(rec.errors[0]) == 1
-    assert "'Dev'" in rec.errors[0][0]
-    assert all('Dev' not in f['result'] for f in rec.partials)
+    (msg,) = [r.getMessage() for r in caplog.records]
+    assert "device 'Dev'" in msg and 'partial failure' in msg
+    assert rec.errors[0] == [msg] and all(errors == [msg] for errors in rec.errors)
+    assert rec.errorThreads[0].startswith(EMITTER_THREAD_PREFIX)
+    assert [set(frame['result']) for frame in rec.partials] == [{'protocol'}]
+
+
+def test_task_thread_reports_partial_result_errors_while_the_task_runs(qtbot, tmp_path, caplog):
+    manager = _FakeManager(str(tmp_path), devNames=['Dev', 'Bad'])
+    cmd = _cmd({'updateInterval': 0.05}, nPartials=5)
+    cmd['Bad'] = {'nPartials': 5, 'failPartial': True}
+    with caplog.at_level(logging.ERROR, logger='acq4'):
+        rec = _runThread(qtbot, manager, cmd)
+    (msg,) = [r.getMessage() for r in caplog.records]
+    assert "device 'Bad'" in msg
+    assert all(errors == [msg] for errors in rec.errors)  # each time, the run's errors so far
+    assert rec.errorThreads[0].startswith(EMITTER_THREAD_PREFIX)  # delivered with a partial frame
+    assert rec.partials[-1]['result']['Dev'].settlement()['ch'] == 5
 
 
 # ---- TaskRunner module -----------------------------------------------------------------------
+
+def test_update_interval_is_not_shorter_than_a_repaint(runner):
+    runner.ui.protoUpdateIntervalSpin.setValue(0.001)
+    assert runner.ui.protoUpdateIntervalSpin.value() == pytest.approx(0.05)
+
 
 def test_update_controls_and_generate_task(runner):
     ui = runner.ui
@@ -393,44 +389,163 @@ def test_warning_indicator(qtbot, runner):
     assert btn.toolTip() == ''
 
 
-def test_partial_result_errors_are_capped(runner):
+def test_partial_result_errors_shown_are_capped(runner):
     msgs = [f"error {i}" for i in range(runner.maxPartialResultErrors + 5)]
     runner.taskSettleSpecs(0.05, {})
     runner.taskPartialResultErrors(msgs)
-    assert runner._partialUpdateState[2] == msgs[-runner.maxPartialResultErrors:]
+    shown = partialUpdateReport(0.05, {}, msgs[-runner.maxPartialResultErrors :])
+    assert runner.ui.protoUpdateWarnBtn.toolTip() == shown
+    runner.taskPartialResultErrors(msgs)  # a run re-sends its errors so far
+    assert runner.ui.protoUpdateWarnBtn.toolTip() == shown
 
 
-def test_handle_partial_frame_dispatches_every_partial(qtbot, runner, caplog):
-    good = _addDock(runner, 'Dev', _RecordingTaskGui())
-    bad = _addDock(runner, 'Bad', _RecordingTaskGui(fail=True))
+def test_failing_dock_is_disabled_for_the_run_and_reported(qtbot, runner, caplog):
+    good = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    bad = _addDock(runner, 'Bad', _RecordingTaskGui(runner, fail=True))
+    runner.taskStarted({})
+    btn = runner.ui.protoUpdateWarnBtn
+    msg = partialFailureMessage("the 'Bad' dock", RuntimeError('dock failure'))
+
+    with caplog.at_level(logging.ERROR, logger='acq4'):
+        runner.handlePartialFrame(_sigFrame(0, Dev=0, Bad=0))
+        qtbot.waitUntil(lambda: len(bad.partials) == 1 and len(good.partials) == 1, timeout=1000)
+        for i in range(1, 5):
+            runner.handlePartialFrame(_sigFrame(i, Dev=i, Bad=i))
+            qtbot.waitUntil(lambda: good.partials[-1][0] == i, timeout=1000)
+
+    assert bad.partials == [(0, {'i': 0})]
+    assert [r.getMessage() for r in caplog.records] == [msg]
+    assert runner._partialErrors == [msg]
+    assert not btn.isHidden() and msg in btn.toolTip()
+
+    runner.taskStarted({})  # the next run re-enables the dock
+    with caplog.at_level(logging.ERROR, logger='acq4'):
+        runner.handlePartialFrame(_sigFrame(5, Dev=5, Bad=5))
+        qtbot.waitUntil(lambda: len(bad.partials) == 2, timeout=1000)
+    assert len(caplog.records) == 2 and runner._partialErrors == [msg]  # duplicates are dropped
+
+
+def test_dock_gets_the_newest_of_a_burst_of_partials(qtbot, runner):
+    gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    runner.taskStarted({})
     emitted = []
     runner.sigPartialFrame.connect(emitted.append)
+    frames = [_sigFrame(i, Dev=i) for i in range(50)]
+    for frame in frames:
+        runner.handlePartialFrame(frame)
+    assert emitted == frames  # analysis modules get every frame
+    qtbot.waitUntil(lambda: len(gui.partials) > 0, timeout=1000)
+    qtbot.wait(150)
+    assert gui.partials == [(49, {'i': 49})]
 
-    frames = []
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        for i in range(20):
-            frame = {'params': {'i': i}, 'cmd': {}, 'result': {'protocol': {}, 'Dev': i, 'Bad': i}}
-            frames.append(frame)
-            runner.handlePartialFrame(frame)
 
-    assert good.partials == [(i, {'i': i}) for i in range(20)]
-    assert len(bad.partials) == 20
-    assert emitted == frames
-    failures = [r for r in caplog.records if "partial result from device 'Bad'" in r.getMessage()]
-    assert len(failures) == 1  # logged once per run
+def test_final_frame_cancels_the_pending_partial(qtbot, runner):
+    gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    runner.taskStarted({})
+    runner.handlePartialFrame(_sigFrame(0, Dev=0))
+    qtbot.waitUntil(lambda: len(gui.partials) == 1, timeout=1000)
+    runner.handlePartialFrame(_sigFrame(1, Dev=1))  # within the repaint interval: pending
+    runner.handleFrame(_sigFrame(2, Dev='final'))
+    qtbot.wait(150)
+    assert gui.partials == [(0, {'i': 0})]
+    assert gui.results == [('final', {'i': 2})]
 
-    runner.taskSettleSpecs(None, {})  # next task start re-arms logging
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        runner.handlePartialFrame(frames[0])
-    failures = [r for r in caplog.records if "partial result from device 'Bad'" in r.getMessage()]
-    assert len(failures) == 2
+
+def test_run_start_drops_the_last_runs_pending_partial(qtbot, runner):
+    gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    runner.taskStarted({})
+    runner.handlePartialFrame(_sigFrame(0, Dev=0))
+    qtbot.waitUntil(lambda: len(gui.partials) == 1, timeout=1000)
+    runner.handlePartialFrame(_sigFrame(1, Dev=1))  # pending when the run is stopped
+    runner.taskStarted({})
+    qtbot.wait(150)
+    assert gui.partials == [(0, {'i': 0})]
+
+
+def test_loading_a_task_drops_the_running_tasks_queued_partial_frames(qtbot, runner, tmp_path):
+    """loadTask() during a live-updating run: frames queued before clearDocks() are dropped."""
+    path = str(tmp_path / 'next.cfg')
+    runner.currentTask.write(path)
+    gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    runner.taskStarted({})
+    runner.handlePartialFrame(_sigFrame(0, Dev=0))
+    qtbot.waitUntil(lambda: len(gui.partials) == 1, timeout=1000)
+    emitted = []
+    runner.sigPartialFrame.connect(emitted.append)
+    # queued to the GUI thread by the run's emitter, which the abort does not stop at once
+    t = threading.Thread(target=runner.taskThread.sigPartialFrame.emit, args=(_sigFrame(1, Dev=1),))
+    t.start()
+    t.join()
+
+    runner.loadTask(SimpleNamespace(name=lambda: path))  # its clearDocks() delivers the frame
+    qtbot.wait(150)
+    assert emitted == [] and gui.partials == [(0, {'i': 0})]
+
+    runner.taskStarted({})  # the next run's frames are handled
+    runner.handlePartialFrame(_sigFrame(2))
+    assert emitted == [_sigFrame(2)]
+
+
+class _PlotTaskGui(_RecordingTaskGui):
+    """A live plot, and a control panel's list, which partial results do not repaint."""
+
+    def __init__(self, taskRunner):
+        _RecordingTaskGui.__init__(self, taskRunner)
+        self.plot = pg.PlotWidget(self)
+        self.list = Qt.QListWidget(self)
+        layout = Qt.QVBoxLayout(self)
+        layout.addWidget(self.plot)
+        layout.addWidget(self.list)
+
+
+class _NamedViewTaskGui(_RecordingTaskGui):
+    """A live view that is not a pyqtgraph GraphicsView, named by the dock."""
+
+    def __init__(self, taskRunner):
+        _RecordingTaskGui.__init__(self, taskRunner)
+        self.view = Qt.QLabel('live', self)
+        Qt.QVBoxLayout(self).addWidget(self.view)
+
+    def liveDisplayWidgets(self):
+        return [self.view]
+
+
+def _chargedSpans(qtbot, runner, monkeypatch, gui):
+    """Show *gui*'s dock, hand it a partial; return the list the budget's charged spans go to."""
+    _addDock(runner, 'Dev', gui)
+    dock = runner.docks['Dev']
+    dock.show()
+    qtbot.waitExposed(dock)
+    runner.taskStarted({})
+    runner.handlePartialFrame(_sigFrame(0, Dev=0))
+    qtbot.waitUntil(lambda: len(gui.partials) == 1, timeout=1000)
+    spans = []
+    monkeypatch.setattr(runner._repaintBudget, 'spent', lambda *span: spans.append(span))
+    return spans
+
+
+def test_repaints_of_dock_plots_are_charged_to_the_live_display_budget(qtbot, runner, monkeypatch):
+    gui = _PlotTaskGui(runner)
+    spans = _chargedSpans(qtbot, runner, monkeypatch, gui)
+    gui.plot.viewport().repaint()
+    assert len(spans) == 1
+    gui.list.viewport().repaint()
+    assert len(spans) == 1
+
+
+def test_repaints_of_the_views_a_dock_names_are_charged(qtbot, runner, monkeypatch):
+    gui = _NamedViewTaskGui(runner)
+    spans = _chargedSpans(qtbot, runner, monkeypatch, gui)
+    gui.view.repaint()
+    assert len(spans) == 1
 
 
 def test_partial_path_never_collects_garbage(runner, monkeypatch):
     calls = []
     monkeypatch.setattr(taskRunnerModule.gc, 'collect', lambda *a: calls.append(a))
     runner._reduceMemoryUsage = True
-    _addDock(runner, 'Dev', _RecordingTaskGui())
+    _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    runner.taskStarted({})
     frame = {'params': {}, 'cmd': {}, 'result': {'protocol': {}, 'Dev': 1}}
     for _ in range(10):
         runner.handlePartialFrame(frame)
@@ -440,22 +555,44 @@ def test_partial_path_never_collects_garbage(runner, monkeypatch):
 
 
 def test_partial_frames_queued_to_gui_thread(qtbot, runner):
-    gui = _addDock(runner, 'Dev', _RecordingTaskGui())
+    gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
+    runner.taskStarted({})
     threads = []
     gui.handlePartialResult = lambda result, params: threads.append(threading.get_ident())
+    emitted = []
+    runner.sigPartialFrame.connect(lambda frame: emitted.append(threading.get_ident()))
     frame = {'params': {}, 'cmd': {}, 'result': {'protocol': {}, 'Dev': 1}}
     t = threading.Thread(target=lambda: [runner.taskThread.sigPartialFrame.emit(frame) for _ in range(3)])
     t.start()
     t.join()
-    assert threads == []
-    qtbot.waitUntil(lambda: len(threads) == 3, timeout=2000)
-    assert set(threads) == {threading.get_ident()}
+    assert threads == [] and emitted == []
+    qtbot.waitUntil(lambda: len(emitted) == 3 and len(threads) == 1, timeout=2000)
+    assert set(threads + emitted) == {threading.get_ident()}
 
 
-def test_run_single_end_to_end(qtbot, runner):
-    gui = _addDock(runner, 'Dev', _RecordingTaskGui(cmd={'nPartials': 4}))
-    emitted = []
-    runner.sigPartialFrame.connect(emitted.append)
+def test_run_single_end_to_end(qtbot, runner, monkeypatch):
+    gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner, cmd={'nPartials': 4}))
+
+    # the first partial frame is already queued to the GUI when execute() returns
+    firstPartial = threading.Event()
+    emitPartialFrame = TaskThread._emitPartialFrame
+    execute = ManagerTask.execute
+
+    def emitting(self, *args):
+        emitPartialFrame(self, *args)
+        firstPartial.set()
+
+    def executing(self, *args, **kwargs):
+        execute(self, *args, **kwargs)
+        assert firstPartial.wait(5)
+
+    monkeypatch.setattr(TaskThread, '_emitPartialFrame', emitting)
+    monkeypatch.setattr(ManagerTask, 'execute', executing)
+    events = []
+    runner.sigTaskStarted.connect(lambda params: events.append('started'))
+    runner.sigPartialFrame.connect(
+        lambda frame: events.append(frame['result']['Dev'].settlement()['ch'])
+    )
     runner.ui.protoUpdateCheck.setChecked(True)
     runner.ui.protoDurationSpin.setValue(0.001)
 
@@ -463,10 +600,14 @@ def test_run_single_end_to_end(qtbot, runner):
     qtbot.waitUntil(lambda: len(gui.results) == 1, timeout=5000)
 
     final = gui.results[0][0]
-    assert len(gui.partials) == 4
-    assert all(result is final for result, _ in gui.partials)
-    assert len(emitted) == 4
-    assert runner._partialUpdateState == (0.05, {'Dev': {'ch': SettleSpec(0.01, 'causal')}}, [])
+    assert events[0] == 'started'  # before any of the run's partials
+    assert events[-1] == 4 and len(events) >= 2
+    counts = [result.settlement()['ch'] for result, _ in gui.partials]
+    assert counts == sorted(set(counts)) and set(counts) <= set(events[1:])
+    assert final is runner.manager.tasks[0].tasks['Dev'].result
+    assert runner._updateInterval == 0.05
+    assert runner._settleSpecs == {'Dev': {'ch': SettleSpec(0.01, 'causal')}}
+    assert runner._partialErrors == []
     assert runner.ui.protoUpdateWarnBtn.isHidden()
 
 
@@ -493,6 +634,7 @@ def test_analysis_module_receives_partial_frames_until_quit(qtbot, runner):
     module = _RecordingAnalysis(runner)
     qtbot.addWidget(module)
     frame = {'params': {}, 'cmd': {}, 'result': {'protocol': {}}}
+    runner.taskStarted({})
     runner.handlePartialFrame(frame)
     runner.handlePartialFrame(frame)
     assert module.partials == [frame, frame]

@@ -5,18 +5,7 @@ import logging
 import pytest
 
 from acq4.devices.NiDAQ.taskGUI import NiDAQTask
-from acq4.util import Qt
-
-
-class _FakeTaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
-    sigTaskChanged = Qt.Signal(object, object)
-
-    def getParam(self, name):
-        assert name == 'duration'
-        return 0.2
+from acq4.tests.task_gui_fakes import FakeTaskRunner, disposeDock
 
 
 class _FakeManager:
@@ -52,17 +41,25 @@ OLD_STATE = {
 
 @pytest.fixture
 def gui(qtbot):
-    runner = _FakeTaskRunner()
+    runner = FakeTaskRunner(params={'duration': 0.2})
     gui = NiDAQTask(_FakeDev(), runner)
-    qtbot.addWidget(gui)
     gui._runner = runner
     yield gui
-    gui.quit()
+    disposeDock(gui)
 
 
-def test_old_state_with_filter_keys_restores(gui, caplog):
+@pytest.mark.parametrize('key, method', [('filterMethod', 'Bessel'), ('denoiseMethod', 'Pointwise')])
+def test_old_state_requesting_filtering_raises(gui, key, method):
+    state = {**OLD_STATE, 'filterMethod': 'None', 'denoiseMethod': 'None', key: method}
+    gui.restoreState({'rate': 20000.0, 'downsample': 2, 'triggerDevice': 'No Trigger'})
+    with pytest.raises(ValueError, match=f"{key}='{method}'"):
+        gui.restoreState(state)
+    assert gui.generateTask() == {'rate': 20000.0, 'downsample': 2, 'numPts': 4000}  # nothing restored
+
+
+def test_old_state_with_unfiltered_keys_restores(gui, caplog):
     with caplog.at_level(logging.WARNING, logger='acq4'):
-        gui.restoreState(dict(OLD_STATE))
+        gui.restoreState({**OLD_STATE, 'filterMethod': 'None', 'denoiseMethod': 'None'})
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     cmd = gui.generateTask()
     assert cmd == {'rate': 50000.0, 'downsample': 5, 'numPts': 10000}
