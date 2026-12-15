@@ -329,6 +329,7 @@ class _FakeTracker:
 
 class FakeCell:
     def __init__(self):
+        self.isInitialized = False
         self.tracker_calls = []
         self.tracker_kwargs = []
         self.tracker_error = None
@@ -677,7 +678,10 @@ def test_a_tracker_is_seeded_from_the_saved_tile_stack(monkeypatch):
     ],
 )
 def test_a_stack_the_reader_refuses_leaves_the_cell_unseeded(monkeypatch, problem):
-    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: problem)
+    def refuse(prefix):
+        raise device_mod.TileStackUnusable(problem)
+
+    monkeypatch.setattr(device_mod, "load_tile_frames", refuse)
     cell = _SeedableCell()
 
     assert device_mod.seed_tracker_from_tile(cell, "camera") is problem
@@ -715,12 +719,19 @@ def test_a_cell_with_no_saved_stack_is_not_seeded(monkeypatch):
     assert cell.seeds == []
 
 
-def test_a_cell_that_already_has_a_tracker_is_not_reseeded(monkeypatch):
-    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: pytest.fail("read a stack"))
-    cell = _SeedableCell()
-    cell.isInitialized = True
-    assert device_mod.seed_tracker_from_tile(cell, "camera") is device_mod.TrackerSeed.ALREADY_INITIALIZED
-    assert cell.seeds == []
+def test_verify_cell_does_not_reseed_a_cell_that_already_has_a_tracker(ctx, monkeypatch):
+    pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
+    monkeypatch.setattr(
+        device_mod, "seed_tracker_from_tile", lambda *a, **kw: pytest.fail("seeded a tracked cell")
+    )
+    ctx.cell.isInitialized = True
+    entries = []
+    ctx.on_log_action = entries.append
+
+    verify_cell(ctx)
+
+    assert "checking the cell against the reference it already has" in entries[0].status
+    assert len(ctx.cell.tracker_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -729,7 +740,6 @@ def test_a_cell_that_already_has_a_tracker_is_not_reseeded(monkeypatch):
         ("SEEDED", "checking the cell against its survey image"),
         ("NO_STACK", "against a fresh reference (the cell records no saved survey stack)"),
         ("Z_STEP_MISMATCH", "against a fresh reference (the saved survey stack's z step is not the tracker's)"),
-        ("ALREADY_INITIALIZED", "checking the cell against the reference it already has"),
     ],
 )
 def test_verify_cell_records_which_reference_it_checked_against(ctx, monkeypatch, outcome, expected):

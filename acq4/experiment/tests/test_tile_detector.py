@@ -908,16 +908,18 @@ def test_a_tile_stack_reference_is_centred_on_the_cell(sliceDir, trackerStep):
 def test_a_stack_at_another_z_step_is_not_used(sliceDir, trackerStep, caplog):
     prefix, _ = _savedTile(sliceDir, step=2 * TRACKER_Z_STEP)
 
-    with caplog.at_level("WARNING"):
-        result = tile_detector.load_tile_frames(prefix)
+    with caplog.at_level("WARNING"), pytest.raises(tile_detector.TileStackUnusable) as unusable:
+        tile_detector.load_tile_frames(prefix)
 
-    assert result is tile_detector.TrackerSeed.Z_STEP_MISMATCH
+    assert unusable.value.reason is tile_detector.TrackerSeed.Z_STEP_MISMATCH
     assert "tile_a.ma" in caplog.text and "2e-06" in caplog.text
 
 
 def test_a_saved_stack_with_no_transform_is_not_used(sliceDir, trackerStep):
     prefix, _ = _savedTile(sliceDir, transform=False)
-    assert tile_detector.load_tile_frames(prefix) is tile_detector.TrackerSeed.NO_TRANSFORM
+    with pytest.raises(tile_detector.TileStackUnusable) as unusable:
+        tile_detector.load_tile_frames(prefix)
+    assert unusable.value.reason is tile_detector.TrackerSeed.NO_TRANSFORM
 
 
 def test_the_index_entrys_transform_is_not_a_substitute_for_the_stack_files(sliceDir, trackerStep):
@@ -928,17 +930,19 @@ def test_the_index_entrys_transform_is_not_a_substitute_for_the_stack_files(slic
         "tile_a.ma", info={"transform": tile_detector._stack_transform(_frames(3), TRACKER_Z_STEP).save_state()}
     )
 
-    assert tile_detector.load_tile_frames(prefix) is tile_detector.TrackerSeed.NO_TRANSFORM
+    with pytest.raises(tile_detector.TileStackUnusable) as unusable:
+        tile_detector.load_tile_frames(prefix)
+    assert unusable.value.reason is tile_detector.TrackerSeed.NO_TRANSFORM
 
 
 def test_a_stack_deleted_after_indexing_is_unreadable(sliceDir, trackerStep, caplog):
     prefix, _ = _savedTile(sliceDir)
     os.remove(f"{prefix}.ma")
 
-    with caplog.at_level("WARNING"):
-        result = tile_detector.load_tile_frames(prefix)
+    with caplog.at_level("WARNING"), pytest.raises(tile_detector.TileStackUnusable) as unusable:
+        tile_detector.load_tile_frames(prefix)
 
-    assert result is tile_detector.TrackerSeed.UNREADABLE
+    assert unusable.value.reason is tile_detector.TrackerSeed.UNREADABLE
     assert "tile_a.ma" in caplog.text
 
 
@@ -947,7 +951,9 @@ def test_a_truncated_stack_is_unreadable(sliceDir, trackerStep):
     with open(f"{prefix}.ma", "r+b") as f:
         f.truncate(60)
 
-    assert tile_detector.load_tile_frames(prefix) is tile_detector.TrackerSeed.UNREADABLE
+    with pytest.raises(tile_detector.TileStackUnusable) as unusable:
+        tile_detector.load_tile_frames(prefix)
+    assert unusable.value.reason is tile_detector.TrackerSeed.UNREADABLE
 
 
 # -- detections the tracker could not cut a reference for ------------------

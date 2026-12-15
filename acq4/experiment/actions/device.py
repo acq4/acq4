@@ -12,7 +12,6 @@ ctx.pipette is a PatchPipette; the underlying manipulator is ctx.pipette.pipette
 """
 from __future__ import annotations
 
-
 import numpy as np
 import pyqtgraph as pg
 
@@ -24,7 +23,7 @@ from acq4.util.model_config import segmenter_path
 from acq4.util.task import Stopped, check_stop, run_in_gui_thread, sleep
 
 from ..exceptions import OrchestrationError
-from ..tile_detector import TrackerSeed, load_tile_frames
+from ..tile_detector import TileStackUnusable, TrackerSeed, load_tile_frames
 
 logger = get_logger(__name__)
 
@@ -473,24 +472,22 @@ def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed:
 
     Returns SEEDED if a tracker was built, otherwise the reason it was not, in
     which case the cell is left with no tracker: it records no saved stack, the
-    stack is unusable, or the cell sits too close to the stack's edge to cut. A
-    cell that already has a tracker is left alone. Any other error from building
+    stack is unusable, or the cell sits too close to the stack's edge to cut. The
+    caller leaves a cell that already has a tracker alone. Any other error from building
     the tracker propagates, as it would from `initializeTracker`.
     """
     prefix = getattr(cell, "detection_prefix", None)
-    if getattr(cell, "isInitialized", False):
-        return TrackerSeed.ALREADY_INITIALIZED
     if prefix is None:
         return TrackerSeed.NO_STACK
-    frames = load_tile_frames(prefix)
-    if isinstance(frames, TrackerSeed):
-        return frames
     # Imported here, not at module scope: acq4_automation lives in an internal
     # repository (see verify_cell).
     from acq4_automation.feature_tracking import ReferenceOutOfBounds
 
     try:
+        frames = load_tile_frames(prefix)
         cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
+    except TileStackUnusable as exc:
+        return exc.reason
     except ReferenceOutOfBounds:
         logger.warning(
             "Could not cut a tracker reference for %r from the survey stack %r",
@@ -541,7 +538,6 @@ def verify_cell(ctx) -> None:
 
         # Initialize (or re-check) the tracker reference used to follow the cell
         # during patching.
-        action_entry.set_status("checking the cell against its tracker reference")
         try:
             area = getattr(ctx.cell, "area", None)
             tracker_kwargs = dict(
@@ -550,11 +546,14 @@ def verify_cell(ctx) -> None:
                 segmenter=segmenter_path(),
                 **({} if area is None else {"cell_area_m2": area}),
             )
-            seeded = seed_tracker_from_tile(ctx.cell, imager, **tracker_kwargs)
+            if ctx.cell.isInitialized:
+                reference = "the reference it already has"
+            else:
+                reference = seed_tracker_from_tile(ctx.cell, imager, **tracker_kwargs).value
             # What the check below runs against, so the action log tells a cell
             # checked against its survey image from one checked against a reference
             # acquired just now (and why that one was not seeded).
-            action_entry.set_status(f"checking the cell against {seeded.value}")
+            action_entry.set_status(f"checking the cell against {reference}")
             ctx.cell.initializeTracker(imager, **tracker_kwargs)
         except CellTrackingLost as exc:
             # The tracker could not re-find this cell against its own reference

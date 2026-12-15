@@ -53,7 +53,8 @@ def make_tile_detector(
     """Build the detector seam `Slice.makeCellProducer()` needs.
 
     The callable returns the tile's `Detection`s (as `TileDetections`, which
-    carries the tile's record header); it builds no cells and seeds no trackers (seeding is `verify_cell`'s).
+    carries the tile's record header); it builds no cells and seeds no trackers
+    (seeding is `verify_cell`'s).
 
     `camera`, `scope` and `pipette` must be resolved on the GUI thread and passed
     in; the returned callable runs on the orchestrator's worker thread, where
@@ -293,7 +294,6 @@ class TrackerSeed(Enum):
     action log after "checking the cell against"; it is the only place they live."""
 
     SEEDED = "its survey image"
-    ALREADY_INITIALIZED = "the reference it already has"
     NO_STACK = "a fresh reference (the cell records no saved survey stack)"
     UNREADABLE = "a fresh reference (the saved survey stack could not be read)"
     NO_TRANSFORM = "a fresh reference (the saved survey stack records no transform)"
@@ -301,10 +301,19 @@ class TrackerSeed(Enum):
     EDGE = "a fresh reference (the cell is too close to the survey stack's edge)"
 
 
-def load_tile_frames(prefix) -> list | TrackerSeed:
-    """The tile stack saved under `prefix` as one Frame per plane, or the
-    `TrackerSeed` (UNREADABLE, NO_TRANSFORM or Z_STEP_MISMATCH) that keeps the
-    stack from being a tracker reference.
+class TileStackUnusable(Exception):
+    """A saved tile stack cannot be a tracker reference; `reason` is the
+    `TrackerSeed` (UNREADABLE, NO_TRANSFORM or Z_STEP_MISMATCH) saying why."""
+
+    def __init__(self, reason: TrackerSeed):
+        super().__init__(reason.name)
+        self.reason = reason
+
+
+def load_tile_frames(prefix) -> list:
+    """The tile stack saved under `prefix` as one Frame per plane.
+
+    Raises TileStackUnusable when the stack cannot be a tracker reference.
 
     The transform is the one saved in the stack file, which is what the detector
     mapped its detections through.
@@ -318,12 +327,12 @@ def load_tile_frames(prefix) -> list | TrackerSeed:
         stack = getFileHandle(name).read()
         state = stack.infoCopy()[-1].get("transform")
         data = stack.asarray()
-    except OSError:
+    except OSError as exc:
         logger.warning("Could not read the survey stack %r", name, exc_info=True)
-        return TrackerSeed.UNREADABLE
+        raise TileStackUnusable(TrackerSeed.UNREADABLE) from exc
     if state is None:
         logger.warning("The survey stack %r records no transform", name)
-        return TrackerSeed.NO_TRANSFORM
+        raise TileStackUnusable(TrackerSeed.NO_TRANSFORM)
     transform = load_transform(state).as_affine()
     frames = _plane_frames(transform, data)
     if not CameraCellTracker.has_seedable_z_step(frames):
@@ -333,7 +342,7 @@ def load_tile_frames(prefix) -> list | TrackerSeed:
             name,
             np.linalg.norm(transform.matrix[:, 2]),
         )
-        return TrackerSeed.Z_STEP_MISMATCH
+        raise TileStackUnusable(TrackerSeed.Z_STEP_MISMATCH)
     return frames
 
 
