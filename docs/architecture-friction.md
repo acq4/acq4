@@ -61,3 +61,11 @@ interpose something mid-cell, that something has to be injected onto
   contract between two modules that exists only as prose in `CellProducer`'s
   docstring, so nothing checks that a detector supplies it or that a cell can
   accept it.
+- [2026-12-15] (seed-whole-tile-stack) Seeding a survey cell's tracker from its
+  tile stack (#697) reads the whole stack from disk for every cell, and the
+  tracker's cut copies it again, because `CameraCellTracker.initialize_from_stack`
+  only accepts a list of whole-plane Frames. A cut of 40×40×20 µm costs about
+  three times the stack in transient memory, once per cell, even when several
+  cells share a tile. Fine at mini-rig sizes. The fix would be a seeding API
+  that takes a memory-mapped stack plus a transform and slices the search box
+  itself.
