@@ -1,14 +1,18 @@
-"""DaqChannelAccumulator and NiDAQ.Task.getData against a frozen copy of the original getData pipeline."""
-import itertools
+"""DaqChannelAccumulator and NiDAQ.Task.getData: settled values, and the values and info of results."""
+
 import types
 from collections import OrderedDict
 
 import numpy as np
 import pytest
 
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    assertSameChannelResult,
+    channelInfo,
+    downsampled,
+)
 from acq4.devices.NiDAQ.accumulator import DaqChannelAccumulator, checkCommand
 from acq4.devices.NiDAQ.nidaq import Task as NiDAQTask
-from acq4.devices.NiDAQ.tests.legacy_getdata import legacyGetData
 
 RATE = 20000.0
 START = 12.5
@@ -31,6 +35,9 @@ class _FakeSuperTask:
     def absChanName(self, chan):
         return chan
 
+    def addChannel(self, chan, typ, mode=None, **kwargs):
+        assert (chan, typ) == (CHAN, self.typ)
+
     def rawChannelData(self, chan):
         return self.raw[:, self.index]
 
@@ -41,30 +48,25 @@ class _FakeSuperTask:
         }
 
 
-class _RecordingLogger:
-    def __init__(self):
-        self.messages = []
-
-    def exception(self, msg, *args, **kwargs):
-        self.messages.append(msg)
-
-    warning = info = error = exception
-
-
 class _FakeParent:
     tasks = {}
 
-    def __init__(self):
-        self.partialResultErrors = []
-
 
 def makeTask(cmd, typ, data, nChans=4):
+    """A NiDAQ.Task over a fake SuperTask whose one channel CHAN, of type *typ*, holds *data*."""
     st = _FakeSuperTask(typ, data, nChans)
-    dev = types.SimpleNamespace(n=types.SimpleNamespace(createSuperTask=lambda: st), logger=_RecordingLogger(),
-                                config={})
+    dev = types.SimpleNamespace(
+        n=types.SimpleNamespace(createSuperTask=lambda: st),
+        config={},
+        _defaultAIRange=[-10, 10],
+        _defaultAORange=[-10, 10],
+    )
     parent = _FakeParent()
     task = NiDAQTask(dev, cmd, parent)
     task._testParent = parent  # DeviceTask keeps only a weakref
+    task.addChannel(CHAN, typ)
+    if typ in ('ao', 'do'):
+        task._accumulators[CHAN].setOutputWaveform(data)  # as configure() does
     return task
 
 
@@ -74,15 +76,27 @@ NO_FILTER = {
     'absent': {},
     'None': {'filterMethod': 'None', 'denoiseMethod': 'None'},  # as old saved protocols store it
 }
-DOWNSAMPLE = [1, 2, 3, 10]
 TYPES = ['ai', 'di', 'ao', 'do']
-NPTS = [0, 1, 5, 50, 99, 100, 101, 1000, 10007]
 
-GRID = list(itertools.product(NO_FILTER, DOWNSAMPLE, TYPES, NPTS))
+# (nPts, downsample, analog result, digital result) for the analog signal 1, 2, ..., nPts and the
+# digital signal 2**31 + (0, 1, ..., nPts - 1), given here as offsets from 2**31
+VALUES = [
+    (0, 1, [], []),
+    (0, 2, [], []),
+    (1, 1, [1.0], [0]),
+    (1, 2, [], [0]),
+    (4, 2, [1.5, 3.5], [0, 2]),
+    (5, 1, [1.0, 2.0, 3.0, 4.0, 5.0], [0, 1, 2, 3, 4]),
+    (5, 2, [1.5, 3.5], [0, 2, 4]),
+    (5, 3, [2.0], [0, 3]),
+    (5, 10, [], [0]),
+    (11, 3, [2.0, 5.0, 8.0], [0, 3, 6, 9]),
+    (10007, 10, np.arange(1000) * 10 + 5.5, np.arange(0, 10007, 10)),
+]
 
 
-def gridId(p):
-    return '-'.join(str(x) for x in p)
+def valuesId(p):
+    return f"n{p[0]}-ds{p[1]}"
 
 
 def makeCmd(ds, nPts, extra=None):
@@ -100,15 +114,6 @@ def makeSignal(typ, n, seed=None):
     return rng.integers(0, 2 ** 32, n, dtype=np.uint32) * rng.integers(0, 2, n, dtype=np.uint32)
 
 
-def assertSameResult(new, old):
-    assert set(new) == {'data', 'info'}
-    assert new['data'].dtype == old['data'].dtype
-    assert new['data'].shape == old['data'].shape
-    assert np.array_equal(new['data'], old['data'])
-    assert list(new['info'].items()) == list(old['info'].items())
-    assert type(new['info']) is type(old['info'])
-
-
 def schedules(nPts, ds, rng):
     """Chunk-end sample counts to feed update(): per sample, ds-unaligned, ds-aligned, large, irregular, none."""
     out = {'none': []}
@@ -124,21 +129,29 @@ def schedules(nPts, ds, rng):
 
 # ---- tests ----
 
-@pytest.mark.parametrize("params", GRID, ids=gridId)
-def test_getData_matches_original(params):
-    filt, ds, typ, nPts = params
+
+@pytest.mark.parametrize("values", VALUES, ids=valuesId)
+@pytest.mark.parametrize("typ", TYPES)
+@pytest.mark.parametrize("filt", list(NO_FILTER))
+def test_getData_values_and_info(filt, typ, values):
+    nPts, ds, analog, digital = values
     cmd = makeCmd(ds, nPts, NO_FILTER[filt])
-    data = makeSignal(typ, nPts)
-    expected = legacyGetData(makeTask(cmd, typ, data), CHAN)
+    if typ in ('ai', 'ao'):
+        data = np.arange(1.0, nPts + 1)
+        expectedData = np.array(analog, dtype=np.float64)
+    else:
+        data = np.arange(nPts, dtype=np.uint32) + np.uint32(2**31)
+        expectedData = np.array(digital, dtype=np.uint32) + np.uint32(2**31)
+    expected = {'data': expectedData, 'info': channelInfo(typ, len(expectedData), RATE, START, ds)}
 
     task = makeTask(cmd, typ, data)
     result = task.getData(CHAN)
-    assertSameResult(result, expected)
-    acc = task.channelAccumulator(CHAN)
-    assert acc.nSettled == acc.numOutput == len(expected['data'])
+    assertSameChannelResult(result, expected)
+    acc = task._accumulators[CHAN]
+    assert acc.nSettled == acc.numOutput == len(expectedData)
 
     again = task.getData(CHAN)  # repeat calls give the same result
-    assertSameResult(again, expected)
+    assertSameChannelResult(again, expected)
 
 
 @pytest.mark.parametrize("nChans", [1, 4], ids=['contiguous', 'strided'])
@@ -146,16 +159,17 @@ def test_getData_matches_original(params):
 @pytest.mark.parametrize("ds", [1, 2, 3, 8, 10, 37])
 @pytest.mark.parametrize("typ", ['ai', 'di'])
 def test_settled_values_are_final(typ, ds, seed, nChans):
-    """For every chunk schedule: values never change once settled, and equal the original getData exactly."""
+    """For every chunk schedule: values never change once settled, and equal the downsampled signal exactly."""
     rng = np.random.default_rng(seed)
     nPts = int(rng.integers(0, 3000)) if seed else 1234
     data = makeSignal(typ, nPts, seed=seed)
     cmd = makeCmd(ds, nPts)
-    expected = legacyGetData(makeTask(cmd, typ, data, nChans), CHAN)
+    expectedData = downsampled(typ, data, ds)
+    expected = {'data': expectedData, 'info': channelInfo(typ, len(expectedData), RATE, START, ds)}
 
     for name, ends in schedules(nPts, ds, rng).items():
         task = makeTask(cmd, typ, data, nChans)
-        acc = task.channelAccumulator(CHAN)
+        acc = task._accumulators[CHAN]
         raw = task.st.rawChannelData(CHAN)
         published = []  # (start, values) of each newly settled run, copied as published
         prefixes = []
@@ -169,7 +183,7 @@ def test_settled_values_are_final(typ, ds, seed, nChans):
             assert acc.nSettled == acc.numOutput
 
         result = task.getData(CHAN)
-        assertSameResult(result, expected)
+        assertSameChannelResult(result, expected)
         final = result['data']
         for start, values in published:
             assert np.array_equal(final[start:start + len(values)], values), name
@@ -190,17 +204,17 @@ def test_filter_commands_raise(cmd):
     with pytest.raises(ValueError, match="filtering was removed"):
         checkCommand(cmd)
     with pytest.raises(ValueError, match="filtering was removed"):
-        DaqChannelAccumulator(CHAN, 'ai', cmd)
-    with pytest.raises(ValueError, match="filtering was removed"):
         makeTask(cmd, 'ai', makeSignal('ai', 1000))
 
 
 def test_non_integer_downsampling_raises():
     cmd = {'rate': RATE, 'numPts': 1000, 'downsample': 2.5}
     with pytest.raises(ValueError, match="whole number"):
-        DaqChannelAccumulator(CHAN, 'ai', cmd)
+        checkCommand(cmd)
+    with pytest.raises(ValueError, match="whole number"):
+        makeTask(cmd, 'ai', makeSignal('ai', 1000))
     acc = DaqChannelAccumulator(CHAN, 'ai', {**cmd, 'downsample': 4.0})
-    assert acc.numOutput == 250 and acc.settleDepth == 3
+    assert acc.numOutput == 250 and acc.settleSpec.delay == 3 / RATE
 
 
 def test_settle_specs():
@@ -213,38 +227,50 @@ def test_settle_specs():
     assert spec(downsample=10).delay == 9 / RATE  # a mean bin needs all of its inputs
     assert spec(downsample=10).reason == "10x mean downsampling"
     assert spec('di', downsample=10).delay == 0  # subsampling
-    assert spec('ao', downsample=10).delay == 0 and spec('ao').reason == "output waveform"
-    assert spec('do', downsample=10).delay == 0
-    assert all(spec(t, downsample=d).updates for t in ('ai', 'di', 'ao', 'do') for d in (1, 3))
+    assert all(
+        spec(t, downsample=d) is None for t in ('ao', 'do') for d in (1, 10)
+    )  # settled up front
+    assert all(spec(t, downsample=d).updates for t in ('ai', 'di') for d in (1, 3))
 
 
-@pytest.mark.parametrize("typ, ds", [('ao', 1), ('ao', 3), ('do', 1), ('do', 4)])
-def test_output_waveform_settles_up_front(typ, ds):
+@pytest.mark.parametrize(
+    "typ, ds, expected",
+    [
+        ('ao', 1, np.arange(1.0, 1002) ** 2),
+        (
+            'ao',
+            3,
+            (27 * np.arange(333.0) ** 2 + 36 * np.arange(333.0) + 14) / 3,
+        ),  # means of (1, 4, 9), (16, 25, 36), ... (nonlinear, so mean != median); 1000², 1001² dropped
+        ('do', 1, np.arange(1001, dtype=np.uint32)),
+        ('do', 4, np.arange(0, 1001, 4, dtype=np.uint32)),
+    ],
+)
+def test_output_waveform_settles_up_front(typ, ds, expected):
     nPts = 1001
     cmd = makeCmd(ds, nPts)
-    wave = makeSignal(typ, nPts)
+    wave = np.arange(1.0, nPts + 1) ** 2 if typ == 'ao' else np.arange(nPts, dtype=np.uint32)
     acc = DaqChannelAccumulator('/Dev1/ao0', typ, cmd)
     acc.setOutputWaveform(wave)
     assert acc.nSettled == acc.numOutput
     settled = acc.output.copy()
 
     task = makeTask(cmd, typ, wave)
-    expected = legacyGetData(makeTask(cmd, typ, wave), CHAN)['data']
     assert np.array_equal(settled, expected) and settled.dtype == expected.dtype
     acc.update(task.st.rawChannelData(CHAN), nPts)  # no-op for outputs
     assert np.array_equal(acc.output, settled)
 
 
-def test_output_waveform_changed_after_settling_raises():
-    nPts = 100
-    cmd = makeCmd(1, nPts)
-    wave = makeSignal('ao', nPts)
-    task = makeTask(cmd, 'ao', wave)
-    acc = task.channelAccumulator(CHAN)
-    acc.setOutputWaveform(wave + 1)
-    with pytest.raises(RuntimeError, match="changed after"):
-        task.getData(CHAN)
-    assert task.dev.logger.messages
+@pytest.mark.parametrize("typ", ['ai', 'di'])
+def test_input_without_downsampling_settles_into_the_raw_buffer(typ):
+    """Without downsampling, settled values are the raw buffer itself, not a copy of it."""
+    nPts = 1000
+    task = makeTask(makeCmd(1, nPts), typ, makeSignal(typ, nPts))
+    acc = task._accumulators[CHAN]
+    raw = task.st.rawChannelData(CHAN)
+    acc.update(raw, 300)
+    assert np.shares_memory(task.settledData(CHAN), raw) and len(task.settledData(CHAN)) == 300
+    assert np.shares_memory(task.getData(CHAN)['data'], raw)
 
 
 def test_wrong_raw_length_raises():

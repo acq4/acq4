@@ -1,47 +1,29 @@
 """Live curves in the DAQGeneric task dock, driven by hand-built partial results."""
 
 import numpy as np
+import pyqtgraph as pg
 import pytest
 
 from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
-from acq4.util import Qt
-from acq4.util.partial_results import TaskResultArray
+from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, disposeDock, dockResult
+from acq4.util.live_curve import LIVE_PEN
 
 N = 1000
 RATE = 10e3
 
 
-class _FakeTaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
+class _Run:
+    """One run's result buffer, wrapped as partial results (settled counts) and as the final result."""
 
-    def getDevice(self, name):
-        return None
+    def __init__(self, channels, seed=0):
+        self.channels = list(channels)
+        self.data = np.random.default_rng(seed).normal(size=(len(channels), N))
 
+    def partial(self, **settled):
+        return dockResult(self.data, self.channels, RATE, settled)
 
-class _FakeDev:
-    def __init__(self, config):
-        self._DGConfig = config
-
-    def name(self):
-        return 'FakeDAQGeneric'
-
-    def getDAQName(self, ch):
-        return 'DAQ'
-
-
-def _makeResult(channels, seed=0):
-    rng = np.random.default_rng(seed)
-    data = rng.normal(size=(len(channels), N))
-    info = [
-        {'name': 'Channel', 'cols': [{'name': ch, 'units': 'V'} for ch in channels]},
-        {'name': 'Time', 'units': 's', 'values': np.arange(N) / RATE},
-        {'DAQ': {}},
-    ]
-    result = TaskResultArray(data, info=info)
-    result._initSettlement(channels)
-    return result
+    def final(self):
+        return dockResult(self.data, self.channels, RATE, complete=True)
 
 
 def _curves(chGui):
@@ -50,141 +32,124 @@ def _curves(chGui):
 
 @pytest.fixture
 def dock(qtbot):
-    runner = _FakeTaskRunner()
-    dev = _FakeDev({'In0': {'type': 'ai', 'units': 'V'}, 'In1': {'type': 'ai', 'units': 'V'}})
+    runner = FakeTaskRunner()
+    dev = FakeDaqDevice(
+        'FakeDAQGeneric', {'In0': {'type': 'ai', 'units': 'V'}, 'In1': {'type': 'ai', 'units': 'V'}}
+    )
     gui = DAQGenericTaskGui(dev, runner)
-    qtbot.addWidget(gui)
     gui._runner = runner  # keep alive; the channels hold weak references
     yield gui
-    gui.quit()
+    disposeDock(gui)
 
 
-def _waitPainted(qtbot, gui):
-    qtbot.waitUntil(lambda: not gui._partialRepaint.isPending(), timeout=1000)
-
-
-def test_live_curve_shows_settled_prefix(qtbot, dock):
-    result = _makeResult(['In0', 'In1'])
-    result._setSettled('In0', 100)
-    result._setSettled('In1', 40)
+def test_live_curve_shows_settled_prefix(dock):
+    result = _Run(['In0', 'In1']).partial(In0=100, In1=40)
     dock.handlePartialResult(result, {})
-    _waitPainted(qtbot, dock)
 
     for ch, n in [('In0', 100), ('In1', 40)]:
         chGui = dock.channels[ch]
-        assert _curves(chGui) == [chGui.liveCurve]
-        x, y = chGui.liveCurve.getOriginalDataset()
+        assert _curves(chGui) == [chGui.liveCurve.curve]
+        x, y = chGui.liveCurve.curve.getOriginalDataset()
         np.testing.assert_array_equal(x, result.xvals('Time')[:n])
         np.testing.assert_array_equal(y, result[ch].view(np.ndarray)[:n])
+        assert pg.mkPen(chGui.liveCurve.curve.opts['pen']) == LIVE_PEN
 
 
-def test_settlement_read_at_paint_time(qtbot, dock):
-    result = _makeResult(['In0', 'In1'])
-    result._setSettled('In0', 100)
-    dock.handlePartialResult(result, {})
-    result._setSettled('In0', 300)  # advances before the coalesced repaint runs
-    _waitPainted(qtbot, dock)
-    x, y = dock.channels['In0'].liveCurve.getOriginalDataset()
-    assert len(y) == 300
-
-
-def test_live_curve_updates_in_place_then_final_replaces_it(qtbot, dock):
-    result = _makeResult(['In0', 'In1'])
+def test_live_curve_updates_in_place_then_final_replaces_it(dock):
+    run = _Run(['In0', 'In1'])
     chGui = dock.channels['In0']
     for n in (100, 500, 900):
-        result._setSettled('In0', n)
-        dock.handlePartialResult(result, {})
-        _waitPainted(qtbot, dock)
-        assert _curves(chGui) == [chGui.liveCurve]
-        assert len(chGui.liveCurve.getOriginalDataset()[1]) == n
-    assert chGui.liveCurve.opts['autoDownsample'] is True
-    assert chGui.liveCurve.opts['downsampleMethod'] == 'peak'
-    assert chGui.liveCurve.opts['clipToView'] is True
+        dock.handlePartialResult(run.partial(In0=n), {})
+        assert _curves(chGui) == [chGui.liveCurve.curve]
+        assert len(chGui.liveCurve.curve.getOriginalDataset()[1]) == n
+    assert chGui.liveCurve.curve.opts['autoDownsample'] is True
+    assert chGui.liveCurve.curve.opts['downsampleMethod'] == 'peak'
+    assert chGui.liveCurve.curve.opts['clipToView'] is True
 
-    result._setSettled('In0', N)
-    result._setComplete()
-    dock.handleResult(result, {})
-    assert chGui.liveCurve is None
+    final = run.final()
+    dock.handleResult(final, {})
+    assert chGui.liveCurve.curve is None
     curves = _curves(chGui)
     assert len(curves) == 1
-    np.testing.assert_array_equal(curves[0].getOriginalDataset()[1], result['In0'].view(np.ndarray))
+    np.testing.assert_array_equal(curves[0].getOriginalDataset()[1], final['In0'].view(np.ndarray))
 
 
-def test_final_cancels_pending_partial_repaint(qtbot, dock):
-    result = _makeResult(['In0', 'In1'])
-    result._setSettled('In0', 100)
-    dock.handlePartialResult(result, {})
-    assert dock._partialRepaint.isPending()
-    dock.handleResult(result, {})
-    assert not dock._partialRepaint.isPending()
-    qtbot.wait(150)
+def test_none_final_removes_every_live_curve(dock):
+    dock.handlePartialResult(_Run(['In0', 'In1']).partial(In0=100, In1=50), {})
+    dock.handleResult(None, {})
+    for ch in ('In0', 'In1'):
+        assert dock.channels[ch].liveCurve.curve is None
+        assert _curves(dock.channels[ch]) == []
+
+
+def test_final_without_a_channel_removes_its_live_curve(dock):
+    dock.handlePartialResult(_Run(['In0', 'In1']).partial(In1=50), {})
+    dock.handleResult(_Run(['In0']).final(), {})
+    assert dock.channels['In1'].liveCurve.curve is None
+    assert _curves(dock.channels['In1']) == []
+
+
+def test_run_that_ended_without_a_result_leaves_no_live_curve_in_the_next(dock):
+    dock.handlePartialResult(
+        _Run(['In0', 'In1']).partial(In0=800, In1=800), {}
+    )  # then the run is stopped
+    dock.taskStarted({})
+    for ch in ('In0', 'In1'):
+        assert dock.channels[ch].liveCurve.curve is None
+        assert _curves(dock.channels[ch]) == []
+
+    dock.handlePartialResult(_Run(['In0', 'In1'], seed=1).partial(In0=100), {})
     chGui = dock.channels['In0']
-    assert chGui.liveCurve is None
-    assert len(_curves(chGui)) == 1
+    assert _curves(chGui) == [chGui.liveCurve.curve]
+    assert len(chGui.liveCurve.curve.getOriginalDataset()[1]) == 100
 
 
-def test_sequence_overlays(qtbot, dock):
+def test_live_curve_spans_the_whole_record_then_final_autoranges(dock):
+    vb = dock.channels['In0'].plot.getViewBox()
+    run = _Run(['In0', 'In1'])
+    for n in (100, 500):
+        dock.handlePartialResult(run.partial(In0=n), {})
+        (x0, x1), _ = vb.viewRange()
+        assert x0 <= 0 and x1 >= (N - 1) / RATE
+        assert x1 < 1.5 * N / RATE
+
+    dock.handleResult(run.final(), {})
+    assert vb.autoRangeEnabled()[0]
+
+
+def test_sequence_overlays(dock):
     chGui = dock.channels['In0']
-    old = _makeResult(['In0', 'In1'], seed=1)
-    dock.handleResult(old, {})
+    dock.handleResult(_Run(['In0', 'In1'], seed=1).final(), {})
     assert len(_curves(chGui)) == 1
 
     dock.taskSequenceStarted()
-    for run in range(2):
-        result = _makeResult(['In0', 'In1'], seed=10 + run)
-        result._setSettled('In0', 200)
-        dock.handlePartialResult(result, {})
-        _waitPainted(qtbot, dock)
+    for i in range(2):
+        run = _Run(['In0', 'In1'], seed=10 + i)
+        dock.taskStarted({})
+        dock.handlePartialResult(run.partial(In0=200), {})
         # first partial of the sequence cleared the earlier plot; later runs overlay
-        assert len(_curves(chGui)) == run + 1
-        assert chGui.liveCurve in _curves(chGui)
-        dock.handleResult(result, {})
-        assert len(_curves(chGui)) == run + 1
-        assert chGui.liveCurve is None
+        assert len(_curves(chGui)) == i + 1
+        assert chGui.liveCurve.curve in _curves(chGui)
+        dock.handleResult(run.final(), {})
+        assert len(_curves(chGui)) == i + 1
+        assert chGui.liveCurve.curve is None
 
     dock.taskSequenceStarted()
-    result = _makeResult(['In0', 'In1'], seed=20)
-    result._setSettled('In0', 200)
-    dock.handlePartialResult(result, {})
-    _waitPainted(qtbot, dock)
-    assert _curves(chGui) == [chGui.liveCurve]
+    dock.taskStarted({})
+    dock.handlePartialResult(_Run(['In0', 'In1'], seed=20).partial(In0=200), {})
+    assert _curves(chGui) == [chGui.liveCurve.curve]
 
 
-def test_display_check_off_skips_live_curve(qtbot, dock):
+def test_display_check_off_skips_live_curve(dock):
     chGui = dock.channels['In0']
     chGui.ui.displayCheck.setChecked(False)
-    result = _makeResult(['In0', 'In1'])
-    result._setSettled('In0', 100)
-    dock.handlePartialResult(result, {})
-    _waitPainted(qtbot, dock)
-    assert chGui.liveCurve is None
+    dock.handlePartialResult(_Run(['In0', 'In1']).partial(In0=100), {})
+    assert chGui.liveCurve.curve is None
     assert _curves(chGui) == []
-    assert dock.channels['In1'].liveCurve is not None
+    assert dock.channels['In1'].liveCurve.curve is not None
 
 
-def test_channel_missing_from_result_is_skipped(qtbot, dock):
-    result = _makeResult(['In0'])
-    result._setSettled('In0', 100)
-    dock.handlePartialResult(result, {})
-    _waitPainted(qtbot, dock)
-    assert dock.channels['In0'].liveCurve is not None
-    assert dock.channels['In1'].liveCurve is None
-
-
-def test_many_partials_bounded_repaints(qtbot, dock, monkeypatch):
-    chGui = dock.channels['In0']
-    paints = []
-    original = type(chGui).handlePartialResult
-
-    def counting(self, result, nSettled, params):
-        paints.append(nSettled)
-        return original(self, result, nSettled, params)
-
-    monkeypatch.setattr(type(chGui), 'handlePartialResult', counting)
-    result = _makeResult(['In0'])
-    for n in range(1, 201):
-        result._setSettled('In0', n)
-        dock.handlePartialResult(result, {})
-    _waitPainted(qtbot, dock)
-    qtbot.wait(100)
-    assert paints == [200]
+def test_channel_missing_from_result_is_skipped(dock):
+    dock.handlePartialResult(_Run(['In0']).partial(In0=100), {})
+    assert dock.channels['In0'].liveCurve.curve is not None
+    assert dock.channels['In1'].liveCurve.curve is None

@@ -2,10 +2,7 @@ import functools
 import logging
 import time
 
-import numpy as np
-from MetaArray import MetaArray, axis
-
-from acq4.devices.DAQGeneric.resultAccumulator import ResultAccumulator, ResultColumn
+from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.PatchClamp import PatchClamp
 from pyqtgraph import multiprocess
 from .taskGUI import MultiClampTaskGui
@@ -454,7 +451,7 @@ class MultiClampTask(DeviceTask):
 
         self.usedChannels = None
         self.daqTasks = {}
-        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo, dev.logger)
+        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo)
 
         ## Sanity checks and default values for command:
         
@@ -468,7 +465,7 @@ class MultiClampTask(DeviceTask):
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
-        return ([], [self.dev.getDAQName("primary")])
+        return ([], list(dict.fromkeys(self.dev.getDAQName(ch) for ch in self.getUsedChannels())))
 
     def configure(self):
         """Sets the state of a remote multiclamp to prepare for a program run."""
@@ -553,7 +550,6 @@ class MultiClampTask(DeviceTask):
             if chConf['device'] == daqTask.devName():
                 if ch == 'command':
                     daqTask.addChannel(chConf['channel'], chConf['type'])
-                    self._resultAcc.track(daqTask, chConf['channel'])
                     scale = self.state['extCmdScale']
                     #scale = self.dev.config['cmdScale'][self.cmd['mode']]
                     if scale == 0.:
@@ -563,7 +559,6 @@ class MultiClampTask(DeviceTask):
                 else:
                     mode = chConf.get('mode', None)
                     daqTask.addChannel(chConf['channel'], chConf['type'], mode)
-                    self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask
         
     def start(self):
@@ -577,17 +572,18 @@ class MultiClampTask(DeviceTask):
     def getResult(self):
         """Return the recorded channels as a TaskResultArray.
 
-        Returns the object partialResult() returned, completed; repeated calls return it again.
+        Each call returns a new TaskResultArray over the run's result buffer.
         """
         return self._resultAcc.getResult()
 
     def partialResult(self):
+        """Return the recorded channels settled so far as a TaskResultArray."""
         return self._resultAcc.partialResult()
 
     def settleSpecs(self):
         return self._resultAcc.settleSpecs()
 
-    def _resultColumns(self, final):
+    def _resultColumns(self):
         """Return a ResultColumn per used channel, in result order."""
         columns = []
         for ch in self.getUsedChannels():
@@ -609,29 +605,20 @@ class MultiClampTask(DeviceTask):
             ))
         return columns
 
-    def _resultInfo(self, result):
-        """Return the result's MetaArray info, given ResultAccumulator's per-channel *result* dict."""
-        daqState = {ch: result[ch]['info'] for ch in result}
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
+        daqState = dict(infos)
         ## record command holding value
         if 'command' not in daqState:
             daqState['command'] = {}
         daqState['command']['holding'] = self.holdingVal
 
-        ## time values come from the last channel
-        last = result[list(result.keys())[-1]]['info']
-        nPts = last['numPts']
-        rate = last['rate']
-        timeVals = np.linspace(0, float(nPts-1) / float(rate), nPts)
-        cols = [(ch, result[ch]['units']) for ch in result]
-
-        info = [axis(name='Channel', cols=cols), axis(name='Time', units='s', values=timeVals)] + [{'ClampState': self.state, 'DAQ': daqState}]
-
+        info = {'ClampState': self.state, 'DAQ': daqState}
         taskInfo = self.cmd.copy()
         if 'command' in taskInfo:
             del taskInfo['command']
-        info[-1]['Protocol'] = taskInfo
-        info[-1]['startTime'] = result[list(result.keys())[0]]['info']['startTime']
-
+        info['Protocol'] = taskInfo
+        info['startTime'] = next(iter(infos.values()))['startTime']
         return info
     
     def stop(self, abort=False):

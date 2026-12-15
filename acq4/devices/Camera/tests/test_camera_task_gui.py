@@ -1,33 +1,28 @@
 """Live image in the camera task dock, driven by hand-built partial results."""
-import warnings
 
 import numpy as np
 import pytest
 
 from acq4.devices.Camera.Camera import CameraTaskResult
 from acq4.devices.Camera.taskGUI import CameraTaskGui
-from acq4.devices.Camera.tests.camera_fakes import NORMAL, NPTS, FakeFuture, SyntheticDaq, makeFrames, makeTask
-from acq4.util import Qt
+from acq4.devices.Camera.tests.camera_fakes import (
+    NORMAL,
+    NPTS,
+    FakeFuture,
+    SyntheticDaq,
+    makeFrames,
+    makeTask,
+)
+from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, disposeDock
 
 
-class _FakeTaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
-    sigTaskPaused = Qt.Signal()
-
-    def getDevice(self, name):
-        return None
-
-
-class _FakeCameraDev:
-    _DGConfig = {'exposure': {'type': 'ai', 'units': 'V', 'device': 'DAQ', 'channel': '/Dev1/ai0'}}
-
-    def name(self):
-        return 'FakeCam'
-
-    def getDAQName(self, ch):
-        return 'DAQ'
+class _FakeCameraDev(FakeDaqDevice):
+    def __init__(self):
+        FakeDaqDevice.__init__(
+            self,
+            'FakeCam',
+            {'exposure': {'type': 'ai', 'units': 'V', 'device': 'DAQ', 'channel': '/Dev1/ai0'}},
+        )
 
     def listParams(self, params):
         return {'triggerMode': (['Normal', 'TriggerStart'], True, True, [])}
@@ -35,13 +30,12 @@ class _FakeCameraDev:
 
 @pytest.fixture
 def dock(qtbot):
-    runner = _FakeTaskRunner()
+    runner = FakeTaskRunner()
     gui = CameraTaskGui(_FakeCameraDev(), runner)
-    qtbot.addWidget(gui)
     gui._runner = runner  # keep alive; the channels hold weak references
     gui.ui.displayCheck.setChecked(True)
     yield gui
-    gui.quit()
+    disposeDock(gui)
 
 
 def _partial(nFrames, nSettledSamples=NPTS // 2):
@@ -52,41 +46,46 @@ def _partial(nFrames, nSettledSamples=NPTS // 2):
     return task, task.partialResult()
 
 
-def _waitPainted(qtbot, gui):
-    qtbot.waitUntil(
-        lambda: not gui._liveImageRepaint.isPending() and not gui._partialRepaint.isPending(), timeout=1000
-    )
-
-
-def test_live_image_is_the_newest_settled_frame(qtbot, dock):
+def test_live_image_is_the_newest_settled_frame(dock):
     task, res = _partial(3)
     dock.handlePartialResult(res, {})
-    _waitPainted(qtbot, dock)
     np.testing.assert_array_equal(dock.ui.imageView.image, res.frames()[-1].data())
 
     # DAQ channels get their live curves from the DAQ part of the result
     chGui = dock.channels['exposure']
-    x, y = chGui.liveCurve.getOriginalDataset()
+    x, y = chGui.liveCurve.curve.getOriginalDataset()
     assert len(x) == NPTS // 2
 
     task._future.arrive(makeFrames(5)[3:])
-    dock.handlePartialResult(task.partialResult(), {})
-    _waitPainted(qtbot, dock)
-    np.testing.assert_array_equal(dock.ui.imageView.image, res.frames()[4].data())
+    newer = task.partialResult()
+    dock.handlePartialResult(newer, {})
+    np.testing.assert_array_equal(dock.ui.imageView.image, newer.frames()[4].data())
 
 
-def test_no_live_image_when_display_is_off(qtbot, dock):
+def test_no_live_image_when_display_is_off(dock):
     dock.ui.displayCheck.setChecked(False)
     _, res = _partial(3)
     dock.handlePartialResult(res, {})
-    _waitPainted(qtbot, dock)
     assert dock.ui.imageView.image is None
 
 
-def test_no_live_image_without_settled_frames(qtbot, dock):
+def test_no_live_image_without_settled_frames(dock):
     _, res = _partial(0)
     dock.handlePartialResult(res, {})
-    assert not dock._liveImageRepaint.isPending()
+    assert dock.ui.imageView.image is None
+
+
+def test_run_that_ended_without_a_result_does_not_hold_back_the_next(dock, monkeypatch):
+    _, res = _partial(5)
+    dock.handlePartialResult(res, {})  # then the run is stopped
+    calls = _recordSetImage(monkeypatch, dock)
+    dock.taskStarted({})
+    _, nextRes = _partial(3)
+    dock.handlePartialResult(nextRes, {})
+    assert len(calls) == 1
+    img, kw = calls[0]
+    np.testing.assert_array_equal(img, nextRes.frames()[-1].data())
+    assert kw == {'autoRange': True}
 
 
 def _recordSetImage(monkeypatch, gui):
@@ -96,26 +95,20 @@ def _recordSetImage(monkeypatch, gui):
     return calls
 
 
-def test_final_result_cancels_pending_live_image(qtbot, dock, monkeypatch):
+def test_final_result_display_unchanged(dock, monkeypatch):
     calls = _recordSetImage(monkeypatch, dock)
-    task, res = _partial(3)
-    dock.handlePartialResult(res, {})
-    # a second partial before the event loop runs replaces the first
-    task._future.arrive(makeFrames(4)[3:])
-    dock.handlePartialResult(task.partialResult(), {})
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        final = task.getResult()
-        dock.handleResult(final, {})
-    assert not dock._liveImageRepaint.isPending() and not dock._partialRepaint.isPending()
-    qtbot.wait(150)
-    assert len(calls) == 1
-    img, kw = calls[0]
-    assert img is final.asMetaArray() and kw == {}
-
-
-def test_final_result_display_unchanged(qtbot, dock, monkeypatch):
-    calls = _recordSetImage(monkeypatch, dock)
-    final = CameraTaskResult(makeTask(NORMAL), makeFrames(3), None)
+    final = CameraTaskResult(makeFrames(3), None)
     dock.handleResult(final, {})
     assert len(calls) == 1 and calls[0][0] is final.asMetaArray() and calls[0][1] == {}
+
+
+def test_none_final_drops_live_image_and_curves(dock):
+    _, res = _partial(3)
+    dock.handlePartialResult(res, {})
+    assert dock.ui.imageView.image is not None
+
+    dock.handleResult(None, {})
+    assert dock.ui.imageView.image is None
+    chGui = dock.channels['exposure']
+    assert chGui.liveCurve.curve is None
+    assert chGui.plot.getPlotItem().listDataItems() == []

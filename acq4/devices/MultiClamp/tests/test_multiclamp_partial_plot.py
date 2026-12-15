@@ -1,11 +1,13 @@
 """Live primary-signal curve in the MultiClamp task dock, driven by hand-built partial results."""
 
 import numpy as np
+import pyqtgraph as pg
 import pytest
 
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
+from acq4.tests.task_gui_fakes import FakeTaskRunner, disposeDock, dockResult
 from acq4.util import Qt
-from acq4.util.partial_results import TaskResultArray
+from acq4.util.live_curve import LIVE_PEN
 
 N = 1000
 RATE = 10e3
@@ -16,19 +18,6 @@ class _FakeDaqGui(Qt.QObject):
 
     def currentState(self):
         return {'rate': RATE, 'numPts': N}
-
-
-class _FakeTaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
-
-    def __init__(self):
-        Qt.QObject.__init__(self)
-        self.daqGui = _FakeDaqGui()
-
-    def getDevice(self, name):
-        return self.daqGui
 
 
 class _FakeClamp(Qt.QObject):
@@ -46,86 +35,78 @@ class _FakeClamp(Qt.QObject):
 
     def getLastState(self, mode):
         return {
-            'holding': 0.0, 'primaryGain': 1, 'secondaryGain': 1,
-            'primarySignal': 'MembranePotential', 'secondarySignal': 'MembraneCurrent',
+            'holding': 0.0,
+            'primaryGain': 1,
+            'secondaryGain': 1,
+            'primarySignal': 'MembranePotential',
+            'secondarySignal': 'MembraneCurrent',
         }
 
 
-def _makeResult(seed=0):
-    rng = np.random.default_rng(seed)
-    cols = ['primary', 'secondary', 'command']
-    info = [
-        {'name': 'Channel', 'cols': [{'name': c} for c in cols]},
-        {'name': 'Time', 'units': 's', 'values': np.arange(N) / RATE},
-        {'ClampState': {}, 'DAQ': {}},
-    ]
-    result = TaskResultArray(rng.normal(size=(3, N)), info=info)
-    result._initSettlement(['primary', 'secondary', 'command'])
-    return result
+def _makeResult(seed=0, complete=False, **settled):
+    """A partial result with *settled* counts (others 0), or the final one; equal *seed* gives equal data."""
+    data = np.random.default_rng(seed).normal(size=(3, N))
+    channels = ['primary', 'secondary', 'command']
+    return dockResult(data, channels, RATE, settled, complete, info={'ClampState': {}, 'DAQ': {}})
 
 
 @pytest.fixture
 def dock(qtbot):
-    runner = _FakeTaskRunner()
+    runner = FakeTaskRunner(devices={'DAQ': _FakeDaqGui()})
     dev = _FakeClamp()
     gui = MultiClampTaskGui(dev, runner)
-    qtbot.addWidget(gui)
     gui._fakes = (runner, dev)
     yield gui
-    gui.quit()
+    disposeDock(gui)
 
 
 def _curves(gui):
     return gui.ui.topPlotWidget.getPlotItem().listDataItems()
 
 
-def _waitPainted(qtbot, gui):
-    qtbot.waitUntil(lambda: not gui._partialRepaint.isPending(), timeout=1000)
-
-
-def test_live_curve_shows_settled_primary_prefix(qtbot, dock):
-    result = _makeResult()
-    result._setSettled('primary', 250)
-    result._setSettled('secondary', 900)
+def test_live_curve_shows_settled_primary_prefix(dock):
+    dock.handlePartialResult(_makeResult(primary=250, secondary=900), {})
+    result = _makeResult(primary=300, secondary=900)
     dock.handlePartialResult(result, {})
-    result._setSettled('primary', 300)  # read at paint time
-    _waitPainted(qtbot, dock)
 
-    assert _curves(dock) == [dock.liveCurve]
-    x, y = dock.liveCurve.getOriginalDataset()
+    assert _curves(dock) == [dock.liveCurve.curve]
+    x, y = dock.liveCurve.curve.getOriginalDataset()
     np.testing.assert_array_equal(x, result.xvals('Time')[:300])
     np.testing.assert_array_equal(y, result['primary'].view(np.ndarray)[:300])
-    assert dock.liveCurve.opts['autoDownsample'] is True
-    assert dock.liveCurve.opts['downsampleMethod'] == 'peak'
-    assert dock.liveCurve.opts['clipToView'] is True
+    assert dock.liveCurve.curve.opts['autoDownsample'] is True
+    assert dock.liveCurve.curve.opts['downsampleMethod'] == 'peak'
+    assert dock.liveCurve.curve.opts['clipToView'] is True
+    assert pg.mkPen(dock.liveCurve.curve.opts['pen']) == LIVE_PEN
 
 
-def test_final_replaces_live_curve_and_cancels_pending(qtbot, dock):
-    result = _makeResult()
-    result._setSettled('primary', 100)
-    dock.handlePartialResult(result, {})
-    _waitPainted(qtbot, dock)
-    result._setSettled('primary', 200)
-    dock.handlePartialResult(result, {})  # still pending when the final arrives
+def test_final_replaces_live_curve(dock):
+    dock.handlePartialResult(_makeResult(primary=100), {})
+    result = _makeResult(complete=True)
     dock.handleResult(result, {})
-    qtbot.wait(150)
 
-    assert dock.liveCurve is None
+    assert dock.liveCurve.curve is None
     curves = _curves(dock)
     assert len(curves) == 1
-    np.testing.assert_array_equal(curves[0].getOriginalDataset()[1], result['primary'].view(np.ndarray))
+    np.testing.assert_array_equal(
+        curves[0].getOriginalDataset()[1], result['primary'].view(np.ndarray)
+    )
 
 
-def test_reset_inp_plots_honoured(qtbot, dock):
+def test_run_that_ended_without_a_result_leaves_no_live_curve_in_the_next(dock):
+    dock.handlePartialResult(_makeResult(primary=800), {})  # then the run is stopped
+    dock.taskStarted({})
+    assert dock.liveCurve.curve is None
+    assert _curves(dock) == []
+
+
+def test_reset_inp_plots_honoured(dock):
     dock.handleResult(_makeResult(seed=1), {})
     assert len(_curves(dock)) == 1
 
     dock.taskSequenceStarted()
     for run in range(2):
-        result = _makeResult(seed=10 + run)
-        result._setSettled('primary', 100)
-        dock.handlePartialResult(result, {})
-        _waitPainted(qtbot, dock)
+        dock.taskStarted({})
+        dock.handlePartialResult(_makeResult(seed=10 + run, primary=100), {})
         assert len(_curves(dock)) == run + 1
-        dock.handleResult(result, {})
+        dock.handleResult(_makeResult(seed=10 + run, complete=True), {})
         assert len(_curves(dock)) == run + 1

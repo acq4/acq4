@@ -1,11 +1,54 @@
-"""DAQmx call sequence of the real driver's Task.read()/readInto(), against a recording fake (no DAQmx calls)."""
+"""DAQmx call sequence of the real driver's Task.read()/readInto(), against a recording fake (no DAQmx calls).
+
+Without PyDAQmx installed, the driver module is imported against a stand-in PyDAQmx holding only the
+constants and error classes it uses; the stand-in is not left in sys.modules.
+"""
+import sys
+import types
+
 import numpy as np
 import pytest
 
-PyDAQmx = pytest.importorskip("PyDAQmx")
-
 from acq4.drivers.nidaq.base import DAQReadTimeout
-from acq4.drivers.nidaq.nidaq import DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE, Task
+
+
+def _standInPyDAQmx():
+    """Return a module with the PyDAQmx names nidaq.py uses; values as in PyDAQmx."""
+    mod = types.ModuleType("PyDAQmx")
+    mod.Val_AI, mod.Val_AO, mod.Val_DI, mod.Val_DO = 10100, 10102, 10151, 10153
+    mod.Val_CI, mod.Val_CO = 10131, 10132
+    mod.Val_FirstSample = 10424
+    mod.Val_GroupByChannel = 0
+    mod.Val_GroupByScanNumber = 1
+
+    class DAQError(Exception):
+        def __init__(self, mess, error, fname):
+            Exception.__init__(self, f"{fname} failed: {mess}")
+            self.mess, self.error, self.fname = mess, error, fname
+
+    def errorClass(error):
+        def __init__(self, mess, fname):
+            DAQError.__init__(self, mess, error, fname)
+
+        return type(f"DAQError{-error}", (DAQError,), {"__init__": __init__})
+
+    mod.DAQError = DAQError
+    errors = (-200284, -200279)  # the DAQmx errors these tests raise
+    mod.DAQmxFunctions = types.SimpleNamespace(error_by_number={e: errorClass(e) for e in errors})
+    return mod
+
+
+try:
+    import PyDAQmx
+    from acq4.drivers.nidaq.nidaq import DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE, Task
+except ImportError:
+    assert "acq4.drivers.nidaq.nidaq" not in sys.modules
+    PyDAQmx = sys.modules["PyDAQmx"] = _standInPyDAQmx()
+    try:
+        from acq4.drivers.nidaq.nidaq import DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE, Task
+    finally:
+        del sys.modules["PyDAQmx"]
+        sys.modules.pop("acq4.drivers.nidaq.nidaq", None)  # later imports must not get the stand-in driver
 
 
 class _RecordingDriver:

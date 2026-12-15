@@ -16,8 +16,10 @@ class FakeFrame:
     def __init__(self, index, time, shape=(4, 3)):
         self._data = np.full(shape, index, dtype=np.uint16)
         self._info = {'time': time, 'id': index, 'exposure': 1e-3}
+        self.dataReads = 0
 
     def data(self):
+        self.dataReads += 1
         return self._data
 
     def info(self):
@@ -51,11 +53,14 @@ class FakeFuture:
 
 
 class FakeFixedFuture:
-    """The future of a fixed-count acquisition: no peekAtResult(), frames only at the end."""
+    """The future of a fixed-count acquisition, its frames all arrived; the task must not peek at them."""
 
     def __init__(self, frames):
         self._frames = list(frames)
         self.is_done = False
+
+    def peekAtResult(self):
+        return self._frames[:]
 
     def stop(self):
         self.is_done = True
@@ -75,42 +80,53 @@ def pulseTrace(pulses, npts=NPTS, startHigh=False):
 
 
 class SyntheticDaq:
-    """A DAQ TaskResultArray with 'trigger' and 'exposure' rows whose settled prefix the test advances.
+    """Stands in for a DAQ device task's ResultAccumulator: a row per channel in *channels* ('exposure'
+    holds *exposure*, any other row zeros) whose settled prefix the test advances.
 
-    Unsettled samples are 0, as in DAQ partial results.
+    partialResult() wraps the one buffer, *data*, with the current settlement; unsettled samples are
+    undefined (here an alternating 0/1 pattern). getResult() settles everything and returns *final*, a
+    complete result over the same buffer.
     """
 
-    def __init__(self, exposure, specs=None):
-        self.full = np.vstack([np.zeros_like(exposure), exposure])
-        n = exposure.shape[0]
-        info = [
-            axis(name='Channel', cols=[('trigger', None), ('exposure', None)]),
+    def __init__(self, exposure, specs=None, channels=('trigger', 'exposure')):
+        self.channels = tuple(channels)
+        self.full = np.vstack([exposure if ch == 'exposure' else np.zeros_like(exposure) for ch in self.channels])
+        self.data = np.empty_like(self.full)
+        self.data[:] = np.arange(self.full.shape[1]) % 2
+        self.nSettled = 0
+        self.final = self.complete(self.data)
+        if specs is None:
+            specs = {ch: SettleSpec(0.0) for ch in self.channels}
+        self.specs = specs
+
+    def complete(self, data):
+        """A complete result over *data*, laid out as this DAQ's results."""
+        return TaskResultArray(data, info=self._info(), settled=self._settlement(data.shape[1]), complete=True)
+
+    def _info(self):
+        n = self.full.shape[1]
+        return [
+            axis(name='Channel', cols=[(ch, None) for ch in self.channels]),
             axis(name='Time', units='s', values=np.linspace(0, float(n - 1) / RATE, n)),
-            {'DAQ': {'exposure': {}, 'trigger': {}}},
+            {'DAQ': {ch: {} for ch in self.channels}},
         ]
-        self.result = TaskResultArray(np.zeros_like(self.full), info=info)
-        self.result._initSettlement(['trigger', 'exposure'])
-        self.specs = specs if specs is not None else {'exposure': SettleSpec(0.0), 'trigger': SettleSpec(0.0)}
+
+    def _settlement(self, n):
+        return {ch: n for ch in self.channels}
 
     def settle(self, n):
-        prev = self.result.settlement()['exposure']
         n = min(n, self.full.shape[1])
-        if n > prev:
-            self.result.asarray()[:, prev:n] = self.full[:, prev:n]
-            self.result._setSettled('exposure', n)
-            self.result._setSettled('trigger', n)
-
-    def settled(self):
-        return self.result.settlement()['exposure']
+        if n > self.nSettled:
+            self.data[:, self.nSettled:n] = self.full[:, self.nSettled:n]
+            self.nSettled = n
 
     # ResultAccumulator interface used by DAQGenericTask
     def partialResult(self):
-        return self.result
+        return TaskResultArray(self.data, info=self._info(), settled=self._settlement(self.nSettled))
 
     def getResult(self):
         self.settle(self.full.shape[1])
-        self.result._setComplete()
-        return self.result
+        return self.final
 
     def settleSpecs(self):
         return dict(self.specs)
@@ -145,12 +161,13 @@ TRIGGER_PROTOCOL = {'params': {'triggerMode': 'Normal'}, 'triggerProtocol': True
 NORMAL = {'params': {'triggerMode': 'Normal'}}
 
 
-def makeTask(camCmd, daq=None, future=None, buffered=('exposure', 'trigger')):
-    """A configured-and-started CameraTask over fakes; *daq* is a SyntheticDaq or None."""
+def makeTask(camCmd, daq=None, future=None):
+    """A configured-and-started CameraTask over fakes; *daq* is a SyntheticDaq (recording its channels) or None."""
     camCmd = copy.deepcopy(camCmd)
-    camCmd.setdefault('channels', {ch: {'record': True} for ch in buffered})
+    channels = () if daq is None else daq.channels
+    camCmd.setdefault('channels', {ch: {'record': True} for ch in channels})
     task = CameraTask(FakeCameraDev(), camCmd, None)
-    task.bufferedChannels = list(buffered) if daq is not None else []
+    task.bufferedChannels = list(channels)
     task._resultAcc = daq if daq is not None else NoDaq()
     task._future = future
     task._dev_was_running = True  # getResult() leaves the fake camera alone

@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import time
 from scipy import stats
@@ -6,11 +7,12 @@ from scipy import stats
 from MetaArray import MetaArray
 from acq4.Manager import getManager
 from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
-from acq4.devices.NiDAQ.nidaq import NiDAQ
+from acq4.devices.NiDAQ.accumulator import meanDownsample
 from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
 from acq4.util.HelpfulException import HelpfulException
 from acq4.util.Mutex import Mutex
+from acq4.util.partial_results import SettleSpec
 from pyqtgraph.functions import siFormat
 import acq4.util.ptime as ptime
 
@@ -837,10 +839,8 @@ class LaserTask(DAQGenericTask):
                 
 
         DAQGenericTask.__init__(self, dev, cmd['daqProtocol'], parentTask)
-        self._laserResult = None
         
     def configure(self):
-        self._laserResult = None
         ##  Get rate: first get name of DAQ, then ask the DAQ task for its rate
         daqName, ch = self.dev.getDAQName()
         if daqName is None:
@@ -907,19 +907,13 @@ class LaserTask(DAQGenericTask):
         
         DAQGenericTask.configure(self) ## DAQGenericTask will use self.cmd['daqProtocol']
         
-    def getResult(self):
-        """Return the DAQ result with the power or switch waveform appended; repeated calls return the same object."""
-        if self._laserResult is None:
-            self._laserResult = self._makeResult()
-        return self._laserResult
-
     def partialResult(self):
-        return None  # getResult() returns a new object, not the DAQ result
+        return None  # getResult() appends the power or switch waveform to the DAQ result
 
     def settleSpecs(self):
-        return {}
+        return {'': SettleSpec(math.inf, "laser result is assembled when the task ends")}
 
-    def _makeResult(self):
+    def getResult(self):
         ## getResult from DAQGeneric, then add in command waveform
         result = DAQGenericTask.getResult(self)
         if result is None:
@@ -938,7 +932,7 @@ class LaserTask(DAQGenericTask):
             ## downsample power waveform to match other channels
             power = self.cmd['powerWaveform']
             if ds > 1:
-                power = NiDAQ.meanResample(power, ds)
+                power = meanDownsample(power, int(ds))
             arr = np.append(arr, power[np.newaxis, :], axis=0)
             
             #result = np.append(result, self.cmd['powerWaveform'][np.newaxis, :], axis=0)
@@ -946,7 +940,7 @@ class LaserTask(DAQGenericTask):
         elif 'switchWaveform' in self.cmd:
             switch = self.cmd['switchWaveform']
             if ds > 1:
-                switch = NiDAQ.meanResample(switch, ds)
+                switch = meanDownsample(switch, int(ds))
             arr = np.append(arr, switch[np.newaxis, :], axis=0)
             #result = np.append(result, self.cmd['switchWaveform'][np.newaxis, :], axis=0)
             result._info[0]['cols'].append({'name': 'switch'})
