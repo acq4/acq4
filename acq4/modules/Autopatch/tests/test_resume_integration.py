@@ -82,6 +82,9 @@ def _syntheticSurvey(monkeypatch):
 
     monkeypatch.setattr(tile_detector, "_acquire", acquire)
     monkeypatch.setattr(tile_detector, "_detect", detect)
+    # The 8 x 8 stand-in stack is too small to seed any tracker from; which cells a
+    # real stack can seed is test_tile_detector's business.
+    monkeypatch.setattr(tile_detector, "_at_stack_edge", lambda *args: frozenset())
     # The window's own camera and scope fakes answer only what a producer's
     # install asks; the detector itself needs focus control and a scope position.
     autopatchModule = importlib.import_module("acq4.modules.Autopatch.Autopatch")

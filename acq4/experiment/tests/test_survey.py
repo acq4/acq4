@@ -77,6 +77,15 @@ def test_unhealthy_and_out_of_region_detections_are_never_picked():
     assert s.next(C, inside) == NEED_TILE
 
 
+def test_a_detection_recorded_at_its_stacks_edge_is_never_picked():
+    # No setting can make a cell seedable from a stack it sits at the edge of, so the
+    # recorded verdict stands however the constraints change -- including on a
+    # record read back from a previous session.
+    edge = {**det("edge", 0.0, 0.99), "disposition": "at_stack_edge"}
+    s = survey_of(tile(0.0, edge, det("ok", 30e-6, 0.6)))
+    assert picks(s) == ["ok"]
+
+
 def test_an_unscored_detection_passes_the_cutoff_and_ranks_after_scored_ones():
     s = survey_of(tile(0.0, det("unscored", 0.0, None), det("scored", 30e-6, 0.6)))
     assert picks(s) == ["scored", "unscored"]

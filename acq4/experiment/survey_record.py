@@ -14,16 +14,29 @@ logger = get_logger(__name__)
 DETECTIONS_SUFFIX = "_detections.yaml"
 CELL_METADATA_FILE = "cell_metadata.yaml"
 
+# The disposition of a detection too close to the edge of its tile's saved stack for
+# a tracker to be seeded from it (see `Detection.at_stack_edge`). Unlike the
+# producer's other verdicts it depends on no constraint, so the survey's selector
+# honours it when it re-filters a tile's detections.
+AT_STACK_EDGE = "at_stack_edge"
+
 
 @dataclass(frozen=True)
 class Detection:
-    """One cell the detector found: where, how healthy, how big, and its id."""
+    """One cell the detector found: where, how healthy, how big, and its id.
+
+    `at_stack_edge` is True when the tile's stack was saved and is one a tracker
+    is seeded from, but the tracker cannot cut a reference centred on this cell out
+    of it: the cell is too close to the stack's edge, and is recorded as
+    AT_STACK_EDGE rather than handed out.
+    """
 
     position: tuple
     score: float | None = None
     volume: float | None = None
     area: float | None = None
     candidate_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    at_stack_edge: bool = False
 
 
 class TileDetections(list):

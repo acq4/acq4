@@ -15,7 +15,7 @@ import acq4.util.DataManager as dm
 from acq4.experiment.cell_producer import MAX_TILE_CANDIDATES, CellProducer
 from acq4.experiment.search_region import RectRegion
 from acq4.experiment.slice import SearchConstraints, Slice
-from acq4.experiment.survey_record import TileDetections
+from acq4.experiment.survey_record import Detection, TileDetections
 from acq4.util.task import Stopped
 
 
@@ -708,6 +708,25 @@ def test_a_tiles_record_file_lists_every_candidate_with_its_disposition(tmp_path
     record = out["tile_x_detections.yaml"].read()
     assert record["tile_id"] == "t1"
     assert [d["disposition"] for d in record["detections"]] == ["queued", "too_close", "unhealthy"]
+
+
+def test_a_detection_at_its_stacks_edge_is_recorded_and_never_handed_out(tmp_path):
+    out = dm.getDirHandle(str(tmp_path), create=True)
+    s = make_slice(constraints=SearchConstraints(min_cell_spacing=3e-6))
+    tile = s.nextTile()
+    # The best detection, and right beside the usable one: it must take neither the
+    # hand-out nor a spacing slot.
+    edge = Detection((tile[0], tile[1], -30e-6), score=0.95, at_stack_edge=True)
+    usable = Detection((tile[0] + 1e-6, tile[1], -30e-6), score=0.5)
+    detections = TileDetections([edge, usable], {"tile_id": "t1"}, out, "tile_x_detections.yaml")
+
+    assert positions(drain(CellProducer(s, RecordingDetector([detections])))) == [usable.position]
+
+    record = out["tile_x_detections.yaml"].read()
+    assert [(d["position"], d["disposition"]) for d in record["detections"]] == [
+        (list(edge.position), "at_stack_edge"),
+        (list(usable.position), "queued"),
+    ]
 
 
 def test_slice_and_producer_are_freed_by_refcounting_alone():

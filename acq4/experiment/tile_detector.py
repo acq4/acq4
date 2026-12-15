@@ -12,6 +12,7 @@ import numpy as np
 from coorx import AffineTransform, SRT3DTransform
 
 from acq4.experiment.survey_record import (
+    AT_STACK_EDGE,
     DETECTIONS_SUFFIX,
     Detection,
     TileDetections,
@@ -157,15 +158,19 @@ def make_tile_detector(
         )
         logger.info("Tile at %r yielded %d candidates", center, len(results))
         tile_id = None
+        atEdge = frozenset()
         if save_prefix is not None:
             stack_landed, tile_id = _index_tile_files(
                 tile_dir, base_name, center, _stack_transform(stack, step_z)
             )
-            if not stack_landed:
+            if stack_landed:
+                atEdge = _at_stack_edge(stack, step_z, results)
+            else:
                 # detect_neurons logs and swallows a save it could not make, so the
                 # detections can arrive with the prefix's files absent. Dropping the
                 # prefix here is what stops the tile header recording a pointer to a
-                # stack that does not exist.
+                # stack that does not exist -- and, with nothing to seed from, no
+                # cell is too close to its edge.
                 save_prefix = None
         # *measured is read positionally and optional: acq4_automation is on its
         # own release cadence, and an older one reports only three fields.
@@ -175,8 +180,9 @@ def make_tile_detector(
                 score=score,
                 volume=volume,
                 area=measured[0] if measured else None,
+                at_stack_edge=index in atEdge,
             )
-            for position, score, volume, *measured in results
+            for index, (position, score, volume, *measured) in enumerate(results)
         ]
         header = {
             "tile_id": tile_id,
@@ -364,6 +370,41 @@ def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:
     )
 
 
+def _at_stack_edge(stack, z_scale, results) -> frozenset:
+    """The indices of `results` too close to the edge of the saved `stack` for a
+    tracker to be seeded around them.
+
+    A saved stack is what each cell's tracker is later seeded from (`verify_cell`),
+    so the tracker is asked (`CameraCellTracker.can_cut_reference`) about the very
+    frames `load_tile_frames` would hand it: the same planes, placed by the transform
+    the detector saves alongside them. A stack at a z step seeding refuses seeds
+    nothing, so none of its cells is at its edge -- each gets a fresh reference,
+    which an edge does not prevent. Called only once the stack is known to have
+    landed; one that did not seeds nothing either.
+    """
+    from acq4_automation.feature_tracking import CameraCellTracker
+
+    frames = _plane_frames(
+        _stack_transform(stack, z_scale).as_affine(), [frame.data().T for frame in stack]
+    )
+    if not CameraCellTracker.has_seedable_z_step(frames):
+        return frozenset()
+    atEdge = frozenset(
+        index
+        for index, result in enumerate(results)
+        if not CameraCellTracker.can_cut_reference(frames, result[0])
+    )
+    if atEdge:
+        logger.info(
+            "%d of %d detections are too close to the stack edge to seed a tracker"
+            " from; they are recorded as %s and not handed out",
+            len(atEdge),
+            len(results),
+            AT_STACK_EDGE,
+        )
+    return atEdge
+
+
 def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -> list:
     """The (position, score, volume, cross-section) candidates in `stack`, best first.
 
@@ -372,13 +413,10 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
     candidates have been extracted from them, which for a survey means every
     tile's imagery is discarded the moment its cells exist.
 
-    A kept stack is what each cell's tracker is later seeded from
-    (`verify_cell`), so when there is one, the candidates the tracker
-    could not cut a reference for out of it are dropped: the tracker is asked
-    (`CameraCellTracker.can_cut_reference`) about the very frames `load_tile_frames` would
-    hand it. Without a kept stack, or with one at a z step seeding refuses, nothing
-    can be seeded from it and every candidate is returned -- such a cell gets a
-    fresh reference instead, which an edge does not prevent.
+    Every candidate is returned, and that is deliberate: filtering belongs to
+    CellProducer and the survey's selector, which record a disposition for each
+    (the ones too close to the saved stack's edge to seed a tracker from are
+    marked by `_at_stack_edge`, once the stack is known to have landed).
 
     `n=None` asks for all of them rather than the handful that will be queued,
     and that is deliberate: `n` slices a list already ordered best-first, so
@@ -394,10 +432,9 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
     repository, and a top-level import would stop every test under
     acq4/experiment from collecting where it is absent.
     """
-    from acq4_automation.feature_tracking import CameraCellTracker
     from acq4_automation.object_detection import detect_neurons
 
-    results = detect_neurons(
+    return detect_neurons(
         stack,
         xy_scale=xy_scale,
         z_scale=z_scale,
@@ -407,23 +444,6 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
         save_prefix=save_prefix,
         **models,
     )
-    if save_prefix is None:
-        return results
-    # The saved stack read back as seeding reads it: the same planes, placed by the
-    # transform the detector saves alongside them.
-    frames = _plane_frames(
-        _stack_transform(stack, z_scale).as_affine(), [frame.data().T for frame in stack]
-    )
-    if not CameraCellTracker.has_seedable_z_step(frames):
-        return results
-    kept = [result for result in results if CameraCellTracker.can_cut_reference(frames, result[0])]
-    if len(kept) < len(results):
-        logger.info(
-            "Dropped %d of %d detections too close to the stack edge to track",
-            len(results) - len(kept),
-            len(results),
-        )
-    return kept
 
 
 def _health_models(manager) -> dict:
