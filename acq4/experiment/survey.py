@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, replace
 
 from acq4.experiment.search_grid import footprint
-from acq4.experiment.survey_record import CELL_METADATA_FILE, DETECTIONS_SUFFIX, writeRecord
+from acq4.experiment.survey_record import AT_STACK_EDGE, CELL_METADATA_FILE, DETECTIONS_SUFFIX, writeRecord
 from acq4.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -302,6 +302,8 @@ def _select(state, constraints, contains, maxPerTile):
         for detection in record.detections:
             cid = detection["candidate_id"]
             if cid in state.handOuts or cid in state.excluded:
+                continue
+            if detection.get("disposition") == AT_STACK_EDGE:
                 continue
             score = detection.get("score")
             if score is not None and score < constraints.min_health:

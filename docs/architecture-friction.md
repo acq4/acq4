@@ -61,3 +61,17 @@ interpose something mid-cell, that something has to be injected onto
   contract between two modules that exists only as prose in `CellProducer`'s
   docstring, so nothing checks that a detector supplies it or that a cell can
   accept it.
+- [2026-12-15] (seed-whole-tile-stack) Seeding a survey cell's tracker from its
+  tile stack (#697) reads the whole stack from disk for every cell, even when
+  several cells share a tile, because `CameraCellTracker.initialize_from_stack`
+  only accepts a list of whole-plane Frames. The tracker's cut no longer copies
+  the stack (it builds only the reference box), so the cost is one stack in
+  memory per cell while it is seeded. Fine at mini-rig sizes. The fix would be a
+  seeding API that takes a memory-mapped stack plus a transform and slices the
+  search box itself.
+- [2026-12-15] (survey-edge-margin) Survey-time edge screening
+  (`_at_stack_edge`) asks `can_cut_reference`, which checks only the reference
+  margin. A cell 20-40 µm from a stack face passes it, then seeds with no
+  re-centring source (the wider search-margin cut fails) until its first
+  refresh; only an info log records that. Accepted in review of #697 (D7) rather
+  than screening at the wider margin, which would discard cells that track fine.

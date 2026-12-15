@@ -24,7 +24,7 @@ DETECTIONS_SUFFIX = "_detections.yaml"
 # and do not depend on it.
 SPACING_JUDGED = ("queued", "too_close", "over_cap")
 COLOURS = {"queued": "tab:green", "too_close": "tab:red", "over_cap": "tab:orange",
-           "unhealthy": "tab:gray", "out_of_region": "tab:purple"}
+           "unhealthy": "tab:gray", "out_of_region": "tab:purple", "at_stack_edge": "tab:brown"}
 
 
 DEFAULT_SPACING = 30e-6

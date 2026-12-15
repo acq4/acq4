@@ -5,17 +5,20 @@ from __future__ import annotations
 
 import os
 import time
+from enum import Enum
 from typing import Callable
 
 from coorx import AffineTransform, SRT3DTransform
 
 from acq4.experiment.survey_record import (
+    AT_STACK_EDGE,
     DETECTIONS_SUFFIX,
     Detection,
     TileDetections,
     tileSaveTarget,
 )
 from acq4.logging_config import get_logger
+from acq4.util.geometry import load_transform
 from acq4.util.task import check_stop, synch
 
 logger = get_logger(__name__)
@@ -49,7 +52,8 @@ def make_tile_detector(
     """Build the detector seam `Slice.makeCellProducer()` needs.
 
     The callable returns the tile's `Detection`s (as `TileDetections`, which
-    carries the tile's record header); it builds no cells and seeds no trackers.
+    carries the tile's record header); it builds no cells and seeds no trackers
+    (seeding is `verify_cell`'s).
 
     `camera`, `scope` and `pipette` must be resolved on the GUI thread and passed
     in; the returned callable runs on the orchestrator's worker thread, where
@@ -154,15 +158,19 @@ def make_tile_detector(
         )
         logger.info("Tile at %r yielded %d candidates", center, len(results))
         tile_id = None
+        atEdge = frozenset()
         if save_prefix is not None:
             stack_landed, tile_id = _index_tile_files(
                 tile_dir, base_name, center, _stack_transform(stack, step_z)
             )
-            if not stack_landed:
+            if stack_landed:
+                atEdge = _at_stack_edge(stack, step_z, results)
+            else:
                 # detect_neurons logs and swallows a save it could not make, so the
                 # detections can arrive with the prefix's files absent. Dropping the
                 # prefix here is what stops the tile header recording a pointer to a
-                # stack that does not exist.
+                # stack that does not exist -- and, with nothing to seed from, no
+                # cell is too close to its edge.
                 save_prefix = None
         # *measured is read positionally and optional: acq4_automation is on its
         # own release cadence, and an older one reports only three fields.
@@ -172,8 +180,9 @@ def make_tile_detector(
                 score=score,
                 volume=volume,
                 area=measured[0] if measured else None,
+                at_stack_edge=index in atEdge,
             )
-            for position, score, volume, *measured in results
+            for index, (position, score, volume, *measured) in enumerate(results)
         ]
         header = {
             "tile_id": tile_id,
@@ -278,6 +287,70 @@ def _index_tile_files(tile_dir, base_name, center, transform) -> tuple[bool, str
     return stack_landed, tile_id
 
 
+class TrackerSeed(Enum):
+    """What `verify_cell` checks a cell against, and so why `seed_tracker_from_tile`
+    did or did not seed its tracker from the survey. The value is the phrase for an
+    action log after "checking the cell against"; it is the only place they live."""
+
+    SEEDED = "its survey image"
+    NO_STACK = "a fresh reference (the cell records no saved survey stack)"
+    UNREADABLE = "a fresh reference (the saved survey stack could not be read)"
+    NO_TRANSFORM = "a fresh reference (the saved survey stack records no transform)"
+    Z_STEP_MISMATCH = "a fresh reference (the saved survey stack's z step is not the tracker's)"
+    EDGE = "a fresh reference (the cell is too close to the survey stack's edge)"
+
+
+class TileStackUnusable(Exception):
+    """A saved tile stack cannot be a tracker reference; `reason` is the
+    `TrackerSeed` (UNREADABLE or NO_TRANSFORM) saying why."""
+
+    def __init__(self, reason: TrackerSeed):
+        super().__init__(reason.name)
+        self.reason = reason
+
+
+def load_tile_frames(prefix) -> list:
+    """The tile stack saved under `prefix` as one Frame per plane.
+
+    Raises TileStackUnusable when the stack cannot be read or records no transform.
+    Whether its planes are spaced at a z step the tracker can seed from is the
+    tracker's to say (`seed_tracker_from_tile`).
+
+    The transform is the one saved in the stack file, which is what the detector
+    mapped its detections through.
+    """
+    from acq4.util.DataManager import getFileHandle
+
+    name = f"{prefix}{_TILE_STACK_SUFFIX}"
+    try:
+        stack = getFileHandle(name).read()
+        state = stack.infoCopy()[-1].get("transform")
+        data = stack.asarray()
+    except OSError as exc:
+        logger.warning("Could not read the survey stack %r", name, exc_info=True)
+        raise TileStackUnusable(TrackerSeed.UNREADABLE) from exc
+    if state is None:
+        logger.warning("The survey stack %r records no transform", name)
+        raise TileStackUnusable(TrackerSeed.NO_TRANSFORM)
+    transform = load_transform(state).as_affine()
+    return _plane_frames(transform, data)
+
+
+def _plane_frames(transform, data) -> list:
+    """One Frame per (y, x) plane of `data`, plane i placed by `transform` moved i z
+    steps along; the frames seeding hands the tracker."""
+    from acq4.util.imaging.frame import Frame
+
+    step = transform.matrix[:, 2]
+    frames = []
+    # Saved as (z, y, x); a Frame's data is (x, y).
+    for i, plane in enumerate(data):
+        planeTransform = transform.copy()
+        planeTransform.offset = transform.offset + i * step
+        frames.append(Frame(plane.T, {"transform": planeTransform}))
+    return frames
+
+
 def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:
     """The tile's z-stack.
 
@@ -296,13 +369,53 @@ def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:
     )
 
 
+def _at_stack_edge(stack, z_scale, results) -> frozenset:
+    """The indices of `results` too close to the edge of the saved `stack` for a
+    tracker to be seeded around them.
+
+    A saved stack is what each cell's tracker is later seeded from (`verify_cell`),
+    so the tracker is asked (`CameraCellTracker.can_cut_reference`) about the very
+    frames `load_tile_frames` would hand it: the same planes, placed by the transform
+    the detector saves alongside them. A stack at a z step seeding refuses seeds
+    nothing, so none of its cells is at its edge -- each gets a fresh reference,
+    which an edge does not prevent. Called only once the stack is known to have
+    landed; one that did not seeds nothing either.
+    """
+    from acq4_automation.feature_tracking import CameraCellTracker
+
+    frames = _plane_frames(
+        _stack_transform(stack, z_scale).as_affine(), [frame.data().T for frame in stack]
+    )
+    if not CameraCellTracker.has_seedable_z_step(frames):
+        return frozenset()
+    atEdge = frozenset(
+        index
+        for index, result in enumerate(results)
+        if not CameraCellTracker.can_cut_reference(frames, result[0])
+    )
+    if atEdge:
+        logger.info(
+            "%d of %d detections are too close to the stack edge to seed a tracker"
+            " from; they are recorded as %s and not handed out",
+            len(atEdge),
+            len(results),
+            AT_STACK_EDGE,
+        )
+    return atEdge
+
+
 def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -> list:
-    """Every (position, score, volume, cross-section) candidate in `stack`, best first.
+    """The (position, score, volume, cross-section) candidates in `stack`, best first.
 
     `save_prefix` is what makes the detector keep the stack it was given and the
     cellpose mask it derived; without one, both are destroyed as soon as the
     candidates have been extracted from them, which for a survey means every
     tile's imagery is discarded the moment its cells exist.
+
+    Every candidate is returned, and that is deliberate: filtering belongs to
+    CellProducer and the survey's selector, which record a disposition for each
+    (the ones too close to the saved stack's edge to seed a tracker from are
+    marked by `_at_stack_edge`, once the stack is known to have landed).
 
     `n=None` asks for all of them rather than the handful that will be queued,
     and that is deliberate: `n` slices a list already ordered best-first, so

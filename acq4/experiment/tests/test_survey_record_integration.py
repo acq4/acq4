@@ -76,6 +76,9 @@ def buildSurveyedSlice(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tile_detector, "_acquire", acquire)
     monkeypatch.setattr(tile_detector, "_detect", detect)
+    # The 3 x 8 x 8 stand-in stack is too small to seed any tracker from; which
+    # cells a real stack can seed is test_tile_detector's business.
+    monkeypatch.setattr(tile_detector, "_at_stack_edge", lambda *args: frozenset())
     monkeypatch.setattr(survey_module, "_newCell", FakeCell)
     detector = tile_detector.make_tile_detector(camera=camera, scope=scope, manager=None, slice_dir=sliceDir)
     s = Slice(fov=FOV, overlap=10e-6, constraints=SearchConstraints(min_health=0.0), dirHandle=sliceDir)

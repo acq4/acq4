@@ -6,6 +6,7 @@ from __future__ import annotations
 from acq4.experiment.slice import cellDistance
 from acq4.experiment.survey import MAX_TILE_CANDIDATES, Pick, TileRecord
 from acq4.experiment.survey_record import (
+    AT_STACK_EDGE,
     DETECTIONS_SUFFIX,
     detectionEntry,
     tileSaveTarget,
@@ -133,7 +134,8 @@ class CellProducer:
         can take a spacing or cap slot.
 
         The verdict is made at survey time and is informational: the survey's
-        own selector decides what is handed out.
+        own selector decides what is handed out, honouring only AT_STACK_EDGE,
+        the one verdict no constraint can change.
         """
         # Filter first, cap second, and the order is the whole point. Detections
         # arrive best-first and untruncated, and a tile at the edge of a region
@@ -163,6 +165,10 @@ class CellProducer:
             return UNHEALTHY
         if not self._isInRegion(candidate):
             return OUT_OF_REGION
+        if getattr(candidate, "at_stack_edge", False):  # a detector seam may return non-Detections
+            # Before spacing and the cap, so a cell that will never be handed out
+            # takes neither a spacing nor a cap slot.
+            return AT_STACK_EDGE
         if self._isTooClose(candidate, kept, constraints):
             return TOO_CLOSE
         if len(kept) >= self._maxCandidates:
