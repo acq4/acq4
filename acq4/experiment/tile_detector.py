@@ -3,8 +3,10 @@ a stack over the constrained depth range, and return its scored detections."""
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from enum import Enum
 from typing import Callable
 
 import numpy as np
@@ -280,19 +282,36 @@ def _index_tile_files(tile_dir, base_name, center, transform) -> tuple[bool, str
     return stack_landed, tile_id
 
 
-def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> bool:
+class TrackerSeed(Enum):
+    """Why `seed_tracker_from_tile` did or did not seed a cell's tracker; the value
+    reads as a phrase for an action log."""
+
+    SEEDED = "seeded from the survey stack"
+    ALREADY_INITIALIZED = "the cell already has a tracker"
+    NO_STACK = "the cell records no saved survey stack"
+    NO_TRANSFORM = "the saved survey stack records no transform"
+    Z_STEP_MISMATCH = "the saved survey stack's z step is not the tracker's"
+    UNREADABLE = "the saved survey stack could not be read"
+    EDGE = "the cell is too close to the survey stack's edge"
+
+
+def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed:
     """Build `cell`'s tracker reference from the saved survey stack it was detected in.
 
-    Returns whether a tracker was built. False, leaving the cell with no tracker,
-    for a cell that records no saved stack or sits too close to the stack's edge
-    to cut; False also for a cell that already has a tracker.
+    Returns SEEDED if a tracker was built, otherwise the reason it was not, in
+    which case the cell is left with no tracker: it records no saved stack, the
+    stack is unreadable, has no transform or a z step the tracker cannot use, or
+    the cell sits too close to the stack's edge to cut. A cell that already has a
+    tracker is left alone.
     """
     prefix = getattr(cell, "detection_prefix", None)
-    if prefix is None or getattr(cell, "isInitialized", False):
-        return False
-    frames = _saved_tile_frames(prefix)
+    if getattr(cell, "isInitialized", False):
+        return TrackerSeed.ALREADY_INITIALIZED
+    if prefix is None:
+        return TrackerSeed.NO_STACK
+    frames, reason = _saved_tile_frames(prefix)
     if frames is None:
-        return False
+        return reason
     try:
         cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
     except ValueError:
@@ -304,31 +323,58 @@ def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> bool:
         )
         # initializeTrackerFromStack assigns the tracker before cutting its reference.
         cell._tracker = None
-        return False
-    return True
+        return TrackerSeed.EDGE
+    return TrackerSeed.SEEDED
 
 
-def _saved_tile_frames(prefix) -> list | None:
-    """The tile stack saved under `prefix` as one Frame per plane, or None if its
-    index entry records no transform."""
+def _saved_tile_frames(prefix) -> tuple[list | None, TrackerSeed | None]:
+    """The tile stack saved under `prefix` as one Frame per plane, and None for the
+    reason; or None and why the stack cannot seed a tracker.
+
+    The transform is the one saved in the stack file, which is what the detector
+    mapped its detections through, else the one on the stack's index entry.
+    """
+    from acq4_automation.feature_tracking import CameraCellTracker
+
     from acq4.util.DataManager import getFileHandle
     from acq4.util.imaging.frame import Frame
 
-    handle = getFileHandle(f"{prefix}{_TILE_STACK_SUFFIX}")
-    # deepcopy: coorx rejects the ProtectedList values info() hands out.
-    state = handle.info().deepcopy().get("transform")
+    name = f"{prefix}{_TILE_STACK_SUFFIX}"
+    try:
+        handle = getFileHandle(name)
+        stack = handle.read()
+        state = stack.infoCopy()[-1].get("transform")
+        if state is None:
+            # deepcopy: coorx rejects the ProtectedList values info() hands out.
+            state = handle.info().deepcopy().get("transform")
+        data = stack.asarray()
+    except OSError:
+        logger.warning("Could not read the survey stack %r", name, exc_info=True)
+        return None, TrackerSeed.UNREADABLE
     if state is None:
-        logger.warning("The survey stack %r records no transform", handle.name())
-        return None
+        logger.warning("The survey stack %r records no transform", name)
+        return None, TrackerSeed.NO_TRANSFORM
     transform = load_transform(state).as_affine()
     step = transform.matrix[:, 2]
+    # The tracker resamples whatever it is given as though it were spaced at its own
+    # step, so a stack at any other spacing would put the reference at the wrong depth.
+    trackerStep = CameraCellTracker._ROI_Z_STEP
+    if not math.isclose(float(np.linalg.norm(step)), trackerStep, rel_tol=1e-6):
+        logger.warning(
+            "The survey stack %r has a z step of %.3g m, not the tracker's %.3g m; "
+            "not seeding from it",
+            name,
+            np.linalg.norm(step),
+            trackerStep,
+        )
+        return None, TrackerSeed.Z_STEP_MISMATCH
     frames = []
     # Saved as (z, y, x); a Frame's data is (x, y).
-    for i, plane in enumerate(handle.read().asarray()):
+    for i, plane in enumerate(data):
         planeTransform = transform.copy()
         planeTransform.offset = transform.offset + i * step
         frames.append(Frame(plane.T, {"transform": planeTransform}))
-    return frames
+    return frames, None
 
 
 def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:

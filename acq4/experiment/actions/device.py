@@ -22,7 +22,7 @@ from acq4.util.model_config import segmenter_path
 from acq4.util.task import Stopped, check_stop, run_in_gui_thread, sleep
 
 from ..exceptions import OrchestrationError
-from ..tile_detector import seed_tracker_from_tile
+from ..tile_detector import TrackerSeed, seed_tracker_from_tile
 
 # Retained trace length per sweep. More than a plot's pixel width, and small
 # enough that a 20-sweep sequence costs the pane well under a megabyte per cell
@@ -499,7 +499,17 @@ def verify_cell(ctx) -> None:
                 segmenter=segmenter_path(),
                 **({} if area is None else {"cell_area_m2": area}),
             )
-            seed_tracker_from_tile(ctx.cell, imager, **tracker_kwargs)
+            seeded = seed_tracker_from_tile(ctx.cell, imager, **tracker_kwargs)
+            # What the check below runs against, so the action log tells a cell
+            # checked against its survey image from one checked against a reference
+            # acquired just now (and why that one was not seeded).
+            if seeded is TrackerSeed.SEEDED:
+                origin = "its survey image"
+            elif seeded is TrackerSeed.ALREADY_INITIALIZED:
+                origin = "the reference it already has"
+            else:
+                origin = f"a fresh reference ({seeded.value})"
+            action_entry.set_status(f"checking the cell against {origin}")
             ctx.cell.initializeTracker(imager, **tracker_kwargs)
         except CellTrackingLost as exc:
             # The tracker could not re-find this cell against its own reference

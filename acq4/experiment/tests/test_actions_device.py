@@ -623,7 +623,9 @@ def test_verify_cell_seeds_the_tracker_from_the_survey_before_re_finding(ctx, pi
     monkeypatch.setattr(
         device,
         "seed_tracker_from_tile",
-        lambda cell, imager, **kwargs: order.append(("seed", cell, imager, kwargs)),
+        lambda cell, imager, **kwargs: (
+            order.append(("seed", cell, imager, kwargs)) or device.TrackerSeed.SEEDED
+        ),
     )
     real = ctx.cell.initializeTracker
     ctx.cell.initializeTracker = lambda imager, **kwargs: (order.append(("init",)), real(imager, **kwargs))
@@ -634,6 +636,28 @@ def test_verify_cell_seeds_the_tracker_from_the_survey_before_re_finding(ctx, pi
     assert order[0][1:3] == (ctx.cell, pip.imager)
     # The seeded tracker is built with the settings the re-find would have used.
     assert order[0][3] == {"use_cellpose": True, **ctx.cell.tracker_kwargs[0]}
+
+
+@pytest.mark.parametrize(
+    "outcome, expected",
+    [
+        ("SEEDED", "checking the cell against its survey image"),
+        ("NO_STACK", "against a fresh reference (the cell records no saved survey stack)"),
+        ("Z_STEP_MISMATCH", "against a fresh reference (the saved survey stack's z step is not the tracker's)"),
+        ("ALREADY_INITIALIZED", "checking the cell against the reference it already has"),
+    ],
+)
+def test_verify_cell_records_which_reference_it_checked_against(ctx, monkeypatch, outcome, expected):
+    pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
+    monkeypatch.setattr(
+        device_mod, "seed_tracker_from_tile", lambda cell, imager, **kw: device_mod.TrackerSeed[outcome]
+    )
+    entries = []
+    ctx.on_log_action = entries.append
+
+    verify_cell(ctx)
+
+    assert expected in entries[0].status
 
 
 def test_verify_cell_forwards_the_detected_cross_section_to_the_tracker(ctx):
