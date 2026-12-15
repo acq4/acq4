@@ -3,7 +3,6 @@ a stack over the constrained depth range, and return its scored detections."""
 
 from __future__ import annotations
 
-import math
 import os
 import time
 from enum import Enum
@@ -282,22 +281,27 @@ def _index_tile_files(tile_dir, base_name, center, transform) -> tuple[bool, str
     return stack_landed, tile_id
 
 
-class TileStackProblem(Enum):
-    """Why a saved tile stack cannot be used as a tracker reference; the value reads
-    as a phrase for an action log."""
+class TrackerSeed(Enum):
+    """What `verify_cell` checks a cell against, and so why `seed_tracker_from_tile`
+    did or did not seed its tracker from the survey. The value is the phrase for an
+    action log after "checking the cell against"; it is the only place they live."""
 
-    UNREADABLE = "the saved survey stack could not be read"
-    NO_TRANSFORM = "the saved survey stack records no transform"
-    Z_STEP_MISMATCH = "the saved survey stack's z step is not the tracker's"
+    SEEDED = "its survey image"
+    ALREADY_INITIALIZED = "the reference it already has"
+    NO_STACK = "a fresh reference (the cell records no saved survey stack)"
+    UNREADABLE = "a fresh reference (the saved survey stack could not be read)"
+    NO_TRANSFORM = "a fresh reference (the saved survey stack records no transform)"
+    Z_STEP_MISMATCH = "a fresh reference (the saved survey stack's z step is not the tracker's)"
+    EDGE = "a fresh reference (the cell is too close to the survey stack's edge)"
 
 
-def load_tile_frames(prefix) -> tuple[list | None, TileStackProblem | None]:
-    """The tile stack saved under `prefix` as one Frame per plane, and None for the
-    problem; or None and the `TileStackProblem` that keeps the stack from being a
-    tracker reference.
+def load_tile_frames(prefix) -> list | TrackerSeed:
+    """The tile stack saved under `prefix` as one Frame per plane, or the
+    `TrackerSeed` (UNREADABLE, NO_TRANSFORM or Z_STEP_MISMATCH) that keeps the
+    stack from being a tracker reference.
 
     The transform is the one saved in the stack file, which is what the detector
-    mapped its detections through, else the one on the stack's index entry.
+    mapped its detections through.
     """
     from acq4_automation.feature_tracking import CameraCellTracker
 
@@ -305,42 +309,26 @@ def load_tile_frames(prefix) -> tuple[list | None, TileStackProblem | None]:
 
     name = f"{prefix}{_TILE_STACK_SUFFIX}"
     try:
-        handle = getFileHandle(name)
-        stack = handle.read()
+        stack = getFileHandle(name).read()
         state = stack.infoCopy()[-1].get("transform")
-        if state is None:
-            # deepcopy: coorx rejects the ProtectedList values info() hands out.
-            state = handle.info().deepcopy().get("transform")
         data = stack.asarray()
     except OSError:
         logger.warning("Could not read the survey stack %r", name, exc_info=True)
-        return None, TileStackProblem.UNREADABLE
+        return TrackerSeed.UNREADABLE
     if state is None:
         logger.warning("The survey stack %r records no transform", name)
-        return None, TileStackProblem.NO_TRANSFORM
+        return TrackerSeed.NO_TRANSFORM
     transform = load_transform(state).as_affine()
-    if not _is_tracker_z_step(transform):
+    frames = _plane_frames(transform, data)
+    if not CameraCellTracker.has_seedable_z_step(frames):
         logger.warning(
-            "The survey stack %r has a z step of %.3g m, not the tracker's %.3g m; "
-            "not seeding from it",
+            "The survey stack %r has a z step of %.3g m, which the tracker cannot "
+            "seed a reference from; not seeding from it",
             name,
             np.linalg.norm(transform.matrix[:, 2]),
-            CameraCellTracker._ROI_Z_STEP,
         )
-        return None, TileStackProblem.Z_STEP_MISMATCH
-    return _plane_frames(transform, data), None
-
-
-def _is_tracker_z_step(transform) -> bool:
-    """Whether the stack `transform` places is spaced at the tracker's own z step.
-
-    The tracker resamples whatever it is given as though it were spaced at its own
-    step, so a stack at any other spacing would put the reference at the wrong depth.
-    """
-    from acq4_automation.feature_tracking import CameraCellTracker
-
-    step = float(np.linalg.norm(transform.matrix[:, 2]))
-    return math.isclose(step, CameraCellTracker._ROI_Z_STEP, rel_tol=1e-6)
+        return TrackerSeed.Z_STEP_MISMATCH
+    return frames
 
 
 def _plane_frames(transform, data) -> list:
@@ -421,12 +409,13 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
     )
     if save_prefix is None:
         return results
-    transform = _stack_transform(stack, z_scale).as_affine()
-    if not _is_tracker_z_step(transform):
-        return results
     # The saved stack read back as seeding reads it: the same planes, placed by the
     # transform the detector saves alongside them.
-    frames = _plane_frames(transform, [frame.data().T for frame in stack])
+    frames = _plane_frames(
+        _stack_transform(stack, z_scale).as_affine(), [frame.data().T for frame in stack]
+    )
+    if not CameraCellTracker.has_seedable_z_step(frames):
+        return results
     kept = [result for result in results if CameraCellTracker.can_cut_reference(frames, result[0])]
     if len(kept) < len(results):
         logger.info(

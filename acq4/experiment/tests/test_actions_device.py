@@ -654,9 +654,10 @@ class _SeedableCell:
 
 
 def test_a_tracker_is_seeded_from_the_saved_tile_stack(monkeypatch):
+    pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
     loaded = []
     monkeypatch.setattr(
-        device_mod, "load_tile_frames", lambda prefix: (loaded.append(prefix) or ["frame"], None)
+        device_mod, "load_tile_frames", lambda prefix: loaded.append(prefix) or ["frame"]
     )
     cell = _SeedableCell()
 
@@ -667,9 +668,16 @@ def test_a_tracker_is_seeded_from_the_saved_tile_stack(monkeypatch):
     assert cell.seeds == [("camera", ["frame"], True, {"segmenter": "m"})]
 
 
-@pytest.mark.parametrize("problem", list(device_mod.TileStackProblem))
+@pytest.mark.parametrize(
+    "problem",
+    [
+        device_mod.TrackerSeed.UNREADABLE,
+        device_mod.TrackerSeed.NO_TRANSFORM,
+        device_mod.TrackerSeed.Z_STEP_MISMATCH,
+    ],
+)
 def test_a_stack_the_reader_refuses_leaves_the_cell_unseeded(monkeypatch, problem):
-    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: (None, problem))
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: problem)
     cell = _SeedableCell()
 
     assert device_mod.seed_tracker_from_tile(cell, "camera") is problem
@@ -677,14 +685,27 @@ def test_a_stack_the_reader_refuses_leaves_the_cell_unseeded(monkeypatch, proble
 
 
 def test_a_cell_whose_reference_cannot_be_cut_is_left_unseeded(monkeypatch, caplog):
-    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: (["frame"], None))
-    cell = _SeedableCell(cutError=ValueError("too close to the edge"))
+    pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
+    from acq4_automation.feature_tracking import ReferenceOutOfBounds
+
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: ["frame"])
+    cell = _SeedableCell(cutError=ReferenceOutOfBounds("too close to the edge"))
 
     with caplog.at_level("WARNING"):
         result = device_mod.seed_tracker_from_tile(cell, "camera")
 
     assert result is device_mod.TrackerSeed.EDGE
     assert "tile_a" in caplog.text
+
+
+def test_an_error_that_is_not_the_edge_is_not_called_the_edge(monkeypatch):
+    pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
+    # e.g. a failed cell-area calibration: it must surface, not become a fresh reference.
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: ["frame"])
+    cell = _SeedableCell(cutError=ValueError("cell area outside the calibrated range"))
+
+    with pytest.raises(ValueError, match="calibrated"):
+        device_mod.seed_tracker_from_tile(cell, "camera")
 
 
 def test_a_cell_with_no_saved_stack_is_not_seeded(monkeypatch):
@@ -714,7 +735,7 @@ def test_a_cell_that_already_has_a_tracker_is_not_reseeded(monkeypatch):
 def test_verify_cell_records_which_reference_it_checked_against(ctx, monkeypatch, outcome, expected):
     pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
     monkeypatch.setattr(
-        device_mod, "seed_tracker_from_tile", lambda cell, imager, **kw: getattr(device_mod.TrackerSeed, outcome, None) or device_mod.TileStackProblem[outcome]
+        device_mod, "seed_tracker_from_tile", lambda cell, imager, **kw: device_mod.TrackerSeed[outcome]
     )
     entries = []
     ctx.on_log_action = entries.append

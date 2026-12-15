@@ -12,7 +12,6 @@ ctx.pipette is a PatchPipette; the underlying manipulator is ctx.pipette.pipette
 """
 from __future__ import annotations
 
-from enum import Enum
 
 import numpy as np
 import pyqtgraph as pg
@@ -25,7 +24,7 @@ from acq4.util.model_config import segmenter_path
 from acq4.util.task import Stopped, check_stop, run_in_gui_thread, sleep
 
 from ..exceptions import OrchestrationError
-from ..tile_detector import TileStackProblem, load_tile_frames
+from ..tile_detector import TrackerSeed, load_tile_frames
 
 logger = get_logger(__name__)
 
@@ -469,36 +468,30 @@ def snap(ctx, name: str = "image") -> None:
         ).wait()
 
 
-class TrackerSeed(Enum):
-    """Why `seed_tracker_from_tile` did or did not seed a cell's tracker (a
-    `TileStackProblem` stands for a stack it could not use); the value reads as a
-    phrase for an action log."""
-
-    SEEDED = "seeded from the survey stack"
-    ALREADY_INITIALIZED = "the cell already has a tracker"
-    NO_STACK = "the cell records no saved survey stack"
-    EDGE = "the cell is too close to the survey stack's edge"
-
-
-def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed | TileStackProblem:
+def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed:
     """Build `cell`'s tracker reference from the saved survey stack it was detected in.
 
     Returns SEEDED if a tracker was built, otherwise the reason it was not, in
     which case the cell is left with no tracker: it records no saved stack, the
-    stack is unusable (a `TileStackProblem`), or the cell sits too close to the
-    stack's edge to cut. A cell that already has a tracker is left alone.
+    stack is unusable, or the cell sits too close to the stack's edge to cut. A
+    cell that already has a tracker is left alone. Any other error from building
+    the tracker propagates, as it would from `initializeTracker`.
     """
     prefix = getattr(cell, "detection_prefix", None)
     if getattr(cell, "isInitialized", False):
         return TrackerSeed.ALREADY_INITIALIZED
     if prefix is None:
         return TrackerSeed.NO_STACK
-    frames, problem = load_tile_frames(prefix)
-    if frames is None:
-        return problem
+    frames = load_tile_frames(prefix)
+    if isinstance(frames, TrackerSeed):
+        return frames
+    # Imported here, not at module scope: acq4_automation lives in an internal
+    # repository (see verify_cell).
+    from acq4_automation.feature_tracking import ReferenceOutOfBounds
+
     try:
         cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
-    except ValueError:
+    except ReferenceOutOfBounds:
         logger.warning(
             "Could not cut a tracker reference for %r from the survey stack %r",
             cell,
@@ -561,24 +554,19 @@ def verify_cell(ctx) -> None:
             # What the check below runs against, so the action log tells a cell
             # checked against its survey image from one checked against a reference
             # acquired just now (and why that one was not seeded).
-            if seeded is TrackerSeed.SEEDED:
-                origin = "its survey image"
-            elif seeded is TrackerSeed.ALREADY_INITIALIZED:
-                origin = "the reference it already has"
-            else:
-                origin = f"a fresh reference ({seeded.value})"
-            action_entry.set_status(f"checking the cell against {origin}")
+            action_entry.set_status(f"checking the cell against {seeded.value}")
             ctx.cell.initializeTracker(imager, **tracker_kwargs)
         except CellTrackingLost as exc:
             # The tracker could not re-find this cell against its own reference
             # stacks, so the stacks are useless for tracking: the cell has
             # drifted out of reach or died. That is a question about the
             # tissue, not about this action, and the window is what can answer
-            # it. The tracker still holds a stack (a fresh reference it just
-            # acquired, or the prior pass's reference on a re-verify) -- attach
-            # it before tissue_moved raises, so the operator sees what was
-            # captured instead of nothing, distinctly titled so they aren't
-            # misled into thinking the reference verified.
+            # it. The tracker still holds a stack (the survey crop it was seeded
+            # with, a fresh reference it just acquired, or the prior pass's
+            # reference on a re-verify) -- attach it before tissue_moved raises,
+            # so the operator sees what was captured instead of nothing,
+            # distinctly titled so they aren't misled into thinking the
+            # reference verified.
             _attachStackDetails(
                 action_entry, ctx.cell, "Cell Tracker Reference (did not match)"
             )
@@ -586,8 +574,9 @@ def verify_cell(ctx) -> None:
         # Retained for Area 5: the cube around the cell, which is what an
         # operator reads to judge whether the tracker is looking at the right
         # thing. This action is entirely about that reference, so the stack
-        # shown is always the one the check above ran against -- a fresh
-        # reference on the first pass, the carried-over one on a re-verify.
+        # shown is always the one the check above ran against -- the survey crop
+        # for a seeded cell, else a fresh reference on the first pass, or the
+        # carried-over one on a re-verify.
         _attachStackDetails(action_entry, ctx.cell, "Cell Tracker Reference")
 
 

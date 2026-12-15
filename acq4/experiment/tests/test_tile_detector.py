@@ -118,23 +118,11 @@ DETECTED_AREA = 8.4e-11
 
 
 class FakeCell:
-    """Stand-in for acq4_automation's Cell, recording how its tracker was initialized."""
+    """Stand-in for acq4_automation's Cell: a detection's position and score."""
 
     def __init__(self, position):
         self.position = position
         self.score = None
-        self.trackerInits = 0
-        self.trackerStack = None
-        self.trackerUseCellpose = None
-        self.trackerKwargs = {}
-
-    def initializeTrackerFromStack(self, camera, stack, use_cellpose=False, **tracker_kwargs):
-        # Mirror Cell.initializeTrackerFromStack's **tracker_kwargs passthrough so
-        # callers can forward tracker settings without this double knowing each one.
-        self.trackerInits += 1
-        self.trackerStack = stack
-        self.trackerUseCellpose = use_cellpose
-        self.trackerKwargs = tracker_kwargs
 
 
 @pytest.fixture
@@ -860,28 +848,27 @@ def trackerStep():
     return TRACKER_Z_STEP
 
 
-def _savedTile(sliceDir, shape=(3, 4, 5), transform=True, step=TRACKER_Z_STEP, fileTransform=False, data=None):
+def _savedTile(sliceDir, shape=(3, 4, 5), transform=True, step=TRACKER_Z_STEP, data=None):
     """A real tile stack on disk, saved (z, y, x) and indexed like the detector's; returns its prefix.
 
-    `transform` puts the transform on the index entry, `fileTransform` in the stack file."""
+    `transform` writes the detector's transform into the stack file, as it does."""
     from MetaArray import MetaArray
 
     tiles = sliceDir.getDir("tiles", create=True)
     if data is None:
         data = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape)
     state = tile_detector._stack_transform(_frames(data.shape[0]), step).save_state()
-    info = [{"name": "z"}, {"name": "y"}, {"name": "x"}, {"transform": state} if fileTransform else {}]
+    info = [{"name": "z"}, {"name": "y"}, {"name": "x"}, {"transform": state} if transform else {}]
     MetaArray(data, info=info).write(os.path.join(tiles.name(), "tile_a.ma"))
-    tiles.indexFile("tile_a.ma", info={"transform": state} if transform else {})
+    tiles.indexFile("tile_a.ma")
     return os.path.join(tiles.name(), "tile_a"), data
 
 
 def test_the_saved_tile_stack_is_read_back_as_placed_frames(sliceDir, trackerStep):
     prefix, data = _savedTile(sliceDir)
 
-    frames, problem = tile_detector.load_tile_frames(prefix)
+    frames = tile_detector.load_tile_frames(prefix)
 
-    assert problem is None
     assert len(frames) == data.shape[0]
     for i, frame in enumerate(frames):
         # Frame data is (x, y); the file is (z, y, x).
@@ -905,8 +892,7 @@ def test_a_tile_stack_reference_is_centred_on_the_cell(sliceDir, trackerStep):
     zi, yi, xi = 20, 80, 80
     data[zi, yi, xi] = 1000
     prefix, _ = _savedTile(sliceDir, data=data)
-    frames, problem = tile_detector.load_tile_frames(prefix)
-    assert problem is None
+    frames = tile_detector.load_tile_frames(prefix)
     target = frames[zi].globalTransform().map((xi, yi, 0))
 
     roi, _, center = CameraCellTracker.__new__(CameraCellTracker)._extract_object_roi(frames, target, single=False)
@@ -922,38 +908,26 @@ def test_a_stack_at_another_z_step_is_not_used(sliceDir, trackerStep, caplog):
     prefix, _ = _savedTile(sliceDir, step=2 * TRACKER_Z_STEP)
 
     with caplog.at_level("WARNING"):
-        frames, problem = tile_detector.load_tile_frames(prefix)
+        result = tile_detector.load_tile_frames(prefix)
 
-    assert frames is None
-    assert problem is tile_detector.TileStackProblem.Z_STEP_MISMATCH
-    assert "tile_a.ma" in caplog.text and "2e-06" in caplog.text and "1e-06" in caplog.text
+    assert result is tile_detector.TrackerSeed.Z_STEP_MISMATCH
+    assert "tile_a.ma" in caplog.text and "2e-06" in caplog.text
 
 
-def test_a_saved_stack_with_no_transform_is_not_used(sliceDir):
+def test_a_saved_stack_with_no_transform_is_not_used(sliceDir, trackerStep):
     prefix, _ = _savedTile(sliceDir, transform=False)
-    assert tile_detector.load_tile_frames(prefix) == (None, tile_detector.TileStackProblem.NO_TRANSFORM)
+    assert tile_detector.load_tile_frames(prefix) is tile_detector.TrackerSeed.NO_TRANSFORM
 
 
-def test_the_transform_saved_in_the_stack_file_is_used_when_the_index_has_none(sliceDir, trackerStep):
-    prefix, data = _savedTile(sliceDir, transform=False, fileTransform=True)
-
-    frames, problem = tile_detector.load_tile_frames(prefix)
-
-    assert problem is None
-    assert len(frames) == data.shape[0]
-
-
-def test_the_transform_in_the_stack_file_wins_over_the_index_entrys(sliceDir, trackerStep):
-    prefix, _ = _savedTile(sliceDir, fileTransform=True)
-    # The index entry now disagrees with the file; the file is what detection used.
-    tiles = sliceDir.getDir("tiles")
-    tiles.indexFile(
-        "tile_a.ma", info={"transform": tile_detector._stack_transform(_frames(3), 2 * TRACKER_Z_STEP).save_state()}
+def test_the_index_entrys_transform_is_not_a_substitute_for_the_stack_files(sliceDir, trackerStep):
+    prefix, _ = _savedTile(sliceDir, transform=False)
+    # The file is what detection used; an index entry that has a transform of its own
+    # does not stand in for the file having none.
+    sliceDir.getDir("tiles").indexFile(
+        "tile_a.ma", info={"transform": tile_detector._stack_transform(_frames(3), TRACKER_Z_STEP).save_state()}
     )
 
-    frames, problem = tile_detector.load_tile_frames(prefix)
-
-    assert problem is None
+    assert tile_detector.load_tile_frames(prefix) is tile_detector.TrackerSeed.NO_TRANSFORM
 
 
 def test_a_stack_deleted_after_indexing_is_unreadable(sliceDir, trackerStep, caplog):
@@ -963,7 +937,7 @@ def test_a_stack_deleted_after_indexing_is_unreadable(sliceDir, trackerStep, cap
     with caplog.at_level("WARNING"):
         result = tile_detector.load_tile_frames(prefix)
 
-    assert result == (None, tile_detector.TileStackProblem.UNREADABLE)
+    assert result is tile_detector.TrackerSeed.UNREADABLE
     assert "tile_a.ma" in caplog.text
 
 
@@ -972,7 +946,7 @@ def test_a_truncated_stack_is_unreadable(sliceDir, trackerStep):
     with open(f"{prefix}.ma", "r+b") as f:
         f.truncate(60)
 
-    assert tile_detector.load_tile_frames(prefix) == (None, tile_detector.TileStackProblem.UNREADABLE)
+    assert tile_detector.load_tile_frames(prefix) is tile_detector.TrackerSeed.UNREADABLE
 
 
 # -- detections the tracker could not cut a reference for ------------------
@@ -1031,6 +1005,13 @@ def test_detection_keeps_exactly_the_cells_their_saved_stack_can_seed(
     seeded = seed_tracker_from_tile(cell, None)
     assert seeded is (TrackerSeed.SEEDED if kept else TrackerSeed.EDGE)
     assert cell.isInitialized is kept
+    if kept:
+        # The 40 um lateral box at 0.32 um/px is 125 px each way, in the planes of a
+        # stack that is wider (200) than tall (160): swapping x and y would not fit it.
+        # (Within a voxel: the tracker truncates the box's float size, so it may come
+        # out 124 on an axis.)
+        shape = cell._tracker.motion_estimator.original_object_stack.data.shape
+        assert shape == pytest.approx((20, 125, 125), abs=1)
 
 
 def test_without_a_saved_stack_no_detection_is_dropped(monkeypatch, trackerStep):
