@@ -6,7 +6,7 @@ import os
 
 import numpy as np
 import pytest
-from coorx import SRT3DTransform
+from coorx import Point, SRT3DTransform
 from pyqtgraph.configfile import readConfigFile
 
 import acq4.util.DataManager as dm
@@ -117,9 +117,7 @@ DETECTED_AREA = 8.4e-11
 
 
 class FakeCell:
-    """Stand-in for acq4_automation's Cell; `trackerFails` makes tracker init raise."""
-
-    trackerFails = False
+    """Stand-in for acq4_automation's Cell, recording how its tracker was initialized."""
 
     def __init__(self, position):
         self.position = position
@@ -136,8 +134,6 @@ class FakeCell:
         self.trackerStack = stack
         self.trackerUseCellpose = use_cellpose
         self.trackerKwargs = tracker_kwargs
-        if self.trackerFails:
-            raise ValueError("cell too close to the stack edge")
 
 
 @pytest.fixture
@@ -433,29 +429,6 @@ def test_detection_is_asked_for_every_cell_it_found(monkeypatch):
     assert calls[0]["n"] is None
 
 
-def test_detection_drops_what_the_tracker_could_not_cut_a_reference_for(monkeypatch):
-    pytest.importorskip(
-        "acq4_automation",
-        reason="needs acq4_automation's real object_detection module to monkeypatch",
-    )
-    from acq4_automation import object_detection
-    from acq4_automation.feature_tracking import CameraCellTracker
-
-    frames = _wideFrames()
-    transform = tile_detector._stack_transform(frames, STEP_Z)
-    inside = (transform.map((100, 80, 15)), 0.8, 1.5e-16, DETECTED_AREA)
-    # Past detect_neurons' own 10 um trim, inside the tracker's lateral margin.
-    edge = (transform.map((45, 80, 15)), 0.9, 1.5e-16, DETECTED_AREA)
-    assert 45 * STACK_PIXEL < CameraCellTracker._ROI_MARGIN[0]
-    monkeypatch.setattr(object_detection, "detect_neurons", lambda stack, **kw: [edge, inside])
-
-    out = tile_detector._detect(
-        frames, xy_scale=STACK_PIXEL, z_scale=STEP_Z, models={}, min_volume_m3=0.0
-    )
-
-    assert out == [inside]
-
-
 def test_step_z_reaches_acquisition_and_detection(monkeypatch):
     # step_z must reach both _acquire and _detect unchanged. The default is
     # 1e-6, so a non-default value is required to catch a hard-coded 1e-6 in
@@ -527,9 +500,9 @@ STACK_PIXEL = 0.32e-6
 STEP_Z = 2e-6
 
 
-def _frames(n=3, affine=True):
+def _frames(n=3, affine=True, step=STEP_Z):
     """A synthetic z-stack of real Frames shaped like acquire_z_stack's output: each
-    frame one step further along z than the last, with a known transform.
+    frame `step` further along z than the last, with a known transform.
 
     Real frames carry an AffineTransform whose z column is the unit z direction times
     the step (see stamp_z_stack_planes); `affine=False` gives plain SRT frames."""
@@ -537,14 +510,14 @@ def _frames(n=3, affine=True):
     for i in range(n):
         transform = SRT3DTransform(
             scale=(STACK_PIXEL, STACK_PIXEL, 1.0),
-            offset=(STACK_OFFSET[0], STACK_OFFSET[1], STACK_OFFSET[2] + i * STEP_Z),
+            offset=(STACK_OFFSET[0], STACK_OFFSET[1], STACK_OFFSET[2] + i * step),
             from_cs="frame",
             to_cs="global",
         )
         if affine:
             transform = transform.as_affine()
             m = transform.matrix
-            m[:, 2] = m[:, 2] / np.linalg.norm(m[:, 2]) * STEP_Z
+            m[:, 2] = m[:, 2] / np.linalg.norm(m[:, 2]) * step
             transform.matrix = m
         frames.append(Frame(np.zeros((4, 4)), {"transform": transform}))
     return frames
@@ -1032,42 +1005,73 @@ def test_a_truncated_stack_leaves_the_cell_unseeded(sliceDir, trackerStep):
     assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.UNREADABLE
 
 
-def test_a_cell_too_close_to_the_stack_edge_is_left_unseeded(sliceDir, trackerStep):
-    prefix, _ = _savedTile(sliceDir)
-    cell = _surveyCell(prefix)
-    cell.trackerFails = True
-    cell._tracker = "half-built"
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.EDGE
-    assert cell._tracker is None
-
-
 # -- detections the tracker could not cut a reference for ------------------
 
+# A stack at the tracker's z step, (x, y, z) = (200, 160, 30) voxels: room for the
+# tracker's 125 x 125 x 20 voxel reference box (20 um / 0.32 um and 10 um / 1 um
+# either side of the cell), with some to spare.
+WIDE_SHAPE = (200, 160, 30)
 
-def _wideFrames(n=30, size=(200, 160)):
-    frames = _frames(n)
-    return [Frame(np.zeros(size), f.info()) for f in frames]
+
+def _wideFrames(step=TRACKER_Z_STEP):
+    frames = _frames(WIDE_SHAPE[2], step=step)
+    return [Frame(np.zeros(WIDE_SHAPE[:2]), f.info()) for f in frames]
+
+
+def _detectedAt(monkeypatch, frames, index, z_scale=TRACKER_Z_STEP, save_prefix="tile_a"):
+    """The global position of one detection at voxel `index` of `frames`, and
+    whether `_detect` hands it back."""
+    from acq4_automation import object_detection
+
+    position = tile_detector._stack_transform(frames, z_scale).map(index)
+    result = (position, 0.8, 1.5e-16, DETECTED_AREA)
+    monkeypatch.setattr(object_detection, "detect_neurons", lambda stack, **kw: [result])
+    out = tile_detector._detect(
+        frames, xy_scale=STACK_PIXEL, z_scale=z_scale, models={}, min_volume_m3=0.0, save_prefix=save_prefix
+    )
+    return position, out == [result]
 
 
 @pytest.mark.parametrize(
     "index, kept",
     [
-        ((100, 80, 15), True),
-        ((63, 63, 5), True),  # exactly the margin: 20 um / 0.32 um = 62.5 px, 10 um / 2 um = 5 planes
-        ((136, 96, 24), True),
-        ((62, 80, 15), False),  # low x
-        ((137, 80, 15), False),  # high x
-        ((100, 62, 15), False),  # low y
-        ((100, 97, 15), False),  # high y
-        ((100, 80, 4), False),  # low z
-        ((100, 80, 25), False),  # high z
+        ((100, 80, 15), True),  # interior
+        ((40, 80, 15), False),  # inside the tracker's 20 um lateral margin of the low-x face
+        ((100, 20, 15), False),  # low-y face
+        ((100, 80, 3), False),  # inside its 10 um z margin of the first plane
+        # As close to the far faces: the tracker shifts its box back inside the stack.
+        ((160, 80, 15), True),
+        ((100, 140, 15), True),
+        ((100, 80, 27), True),
     ],
 )
-def test_detections_inside_the_trackers_margin_of_an_edge_are_dropped(index, kept):
-    frames = _wideFrames()
-    position = tile_detector._stack_transform(frames, STEP_Z).map(index)
-    results = [(position, 0.8, 1.5e-16, DETECTED_AREA)]
+def test_detection_keeps_exactly_the_cells_their_saved_stack_can_seed(
+    monkeypatch, sliceDir, trackerStep, index, kept
+):
+    from acq4_automation.feature_tracking.cell import Cell
 
-    out = tile_detector._within_margin(frames, STEP_Z, results, (20e-6, 20e-6, 10e-6))
+    position, wasKept = _detectedAt(monkeypatch, _wideFrames(), index)
+    assert wasKept is kept
 
-    assert out == (results if kept else [])
+    # Seeding a real cell from the stack as saved agrees, and a cut that fails
+    # leaves the cell with no tracker for verify_cell to mistake for a seeded one.
+    prefix, _ = _savedTile(sliceDir, data=np.zeros(WIDE_SHAPE[::-1], dtype=np.uint16))
+    cell = Cell(Point(np.asarray(position), "global"))
+    cell.detection_prefix = prefix
+    seeded = tile_detector.seed_tracker_from_tile(cell, None)
+    assert seeded is (tile_detector.TrackerSeed.SEEDED if kept else tile_detector.TrackerSeed.EDGE)
+    assert cell.isInitialized is kept
+
+
+def test_without_a_saved_stack_no_detection_is_dropped(monkeypatch, trackerStep):
+    # Nothing can be seeded from a stack that is not kept, so an edge cell still
+    # gets a fresh reference and has no reason to be dropped.
+    _, wasKept = _detectedAt(monkeypatch, _wideFrames(), (40, 80, 15), save_prefix=None)
+    assert wasKept
+
+
+def test_a_stack_seeding_would_refuse_drops_no_detection(monkeypatch, trackerStep):
+    # At another z step seeding refuses the whole stack, so its cells all get fresh references.
+    frames = _wideFrames(step=2 * TRACKER_Z_STEP)
+    _, wasKept = _detectedAt(monkeypatch, frames, (40, 80, 15), z_scale=2 * TRACKER_Z_STEP)
+    assert wasKept

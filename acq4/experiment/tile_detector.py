@@ -321,8 +321,6 @@ def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed:
             prefix,
             exc_info=True,
         )
-        # initializeTrackerFromStack assigns the tracker before cutting its reference.
-        cell._tracker = None
         return TrackerSeed.EDGE
     return TrackerSeed.SEEDED
 
@@ -337,7 +335,6 @@ def _saved_tile_frames(prefix) -> tuple[list | None, TrackerSeed | None]:
     from acq4_automation.feature_tracking import CameraCellTracker
 
     from acq4.util.DataManager import getFileHandle
-    from acq4.util.imaging.frame import Frame
 
     name = f"{prefix}{_TILE_STACK_SUFFIX}"
     try:
@@ -355,26 +352,43 @@ def _saved_tile_frames(prefix) -> tuple[list | None, TrackerSeed | None]:
         logger.warning("The survey stack %r records no transform", name)
         return None, TrackerSeed.NO_TRANSFORM
     transform = load_transform(state).as_affine()
-    step = transform.matrix[:, 2]
-    # The tracker resamples whatever it is given as though it were spaced at its own
-    # step, so a stack at any other spacing would put the reference at the wrong depth.
-    trackerStep = CameraCellTracker._ROI_Z_STEP
-    if not math.isclose(float(np.linalg.norm(step)), trackerStep, rel_tol=1e-6):
+    if not _is_tracker_z_step(transform):
         logger.warning(
             "The survey stack %r has a z step of %.3g m, not the tracker's %.3g m; "
             "not seeding from it",
             name,
-            np.linalg.norm(step),
-            trackerStep,
+            np.linalg.norm(transform.matrix[:, 2]),
+            CameraCellTracker._ROI_Z_STEP,
         )
         return None, TrackerSeed.Z_STEP_MISMATCH
+    return _plane_frames(transform, data), None
+
+
+def _is_tracker_z_step(transform) -> bool:
+    """Whether the stack `transform` places is spaced at the tracker's own z step.
+
+    The tracker resamples whatever it is given as though it were spaced at its own
+    step, so a stack at any other spacing would put the reference at the wrong depth.
+    """
+    from acq4_automation.feature_tracking import CameraCellTracker
+
+    step = float(np.linalg.norm(transform.matrix[:, 2]))
+    return math.isclose(step, CameraCellTracker._ROI_Z_STEP, rel_tol=1e-6)
+
+
+def _plane_frames(transform, data) -> list:
+    """One Frame per (y, x) plane of `data`, plane i placed by `transform` moved i z
+    steps along; the frames seeding hands the tracker."""
+    from acq4.util.imaging.frame import Frame
+
+    step = transform.matrix[:, 2]
     frames = []
     # Saved as (z, y, x); a Frame's data is (x, y).
     for i, plane in enumerate(data):
         planeTransform = transform.copy()
         planeTransform.offset = transform.offset + i * step
         frames.append(Frame(plane.T, {"transform": planeTransform}))
-    return frames, None
+    return frames
 
 
 def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:
@@ -396,12 +410,20 @@ def _acquire(camera, start_z: float, stop_z: float, step_z: float) -> list:
 
 
 def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -> list:
-    """Every (position, score, volume, cross-section) candidate in `stack`, best first.
+    """The (position, score, volume, cross-section) candidates in `stack`, best first.
 
     `save_prefix` is what makes the detector keep the stack it was given and the
     cellpose mask it derived; without one, both are destroyed as soon as the
     candidates have been extracted from them, which for a survey means every
     tile's imagery is discarded the moment its cells exist.
+
+    A kept stack is what each cell's tracker is later seeded from
+    (`seed_tracker_from_tile`), so when there is one, the candidates the tracker
+    could not cut a reference for out of it are dropped: the tracker is asked
+    (`CameraCellTracker.can_cut_reference`) about the very frames seeding would
+    hand it. Without a kept stack, or with one at a z step seeding refuses, nothing
+    can be seeded from it and every candidate is returned -- such a cell gets a
+    fresh reference instead, which an edge does not prevent.
 
     `n=None` asks for all of them rather than the handful that will be queued,
     and that is deliberate: `n` slices a list already ordered best-first, so
@@ -430,21 +452,15 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
         save_prefix=save_prefix,
         **models,
     )
-    # detect_neurons trims 10 um from every face; the tracker's reference cube
-    # needs more laterally.
-    return _within_margin(stack, z_scale, results, CameraCellTracker._ROI_MARGIN)
-
-
-def _within_margin(stack, z_scale, results, margin) -> list:
-    """The detections at least `margin` (x, y, z in metres) inside every face of `stack`."""
-    transform = _stack_transform(stack, z_scale)
-    reach = np.asarray(margin) / np.abs(transform.scale)
-    last = np.array([*stack[0].data().shape, len(stack)]) - 1
-    kept = []
-    for result in results:
-        index = np.asarray(transform.inverse.map(np.asarray(result[0], dtype=float)))
-        if np.all(index >= reach) and np.all(index <= last - reach):
-            kept.append(result)
+    if save_prefix is None:
+        return results
+    transform = _stack_transform(stack, z_scale).as_affine()
+    if not _is_tracker_z_step(transform):
+        return results
+    # The saved stack read back as seeding reads it: the same planes, placed by the
+    # transform the detector saves alongside them.
+    frames = _plane_frames(transform, [frame.data().T for frame in stack])
+    kept = [result for result in results if CameraCellTracker.can_cut_reference(frames, result[0])]
     if len(kept) < len(results):
         logger.info(
             "Dropped %d of %d detections too close to the stack edge to track",
