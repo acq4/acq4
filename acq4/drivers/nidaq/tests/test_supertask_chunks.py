@@ -46,13 +46,9 @@ def makeSuperTask(nPts, daq=None):
     return st
 
 
-def raiseError(exc):
-    raise exc
-
-
 def runToCompletion(st, chunkSize=None, handler=None):
     if handler is not None:
-        st.setChunkHandler(chunkSize, handler, raiseError)
+        st.setChunkHandler(chunkSize, handler)
     st.start()
     waitUntil(st.isDone)
     st.stop()
@@ -160,25 +156,28 @@ def test_chunked_run_matches_unchunked_run():
     assert readerThreads() == []
 
 
-def test_failing_handler_stops_chunked_reads_and_is_reported_once():
+def test_failing_handler_ends_the_reader_and_is_raised_by_every_read():
     nPts, chunk = 5000, 500
     st = makeSuperTask(nPts)
-    calls, errors = [], []
+    calls = []
 
     def onChunk(nRead):
         calls.append(nRead)
         raise RuntimeError("handler broke")
 
-    st.setChunkHandler(chunk, onChunk, errors.append)
+    st.setChunkHandler(chunk, onChunk)
     st.start()
+    stops = recordTaskStops(st)
     waitUntil(lambda: readerThreads() == [])
     assert st.samplesRead() == chunk
     waitUntil(st.isDone)
-    st.stop()
-
+    with pytest.raises(RuntimeError, match="chunk reader failed") as excInfo:
+        st.stop()
+    assert str(excInfo.value.__cause__) == "handler broke"
+    assert len(stops) == len(st.tasks), "NI tasks must be stopped even when the reader failed"
+    with pytest.raises(RuntimeError, match="chunk reader failed"):
+        st.getResult(AI_CHANS[0])
     assert calls == [chunk]
-    assert [str(e) for e in errors] == ["handler broke"]
-    assertMatchesMockData(st.getResult(), nPts)  # the final read gets the rest
 
 
 def test_reader_outliving_the_join_timeout_is_logged_and_exits_at_its_next_check(superTaskLog, monkeypatch):
@@ -192,7 +191,7 @@ def test_reader_outliving_the_join_timeout_is_logged_and_exits_at_its_next_check
         entered.set()
         release.wait(5)
 
-    st.setChunkHandler(1000, onChunk, raiseError)
+    st.setChunkHandler(1000, onChunk)
     st.start()
     (reader,) = readerThreads()
     try:
@@ -233,7 +232,7 @@ def test_abort_mid_run_joins_reader_before_stopping_tasks():
         calls.append(nRead)
         firstChunk.set()
 
-    st.setChunkHandler(1000, onChunk, raiseError)
+    st.setChunkHandler(1000, onChunk)
     st.start()
     (reader,) = readerThreads()
     stops = recordTaskStops(st, reader)
@@ -266,7 +265,7 @@ def test_reader_waits_on_unstarted_clock_and_stops_promptly():
             return orig(out, offset, timeout)
         st.tasks[key].readInto = readInto
     calls = []
-    st.setChunkHandler(500, calls.append, raiseError)
+    st.setChunkHandler(500, calls.append)
     st.start()
     (reader,) = readerThreads()
 
@@ -281,11 +280,11 @@ def test_reader_waits_on_unstarted_clock_and_stops_promptly():
     assert not reader.is_alive()
 
 
-def test_read_error_ends_reader_and_is_reported_by_final_read():
+def test_read_error_ends_reader_and_is_raised_by_the_final_read():
     nPts = 5000
     st = makeSuperTask(nPts)
     task = st.tasks[DI_KEY]
-    reads, errors = [], []
+    reads = []
 
     def readInto(out, offset, timeout, orig=task.readInto):
         reads.append(offset)
@@ -295,16 +294,16 @@ def test_read_error_ends_reader_and_is_reported_by_final_read():
 
     task.readInto = readInto
     stops = recordTaskStops(st)
-    st.setChunkHandler(500, lambda n: None, errors.append)
+    st.setChunkHandler(500, lambda n: None)
     st.start()
     waitUntil(lambda: readerThreads() == [])
-    assert [str(e) for e in errors] == ["boom"]
     nReads = len(reads)
 
     waitUntil(st.isDone)
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(RuntimeError, match="chunk reader failed") as excInfo:
         st.stop()
-    assert len(reads) == nReads + 1, "final read should retry only the unread remainder"
+    assert str(excInfo.value.__cause__) == "boom"
+    assert len(reads) == nReads, "the final read must not read on after the reader failed"
     assert len(stops) == len(st.tasks), "NI tasks must be stopped even when the final read fails"
 
 
@@ -357,7 +356,7 @@ def test_rerun_keeps_previous_result():
 def test_chunk_size_validation():
     st = makeSuperTask(100)
     with pytest.raises(ValueError):
-        st.setChunkHandler(0, lambda n: None, raiseError)
+        st.setChunkHandler(0, lambda n: None)
 
 
 def test_reader_outliving_its_run_touches_nothing_of_the_next_run(superTaskLog, monkeypatch):
@@ -379,7 +378,7 @@ def test_reader_outliving_its_run_touches_nothing_of_the_next_run(superTaskLog, 
 
     diTask.readInto = readInto
     calls = []
-    st.setChunkHandler(500, lambda n: calls.append((threading.current_thread(), n)), raiseError)
+    st.setChunkHandler(500, lambda n: calls.append((threading.current_thread(), n)))
     st.start()
     (oldReader,) = readerThreads()
     try:
@@ -396,38 +395,6 @@ def test_reader_outliving_its_run_touches_nothing_of_the_next_run(superTaskLog, 
     assert [n for thread, n in calls if thread is oldReader] == []
     assert st.samplesRead() == nPts
     assertMatchesMockData(st.getResult(), nPts)
-
-
-def test_reader_abandoned_in_a_read_that_then_fails_reports_nothing(superTaskLog, monkeypatch):
-    """A failure after its run was stopped is not reported: it would be filed under the next run."""
-    monkeypatch.setattr(superTaskModule, "_READER_JOIN_TIMEOUT", 0.05)
-    st = makeSuperTask(5000)
-    diTask = st.tasks[DI_KEY]
-    entered, release = threading.Event(), threading.Event()
-    hang = [True]
-
-    def readInto(out, offset, timeout, orig=diTask.readInto):
-        if hang[0]:
-            hang[0] = False
-            entered.set()
-            assert release.wait(5)
-            raise RuntimeError("device went away")
-        orig(out, offset, timeout)
-
-    diTask.readInto = readInto
-    errors = []
-    st.setChunkHandler(500, lambda n: None, errors.append)
-    st.start()
-    (reader,) = readerThreads()
-    try:
-        assert entered.wait(2)
-        st.stop(abort=True)
-        assert len(superTaskLog) == 1 and reader.is_alive()
-    finally:
-        release.set()
-    reader.join(2)
-    assert not reader.is_alive()
-    assert errors == []
 
 
 @pytest.mark.parametrize("chunkSize", [None, 300])

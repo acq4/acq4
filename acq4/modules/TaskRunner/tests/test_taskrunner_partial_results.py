@@ -2,7 +2,6 @@
 
 import importlib
 import logging
-import math
 import threading
 import time
 from types import SimpleNamespace
@@ -13,13 +12,12 @@ import pyqtgraph as pg
 import pyqtgraph.configfile as configfile
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.Device import DeviceTask, TaskGui
-from acq4.modules.TaskRunner.TaskRunner import TaskRunner, TaskThread, partialUpdateReport
+from acq4.modules.TaskRunner.TaskRunner import TaskRunner, TaskThread
 from acq4.modules.TaskRunner.analysisModules.AnalysisModule import AnalysisModule
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot
 from acq4.util import Qt
-from acq4.util.partial_results import EMITTER_THREAD_PREFIX, SettleSpec, partialFailureMessage
+from acq4.util.partial_results import EMITTER_THREAD_PREFIX
 
-INF = math.inf
 taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
 
 
@@ -39,9 +37,6 @@ class _StreamingDeviceTask(DeviceTask):
         self.acquired = 0
         self._collected = threading.Event()  # a partial with every chunk was asked for
         self._reader = None
-
-    def settleSpecs(self):
-        return {'ch': SettleSpec(0.01, 'causal')}
 
     def partialResult(self):
         n = self.acquired
@@ -151,84 +146,17 @@ def runner(qtbot, tmp_path, monkeypatch):
     tr.win.close()
 
 
-# ---- partialUpdateReport ---------------------------------------------------------------------
-
-def test_report_matches_documented_layout():
-    specs = {'Clamp1': {
-        'primary': SettleSpec(INF, 'fixed frame count'),
-        'secondary': SettleSpec(0.034),
-    }}
-    assert partialUpdateReport(0.05, specs) == (
-        "Clamp1\n"
-        "  primary:   no updates until the task ends (fixed frame count)\n"
-        "  secondary: 84 ms expected lag"
-    )
-
-
-def test_report_lists_every_device_and_lag_reasons():
-    specs = {
-        'Clamp1': {'primary': SettleSpec(0.0, 'causal')},
-        'Camera': {'frames': SettleSpec(INF, 'waits for the exposure channel')},
-    }
-    assert partialUpdateReport(0.1, specs) == (
-        "Clamp1\n"
-        "  primary: 100 ms expected lag (causal)\n"
-        "Camera\n"
-        "  frames: no updates until the task ends (waits for the exposure channel)"
-    )
-
-
-def test_report_device_level_component_first():
-    specs = {'DAQ': {'ai0': SettleSpec(0.0), '': SettleSpec(INF, 'chunk exceeds the record')}}
-    assert partialUpdateReport(0.05, specs) == (
-        "DAQ\n"
-        "  no updates until the task ends (chunk exceeds the record)\n"
-        "  ai0: 50 ms expected lag"
-    )
-
-
-@pytest.mark.parametrize('interval, specs', [
-    (0.05, {}),
-    (0.05, {'Clamp1': {'primary': SettleSpec(0.0), 'secondary': SettleSpec(0.034)}}),
-    (None, {'Clamp1': {'primary': SettleSpec(INF, 'fixed frame count')}}),  # updates off
-])
-def test_report_nothing_to_report(interval, specs):
-    assert partialUpdateReport(interval, specs) == ''
-
-
-def test_report_errors_shown_even_without_spec_problems():
-    specs = {'Clamp1': {'primary': SettleSpec(0.0)}}
-    text = partialUpdateReport(0.05, specs, ["handler removed", "device disabled"])
-    assert text == "Errors\n  handler removed\n  device disabled"
-    assert partialUpdateReport(None, {}, ["x"]) == "Errors\n  x"
-
-
-def test_report_errors_follow_spec_problems():
-    specs = {'Clamp1': {'primary': SettleSpec(INF)}}
-    assert partialUpdateReport(0.05, specs, ["boom"]) == (
-        "Clamp1\n  primary: no updates until the task ends\nErrors\n  boom"
-    )
-
-
 # ---- TaskThread ------------------------------------------------------------------------------
 
 def _runThread(qtbot, manager, cmd):
     thread = TaskThread(SimpleNamespace(manager=manager, _reduceMemoryUsage=False))
-    rec = SimpleNamespace(
-        partials=[], partialThreads=set(), specs=[], errors=[], errorThreads=[], frames=[]
-    )
+    rec = SimpleNamespace(partials=[], partialThreads=set(), frames=[])
 
     def onPartial(frame):
         rec.partials.append(frame)
         rec.partialThreads.add(threading.current_thread().name)
 
-    def onErrors(errors):
-        rec.errors.append(errors)
-        rec.errorThreads.append(threading.current_thread().name)
-
     thread.sigPartialFrame.connect(onPartial, type=Qt.Qt.DirectConnection)
-    thread.sigSettleSpecs.connect(lambda interval, specs: rec.specs.append((interval, specs)))
-    thread.sigPartialResultErrors.connect(onErrors, type=Qt.Qt.DirectConnection)
     thread.sigNewFrame.connect(rec.frames.append)
     thread.startTask(cmd)
     assert thread.wait(5000)
@@ -259,42 +187,24 @@ def test_task_thread_emits_partial_frames(qtbot, tmp_path):
         assert frame['params'] == {}
         assert frame['cmd'] is cmd
         assert set(frame['result']) == {'protocol', 'Dev'}
-    assert rec.specs == [(0.05, {'Dev': {'ch': SettleSpec(0.01, 'causal')}})]
     assert rec.frames[0]['result']['Dev'] is devTask.result
-    assert rec.errors == []
 
 
 def test_task_thread_inert_without_update_interval(qtbot, tmp_path):
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     rec = _runThread(qtbot, manager, _cmd(nPartials=5))
     assert rec.partials == []
-    assert rec.specs == [(None, {})]
-    assert rec.errors == []
 
 
-def test_task_thread_reports_partial_result_errors(qtbot, tmp_path, caplog):
-    """The only device failing: the error goes out live, with a frame that holds only 'protocol'."""
+def test_task_thread_partial_failure_is_logged_and_the_final_frame_arrives(qtbot, tmp_path, caplog):
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     with caplog.at_level(logging.ERROR, logger='acq4'):
         rec = _runThread(qtbot, manager, _cmd({'updateInterval': 0.05}, nPartials=3, failPartial=True))
-    (msg,) = [r.getMessage() for r in caplog.records]
-    assert "device 'Dev'" in msg and 'partial failure' in msg
-    assert rec.errors[0] == [msg] and all(errors == [msg] for errors in rec.errors)
-    assert rec.errorThreads[0].startswith(EMITTER_THREAD_PREFIX)
-    assert [set(frame['result']) for frame in rec.partials] == [{'protocol'}]
-
-
-def test_task_thread_reports_partial_result_errors_while_the_task_runs(qtbot, tmp_path, caplog):
-    manager = _FakeManager(str(tmp_path), devNames=['Dev', 'Bad'])
-    cmd = _cmd({'updateInterval': 0.05}, nPartials=5)
-    cmd['Bad'] = {'nPartials': 5, 'failPartial': True}
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        rec = _runThread(qtbot, manager, cmd)
-    (msg,) = [r.getMessage() for r in caplog.records]
-    assert "device 'Bad'" in msg
-    assert all(errors == [msg] for errors in rec.errors)  # each time, the run's errors so far
-    assert rec.errorThreads[0].startswith(EMITTER_THREAD_PREFIX)  # delivered with a partial frame
-    assert rec.partials[-1]['result']['Dev'].settlement()['ch'] == 5
+    (record,) = caplog.records
+    assert record.getMessage() == "Partial results stopped for this run"
+    assert str(record.exc_info[1]) == "partial failure"
+    assert rec.partials == []
+    assert rec.frames[0]['result']['Dev'] is manager.tasks[0].tasks['Dev'].result
 
 
 # ---- TaskRunner module -----------------------------------------------------------------------
@@ -351,60 +261,11 @@ def test_task_files_round_trip_and_old_files_get_defaults(runner, tmp_path):
     assert ui.protoUpdateIntervalSpin.value() == pytest.approx(0.05)
 
 
-def test_warning_indicator(qtbot, runner):
-    btn = runner.ui.protoUpdateWarnBtn
-    assert btn.text() == '!'
-    assert not btn.isCheckable()
-    assert btn.isHidden()
-
-    problem = {'Clamp1': {'primary': SettleSpec(INF, 'fixed frame count'), 'secondary': SettleSpec(0.034)}}
-    runner.taskSettleSpecs(0.05, problem)
-    assert not btn.isHidden()
-    assert btn.toolTip() == partialUpdateReport(0.05, problem)
-    assert 'border: 2px solid #F00' in btn.styleSheet()
-
-    runner.showPartialUpdateReport()
-    qtbot.waitUntil(Qt.QToolTip.isVisible, timeout=2000)
-    assert Qt.QToolTip.text() == btn.toolTip()
-    Qt.QToolTip.hideText()
-
-    fine = {'Clamp1': {'primary': SettleSpec(0.0)}}
-    runner.taskSettleSpecs(0.05, fine)  # next task start resets
-    assert btn.isHidden()
-
-    runner.taskPartialResultErrors(["handler removed"])
-    assert not btn.isHidden()
-    assert btn.toolTip() == partialUpdateReport(0.05, fine, ["handler removed"])
-
-    # errors outlive later task starts in the same sequence or loop, without duplicates
-    runner.taskSettleSpecs(0.05, fine)
-    runner.taskPartialResultErrors(["handler removed", "device disabled"])
-    assert btn.toolTip() == partialUpdateReport(0.05, fine, ["handler removed", "device disabled"])
-
-    runner.clearPartialResultErrors()  # the user starts a new run
-    assert btn.isHidden()
-
-    runner.taskSettleSpecs(None, {})
-    assert btn.isHidden()
-    assert btn.toolTip() == ''
-
-
-def test_partial_result_errors_shown_are_capped(runner):
-    msgs = [f"error {i}" for i in range(runner.maxPartialResultErrors + 5)]
-    runner.taskSettleSpecs(0.05, {})
-    runner.taskPartialResultErrors(msgs)
-    shown = partialUpdateReport(0.05, {}, msgs[-runner.maxPartialResultErrors :])
-    assert runner.ui.protoUpdateWarnBtn.toolTip() == shown
-    runner.taskPartialResultErrors(msgs)  # a run re-sends its errors so far
-    assert runner.ui.protoUpdateWarnBtn.toolTip() == shown
-
-
-def test_failing_dock_is_disabled_for_the_run_and_reported(qtbot, runner, caplog):
+def test_failing_dock_is_logged_and_disabled_for_the_run(qtbot, runner, caplog):
     good = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
     bad = _addDock(runner, 'Bad', _RecordingTaskGui(runner, fail=True))
     runner.taskStarted({})
-    btn = runner.ui.protoUpdateWarnBtn
-    msg = partialFailureMessage("the 'Bad' dock", RuntimeError('dock failure'))
+    msg = "Error while handling partial result from device 'Bad'; no more this run"
 
     with caplog.at_level(logging.ERROR, logger='acq4'):
         runner.handlePartialFrame(_sigFrame(0, Dev=0, Bad=0))
@@ -415,14 +276,13 @@ def test_failing_dock_is_disabled_for_the_run_and_reported(qtbot, runner, caplog
 
     assert bad.partials == [(0, {'i': 0})]
     assert [r.getMessage() for r in caplog.records] == [msg]
-    assert runner._partialErrors == [msg]
-    assert not btn.isHidden() and msg in btn.toolTip()
+    assert str(caplog.records[0].exc_info[1]) == "dock failure"
 
     runner.taskStarted({})  # the next run re-enables the dock
     with caplog.at_level(logging.ERROR, logger='acq4'):
         runner.handlePartialFrame(_sigFrame(5, Dev=5, Bad=5))
         qtbot.waitUntil(lambda: len(bad.partials) == 2, timeout=1000)
-    assert len(caplog.records) == 2 and runner._partialErrors == [msg]  # duplicates are dropped
+    assert [r.getMessage() for r in caplog.records] == [msg, msg]
 
 
 def test_dock_gets_the_newest_of_a_burst_of_partials(qtbot, runner):
@@ -605,10 +465,6 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
     counts = [result.settlement()['ch'] for result, _ in gui.partials]
     assert counts == sorted(set(counts)) and set(counts) <= set(events[1:])
     assert final is runner.manager.tasks[0].tasks['Dev'].result
-    assert runner._updateInterval == 0.05
-    assert runner._settleSpecs == {'Dev': {'ch': SettleSpec(0.01, 'causal')}}
-    assert runner._partialErrors == []
-    assert runner.ui.protoUpdateWarnBtn.isHidden()
 
 
 # ---- AnalysisModule --------------------------------------------------------------------------

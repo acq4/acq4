@@ -1,6 +1,5 @@
 """CameraTask partial results over fake frames and a synthetic exposure trace, and the final result."""
 
-import math
 
 import numpy as np
 import pytest
@@ -20,7 +19,6 @@ from acq4.devices.Camera.tests.camera_fakes import (
     pulseTrace,
 )
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import assertSameValue
-from acq4.util.partial_results import SettleSpec
 
 # 12 pulses, 40 samples high, every 150 samples, starting at 60
 PULSES = [(60 + 150 * k, 100 + 150 * k) for k in range(12)]
@@ -184,21 +182,8 @@ def test_fixed_frame_count_has_no_partial_frames():
     res = task.partialResult()
     assert res.settlement() == {**fullySettled(daq.channels, NPTS // 2), 'frames': 0} and res.frames() == []
     assert res.daqResult().asarray() is daq.data
-    assert task.settleSpecs()['frames'] == SettleSpec(math.inf, task.settleSpecs()['frames'].reason)
     final = task.getResult()
     assert final.frames() == frames and res.frames() == []
-
-
-def test_settle_specs():
-    specs = {'exposure': SettleSpec(0.002, 'x'), 'trigger': SettleSpec(0.0)}
-    precise = makeTask(PRECISE, SyntheticDaq(pulseTrace(PULSES), specs), FakeFuture()).settleSpecs()
-    assert precise['exposure'] == specs['exposure'] and precise['trigger'] == specs['trigger']
-    assert precise['frames'].delay == 0.002 and 'exposure' in precise['frames'].reason
-
-    normal = makeTask(NORMAL, SyntheticDaq(pulseTrace(PULSES), specs), FakeFuture()).settleSpecs()
-    assert normal['frames'].delay == 0.0
-
-    assert makeTask(NORMAL, None, FakeFuture()).settleSpecs() == {'frames': SettleSpec(0.0, 'camera timestamps')}
 
 
 def cameraTimes(frames):

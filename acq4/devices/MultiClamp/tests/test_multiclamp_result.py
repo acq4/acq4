@@ -198,9 +198,7 @@ def test_partials_are_settled_prefixes_of_the_expected_final_result(rig, name):
 
     assert isinstance(final, TaskResultArray)
     assert [c['name'] for c in final._info[0]['cols']] == cols
-    assert task.partialResultErrors == []
     checkPartials(rec, final, outputs=['command'] if 'command' in cols else ())
-    assert set(mcTask.settleSpecs()) == {c for c in cols if c != 'command'}
     assert any(0 < call['settled']['primary'] < final.shape[1] for call in rec.calls)
 
     assertClampResult(final, mcTask, case)
@@ -236,7 +234,6 @@ def test_channels_on_two_daqs(rig):
     assert {ch: t.devName() for ch, t in mcTask.daqTasks.items()} == {
         'primary': 'DAQ', 'secondary': 'DAQ2', 'command': 'DAQ2'
     }
-    assert task.partialResultErrors == []
     checkPartials(rec, final, outputs=['command'])
     for ch in ('primary', 'secondary'):
         assert any(0 < call['settled'][ch] < final.shape[1] for call in rec.calls), ch

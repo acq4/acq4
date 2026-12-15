@@ -580,9 +580,6 @@ class MultiClampTask(DeviceTask):
         """Return the recorded channels settled so far as a TaskResultArray."""
         return self._resultAcc.partialResult()
 
-    def settleSpecs(self):
-        return self._resultAcc.settleSpecs()
-
     def _resultColumns(self):
         """Return a ResultColumn per used channel, in result order."""
         columns = []

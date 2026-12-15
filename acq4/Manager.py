@@ -1142,7 +1142,6 @@ class Task:
                 for devName in configOrder:
                     self.tasks[devName].configure()
                     prof.mark(f'configure {devName}')
-                self._partialRun.specs = self._collectSettleSpecs()
 
                 startOrder = self.getStartOrder()
 
@@ -1348,11 +1347,10 @@ class Task:
         *result* has getResult()'s shape, {'protocol': {'startTime': ...}, devName: partial, ...},
         with every device whose partialResult() returned one (see DeviceTask.partialResult).
         Handlers run on this task's emitter thread, one call at a time, only when the task has an
-        updateInterval, and only when some device's settlement changed or a partial-result error
-        was reported (partialResultErrors); a call for errors alone may hold only 'protocol'. A
-        handler may keep the partial results and read their settled parts from any thread at any
-        time, and may call any method of this task, including isDone(), getResult() and stop().
-        A handler that raises is not called again this run (see reportPartialFailure()).
+        updateInterval, and only when some device's settlement changed. A handler may keep the
+        partial results and read their settled parts from any thread at any time, and may call any
+        method of this task, including isDone(), getResult() and stop(). An exception from a
+        handler is logged and ends partial results for the rest of the run.
         """
         with self._partialLock:
             self._partialHandlers.append(fn)
@@ -1364,53 +1362,12 @@ class Task:
             return None
         return float(interval)
 
-    def settleSpecs(self):
-        """Return {devName: {component: SettleSpec}}, omitting devices that declare none.
-
-        Collected once per run by execute(), after every device is configured and before any
-        partial result is emitted; {} when the task has no updateInterval. Raises RuntimeError
-        before execute() has configured the devices.
-        """
-        specs = self._partialRun.specs
-        if specs is None:
-            raise RuntimeError(
-                "Settle specs are collected by execute(); this task has not configured its devices"
-            )
-        return {devName: dict(devSpecs) for devName, devSpecs in specs.items()}
-
-    def _collectSettleSpecs(self):
-        """Task thread, after configure(): each device's settle specs, when partial results are on."""
-        if self.updateInterval() is None:
-            return {}
-        specs = {}
-        for devName, task in self.tasks.items():
-            devSpecs = task.settleSpecs()
-            if devSpecs:
-                specs[devName] = dict(devSpecs)
-        return specs
-
-    @property
-    def partialResultErrors(self):
-        """Messages about partial results that failed during the current (or last) run."""
-        return self._partialRun.errors
-
-    def reportPartialFailure(self, source, exc):
-        """Report that partial results from *source* failed with *exc* and are off for the rest of this run.
-
-        The one failure policy for partial results: at each thread hop (DAQ reader, this task's
-        emitter, the GUI), the part that raised is disabled for the rest of the run on its first
-        failure and reported here once. Logs the error, appends one message to
-        partialResultErrors, which TaskRunner shows in its live-update report, and wakes the
-        emitter, whose next emission reaches the handlers even if nothing settles again. Any thread.
-        """
-        self._partialRun.report(source, exc)
-
     def notifyPartialData(self):
         """Wake the emitter: a device acquired data that may settle more of its partial result. Any thread."""
         self._partialRun.notify()
 
     def _resetPartialResults(self):
-        """Start a run's partial-result state: every device and handler enabled, no errors."""
+        """Start a run's partial-result state with the handlers registered so far."""
         with self._partialLock:
             self._partialRun = PartialRun(self.tasks, self._partialHandlers)
 

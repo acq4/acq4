@@ -10,12 +10,7 @@ import acq4.Manager as managerModule
 from acq4.Manager import Task
 from acq4.devices.Device import DeviceTask
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, emitterThreads, waitUntil
-from acq4.util.partial_results import (
-    EMITTER_THREAD_PREFIX,
-    PartialRun,
-    SettleSpec,
-    partialFailureMessage,
-)
+from acq4.util.partial_results import EMITTER_THREAD_PREFIX, PartialRun
 
 TIMEOUT = 5.0
 
@@ -27,7 +22,6 @@ class _FakeDeviceTask(DeviceTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.partial = cmd.get('partial')
         self.partialError = cmd.get('partialError')
-        self.specs = cmd.get('specs', {})
         self.partialCalls = 0
         self.partialThreads = set()
 
@@ -38,17 +32,12 @@ class _FakeDeviceTask(DeviceTask):
             raise self.partialError
         return self.partial() if callable(self.partial) else self.partial
 
-    def settleSpecs(self):
-        if isinstance(self.specs, Exception):
-            raise self.specs
-        return self.specs
-
     def getResult(self):
         return 'final'
 
 
 class _PlainDeviceTask(DeviceTask):
-    """Uses DeviceTask's default partialResult() and settleSpecs()."""
+    """Uses DeviceTask's default partialResult()."""
 
 
 def _partial(n=0):
@@ -141,71 +130,53 @@ def test_no_emission_without_device_partials():
     assert handler.calls == []
 
 
-def test_failing_handler_is_disabled_for_the_run_and_reported_once(caplog):
+def _failureRecords(caplog):
+    return [r for r in caplog.records if r.getMessage() == "Partial results stopped for this run"]
+
+
+@pytest.mark.parametrize('failure', ['handler', 'device'])
+def test_a_failure_is_logged_and_ends_partial_results_for_the_run(caplog, failure):
     counter = _Counter()
-    task = _makeTask({'A': {'partial': counter}})
-    bad = _Recorder(fail=100)
-    good = _Recorder()
-    run = _run(task, [bad, good])
+    devCmds = {'A': {'partial': counter}}
+    if failure == 'device':
+        devCmds['B'] = {'partialError': RuntimeError("broken")}
+    task = _makeTask(devCmds, protocol={'duration': 10.0, 'updateInterval': 30.0})
+    bad = _Recorder(fail=100 if failure == 'handler' else 0)
+    later = _Recorder()
+    task.addPartialResultHandler(bad)
+    task.addPartialResultHandler(later)
 
     with caplog.at_level(logging.ERROR, logger='acq4'):
-        for n in range(4):
-            counter.n = n
-            run.emit()  # must not raise
-    assert len(bad.calls) == 1
-    assert len(good.calls) == 4
-    assert len(run.errors) == 1
-    msg = run.errors[0]
-    assert repr(bad) in msg and 'handler failure' in msg
-    assert [r.getMessage() for r in caplog.records] == [msg]
-    assert caplog.records[0].exc_info is not None
+        task.execute(block=False)
+        try:
+            counter.n = 1
+            task.notifyPartialData()
+            waitUntil(lambda: emitterThreads() == [])  # the emitter exits after logging
+            counter.n = 2
+            task.notifyPartialData()
+            time.sleep(0.05)
+        finally:
+            task.stop()
+
+    (record,) = _failureRecords(caplog)
+    expected = {'protocol': {'startTime': task.startTime}, 'A': 'final'}
+    if failure == 'handler':
+        assert len(bad.calls) == 1 and later.calls == []
+        assert str(record.exc_info[1]) == "handler failure"
+    else:
+        assert bad.calls == [] and later.calls == []
+        assert str(record.exc_info[1]) == "broken"
+        expected['B'] = 'final'
+    assert task.getResult() == expected  # the final result is unaffected
 
 
-def test_failing_device_is_disabled_for_the_run_and_reported_once(caplog):
-    counter = _Counter()
-    task = _makeTask(
-        {'A': {'partial': counter}, 'B': {'partialError': RuntimeError("broken device")}}
-    )
-    handler = _Recorder()
-    run = _run(task, [handler])
-
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        for n in range(3):
-            counter.n = n
-            run.emit()
-
-    assert task.tasks['B'].partialCalls == 1
-    assert [sorted(c) for c in handler.calls] == [['A', 'protocol']] * 3
-    assert len(run.errors) == 1
-    assert "device 'B'" in run.errors[0] and 'broken device' in run.errors[0]
-    assert len([r for r in caplog.records if 'broken device' in r.getMessage()]) == 1
-
-
-def test_the_only_device_failing_still_reaches_the_handlers(caplog):
-    """The error goes out with an emission that holds only 'protocol'."""
-    task = _makeTask({'A': {'partialError': RuntimeError("broken device")}})
-    handler = _Recorder()
-    run = _run(task, [handler], startTime=1.0)
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        run.emit()
-        run.emit()
-    assert handler.calls == [{'protocol': {'startTime': 1.0}}]
-    assert len(run.errors) == 1 and [r.getMessage() for r in caplog.records] == run.errors
-
-
-def test_the_next_execute_reenables_disabled_handlers_and_devices(caplog):
+def test_the_next_execute_restarts_partial_results_after_a_failure(caplog):
     counter = _Counter()
     task = _makeTask(
-        {'A': {'partial': counter}, 'B': {'partialError': RuntimeError("broken device")}},
-        protocol={'duration': 10.0, 'updateInterval': 30.0},
+        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': 30.0}
     )
     flaky = _Recorder(fail=1)
-    good = _Recorder()
     task.addPartialResultHandler(flaky)
-    task.addPartialResultHandler(good)
-
-    def goodSaw(n):
-        return len(good.calls) > 0 and good.calls[-1]['A'].settlement()['x'] == n
 
     with caplog.at_level(logging.ERROR, logger='acq4'):
         for run in range(2):
@@ -214,28 +185,14 @@ def test_the_next_execute_reenables_disabled_handlers_and_devices(caplog):
                 for n in (1, 2):
                     counter.n = 10 * run + n
                     task.notifyPartialData()
-                    waitUntil(lambda: goodSaw(counter.n))
+                    if run == 0:
+                        waitUntil(lambda: emitterThreads() == [])
+                    else:
+                        waitUntil(lambda: flaky.calls[-1]['A'].settlement()['x'] == counter.n)
             finally:
                 task.stop()
-            assert task.tasks['B'].partialCalls == run + 1
-            assert len(task.partialResultErrors) == 2 - run  # B's, and in the first run flaky's
     assert [call['A'].settlement()['x'] for call in flaky.calls] == [1, 11, 12]
-    assert len(caplog.records) == 3
-
-
-def test_report_partial_failure(caplog):
-    task = _makeTask({'A': {}})
-    errors = task.partialResultErrors
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        try:
-            raise ValueError("bad chunk")
-        except ValueError as exc:
-            task.reportPartialFailure("DAQ channel /Dev1/ai0", exc)
-    assert errors == [
-        "Partial results from DAQ channel /Dev1/ai0 disabled for this run: ValueError('bad chunk')"
-    ]
-    (record,) = caplog.records
-    assert record.getMessage() == errors[0] and record.exc_info[1].args == ("bad chunk",)
+    assert len(_failureRecords(caplog)) == 1
 
 
 @pytest.mark.parametrize(
@@ -252,61 +209,6 @@ def test_report_partial_failure(caplog):
 def test_update_interval(protocol, expected):
     task = _makeTask({'A': {}}, protocol=protocol)
     assert task.updateInterval() == expected
-
-
-class _SpecTask(_FakeDeviceTask):
-    """Records, per settleSpecs() call, the calling thread, live emitters and whether configure() ran."""
-
-    def __init__(self, *args):
-        _FakeDeviceTask.__init__(self, *args)
-        self.configured = False
-        self.specCalls = []
-
-    def configure(self):
-        self.configured = True
-
-    def settleSpecs(self):
-        self.specCalls.append((threading.current_thread(), emitterThreads(), self.configured))
-        return _FakeDeviceTask.settleSpecs(self)
-
-
-def test_settle_specs_are_collected_once_at_execute_before_the_emitter_starts():
-    specA = {'primary': SettleSpec(0.0335, '10x mean downsampling'), 'command': SettleSpec(0.0)}
-    task = _makeTask(
-        {'A': {'specs': specA, 'partial': _partial(1)}, 'B': {'specs': {}}, 'C': {}},
-        protocol={'duration': 10.0, 'updateInterval': 30.0},
-        devClasses={'A': _SpecTask, 'C': _PlainDeviceTask},
-    )
-    task.execute(block=False)
-    try:
-        specs = task.settleSpecs()
-        assert task.settleSpecs() == specs == {'A': specA}
-        assert task.tasks['A'].specCalls == [(threading.current_thread(), [], True)]
-        specs['A']['primary'] = None
-        assert task.settleSpecs() == {'A': specA}
-    finally:
-        task.stop()
-
-
-def test_settle_specs_are_empty_without_update_interval():
-    task = _makeTask({'A': {'specs': {'x': SettleSpec(0.0)}}}, devClasses={'A': _SpecTask})
-    task.execute(block=False)
-    task.stop()
-    assert task.settleSpecs() == {} and task.tasks['A'].specCalls == []
-
-
-def test_a_failing_settle_spec_fails_execute(caplog):
-    task = _makeTask(
-        {'A': {'specs': RuntimeError('bad specs'), 'partial': _partial(1)}},
-        protocol={'duration': 10.0, 'updateInterval': 30.0},
-    )
-    with caplog.at_level(logging.ERROR, logger='acq4'):
-        with pytest.raises(RuntimeError, match='bad specs'):
-            task.execute(block=False)
-    assert [r.getMessage() for r in caplog.records] == [
-        "==========  Error in task execution:  =============="
-    ]
-    assert task.partialResultErrors == [] and emitterThreads() == []
 
 
 # ---- the emitter thread ----------------------------------------------------------------------
@@ -357,7 +259,7 @@ def test_timeout_aborts_promptly_while_a_handler_calls_isDone(caplog):
     with pytest.raises(RuntimeError, match="timed out"):
         task.isDone()  # repeats its outcome
     assert task.tasks['A'].stops == [True]
-    assert task.partialResultErrors == [] and caplog.records == []
+    assert caplog.records == []
     assert emitterThreads() == []
 
 
@@ -426,33 +328,6 @@ def test_notifications_during_an_emission_merge_into_one_wake():
     finally:
         release.set()
         task.stop()
-
-
-def test_a_failure_reported_while_nothing_settles_reaches_the_handlers_during_the_run(caplog):
-    """Like a DAQ-only task whose chunked reads failed: nothing settles again, yet errors go out."""
-    counter = _Counter()
-    task = _makeTask(
-        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': 30.0}
-    )
-    seen = []
-    task.addPartialResultHandler(
-        lambda result: seen.append((result['A'].settlement()['x'], list(task.partialResultErrors)))
-    )
-    exc = RuntimeError("read failed")
-    task.execute(block=False)
-    try:
-        counter.n = 1
-        task.notifyPartialData()
-        waitUntil(lambda: len(seen) == 1, timeout=TIMEOUT)
-        with caplog.at_level(logging.ERROR, logger='acq4'):
-            task.reportPartialFailure("DAQ 'Dev1' chunked reads", exc)
-        waitUntil(lambda: len(seen) == 2, timeout=TIMEOUT)
-        assert not task.isDone()
-    finally:
-        task.stop()
-    msg = partialFailureMessage("DAQ 'Dev1' chunked reads", exc)
-    assert seen == [(1, []), (1, [msg])]
-    assert [r.getMessage() for r in caplog.records] == [msg]
 
 
 def _runningTask(handler):
@@ -554,12 +429,10 @@ def test_a_hung_handler_does_not_stall_stop_and_its_emitter_calls_nothing_more(m
             assert task.getResult() == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
             assert time.perf_counter() - t0 < 0.04  # no second wait
         assert stopTime < 1.0
-        errors = task.partialResultErrors
-        assert errors == [
-            "Partial results from the emitter thread disabled for this run: TimeoutError('a partial-result handler"
-            " or device did not return within 0.05 s; the task was stopped without waiting for it')"
+        assert [r.getMessage() for r in caplog.records] == [
+            "A partial-result handler or device did not return within 0.05 s;"
+            " the task was stopped without waiting for it"
         ]
-        assert [r.getMessage() for r in caplog.records] == errors
         assert len(emitterThreads()) == 1  # still in the handler
 
         task.execute(block=False)  # the next run, while the old emitter is still in its handler
@@ -574,4 +447,3 @@ def test_a_hung_handler_does_not_stall_stop_and_its_emitter_calls_nothing_more(m
     task.stop()
     assert hung == [1, 2]  # the old emitter called nothing more once its handler returned
     assert [c['A'].settlement()['x'] for c in later.calls] == [2]
-    assert task.partialResultErrors == [] and len(errors) == 1

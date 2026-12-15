@@ -1,4 +1,3 @@
-import math
 import numpy as np
 import time
 from scipy import stats
@@ -12,7 +11,6 @@ from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
 from acq4.util.HelpfulException import HelpfulException
 from acq4.util.Mutex import Mutex
-from acq4.util.partial_results import SettleSpec
 from pyqtgraph.functions import siFormat
 import acq4.util.ptime as ptime
 
@@ -909,9 +907,6 @@ class LaserTask(DAQGenericTask):
         
     def partialResult(self):
         return None  # getResult() appends the power or switch waveform to the DAQ result
-
-    def settleSpecs(self):
-        return {'': SettleSpec(math.inf, "laser result is assembled when the task ends")}
 
     def getResult(self):
         ## getResult from DAQGeneric, then add in command waveform
