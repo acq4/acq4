@@ -905,16 +905,6 @@ def test_a_tile_stack_reference_is_centred_on_the_cell(sliceDir, trackerStep):
     assert peak[0] == pytest.approx(roi.shape[0] // 2, abs=1)
 
 
-def test_a_stack_at_another_z_step_is_not_used(sliceDir, trackerStep, caplog):
-    prefix, _ = _savedTile(sliceDir, step=2 * TRACKER_Z_STEP)
-
-    with caplog.at_level("WARNING"), pytest.raises(tile_detector.TileStackUnusable) as unusable:
-        tile_detector.load_tile_frames(prefix)
-
-    assert unusable.value.reason is tile_detector.TrackerSeed.Z_STEP_MISMATCH
-    assert "tile_a.ma" in caplog.text and "2e-06" in caplog.text
-
-
 def test_a_saved_stack_with_no_transform_is_not_used(sliceDir, trackerStep):
     prefix, _ = _savedTile(sliceDir, transform=False)
     with pytest.raises(tile_detector.TileStackUnusable) as unusable:

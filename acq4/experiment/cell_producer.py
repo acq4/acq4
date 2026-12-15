@@ -165,7 +165,7 @@ class CellProducer:
             return UNHEALTHY
         if not self._isInRegion(candidate):
             return OUT_OF_REGION
-        if getattr(candidate, "at_stack_edge", False):
+        if getattr(candidate, "at_stack_edge", False):  # a detector seam may return non-Detections
             # Before spacing and the cap, so a cell that will never be handed out
             # takes neither a spacing nor a cap slot.
             return AT_STACK_EDGE

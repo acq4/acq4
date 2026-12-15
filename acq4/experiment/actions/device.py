@@ -481,13 +481,22 @@ def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed:
         return TrackerSeed.NO_STACK
     # Imported here, not at module scope: acq4_automation lives in an internal
     # repository (see verify_cell).
-    from acq4_automation.feature_tracking import ReferenceOutOfBounds
+    from acq4_automation.feature_tracking import ReferenceOutOfBounds, UnseedableStack
 
     try:
         frames = load_tile_frames(prefix)
         cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
     except TileStackUnusable as exc:
         return exc.reason
+    except UnseedableStack:
+        logger.warning(
+            "The survey stack %r is not spaced at a z step the tracker can seed a"
+            " reference from; not seeding %r from it",
+            prefix,
+            cell,
+            exc_info=True,
+        )
+        return TrackerSeed.Z_STEP_MISMATCH
     except ReferenceOutOfBounds:
         logger.warning(
             "Could not cut a tracker reference for %r from the survey stack %r",

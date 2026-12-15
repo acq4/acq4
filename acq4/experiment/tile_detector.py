@@ -8,7 +8,6 @@ import time
 from enum import Enum
 from typing import Callable
 
-import numpy as np
 from coorx import AffineTransform, SRT3DTransform
 
 from acq4.experiment.survey_record import (
@@ -303,7 +302,7 @@ class TrackerSeed(Enum):
 
 class TileStackUnusable(Exception):
     """A saved tile stack cannot be a tracker reference; `reason` is the
-    `TrackerSeed` (UNREADABLE, NO_TRANSFORM or Z_STEP_MISMATCH) saying why."""
+    `TrackerSeed` (UNREADABLE or NO_TRANSFORM) saying why."""
 
     def __init__(self, reason: TrackerSeed):
         super().__init__(reason.name)
@@ -313,13 +312,13 @@ class TileStackUnusable(Exception):
 def load_tile_frames(prefix) -> list:
     """The tile stack saved under `prefix` as one Frame per plane.
 
-    Raises TileStackUnusable when the stack cannot be a tracker reference.
+    Raises TileStackUnusable when the stack cannot be read or records no transform.
+    Whether its planes are spaced at a z step the tracker can seed from is the
+    tracker's to say (`seed_tracker_from_tile`).
 
     The transform is the one saved in the stack file, which is what the detector
     mapped its detections through.
     """
-    from acq4_automation.feature_tracking import CameraCellTracker
-
     from acq4.util.DataManager import getFileHandle
 
     name = f"{prefix}{_TILE_STACK_SUFFIX}"
@@ -334,16 +333,7 @@ def load_tile_frames(prefix) -> list:
         logger.warning("The survey stack %r records no transform", name)
         raise TileStackUnusable(TrackerSeed.NO_TRANSFORM)
     transform = load_transform(state).as_affine()
-    frames = _plane_frames(transform, data)
-    if not CameraCellTracker.has_seedable_z_step(frames):
-        logger.warning(
-            "The survey stack %r has a z step of %.3g m, which the tracker cannot "
-            "seed a reference from; not seeding from it",
-            name,
-            np.linalg.norm(transform.matrix[:, 2]),
-        )
-        raise TileStackUnusable(TrackerSeed.Z_STEP_MISMATCH)
-    return frames
+    return _plane_frames(transform, data)
 
 
 def _plane_frames(transform, data) -> list:
