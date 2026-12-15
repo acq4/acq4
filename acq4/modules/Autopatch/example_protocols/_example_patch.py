@@ -12,11 +12,16 @@ fluorescence excitation lasts only as long as the z-stack. Leave either empty to
 skip loading it.
 
 `check_cell_present` runs the cell-tracker check (verify_cell) up front: it
-confirms the cell is still findable where its tracker expects it, and seeds
-that reference on a cell that does not have one yet. The tracker acquires the
-reference itself, under whatever imaging preset is loaded when it runs, which
-is why the check sits under `patch_preset` -- the imaging the approach follows
-the cell in -- rather than under `cellfie_preset`.
+confirms the cell is still findable where its tracker expects it. A survey cell
+with a saved survey stack is seeded from it, so the check catches tissue that
+drifted since the survey; the reference is then the survey's imaging, taken
+under the survey's preset, so the survey has to image the way the approach
+tracks the cell. A cell with no seedable stack takes its reference fresh under
+whatever preset is loaded when the check runs, which is why the check sits under
+`patch_preset` -- the imaging the approach follows the cell in -- rather than
+under `cellfie_preset`. A protocol that skips this check leaves a survey cell
+unseeded, so the approach builds its reference from a fresh acquisition that
+verifies only against itself.
 
 The run opens with a pipette clean, which is skipped when the pipette reports
 its tip is still clean; `force_clean` runs the cycle regardless.
@@ -131,13 +136,14 @@ def run(
     # Both find_tip calls need to see the tip under this; reloaded for the
     # approach after the cellfie.
     load_preset(ctx, patch_preset)
-    # Here, not next to the cellfie: verify_cell has the tracker acquire its own
-    # reference stack under whatever preset is loaded, and the approach then
-    # follows the cell under `patch_preset` -- so the reference has to be taken
-    # under that same imaging (a fluorescence reference is no use for tracking
-    # the cell in brightfield). Ahead of go_above_target/find_tip as well, so
-    # the pipette is still parked at home and out of the light path while the
-    # imager runs its own z-stack over the cell.
+    # Here, not next to the cellfie: verify_cell re-finds the cell in a fresh
+    # acquisition under whatever preset is loaded, and a cell with no seedable
+    # survey stack takes its reference from that acquisition too. The approach
+    # follows the cell under `patch_preset`, so the check has to image under that
+    # (a fluorescence reference is no use for tracking the cell in brightfield).
+    # Ahead of go_above_target/find_tip as well, so the pipette is still parked
+    # at home and out of the light path while the imager runs its own z-stack
+    # over the cell.
     if check_cell_present:
         verify_cell(ctx)
     # The fine search (distance 0) centers the tip in a wide field, clear of the

@@ -638,6 +638,70 @@ def test_verify_cell_seeds_the_tracker_from_the_survey_before_re_finding(ctx, pi
     assert order[0][3] == {"use_cellpose": True, **ctx.cell.tracker_kwargs[0]}
 
 
+class _SeedableCell:
+    """Stand-in for acq4_automation's Cell, recording how its tracker was seeded."""
+
+    def __init__(self, prefix="tile_a", cutError=None):
+        self.detection_prefix = prefix
+        self.isInitialized = False
+        self.cutError = cutError
+        self.seeds = []
+
+    def initializeTrackerFromStack(self, camera, stack, use_cellpose=False, **tracker_kwargs):
+        if self.cutError is not None:
+            raise self.cutError
+        self.seeds.append((camera, stack, use_cellpose, tracker_kwargs))
+
+
+def test_a_tracker_is_seeded_from_the_saved_tile_stack(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(
+        device_mod, "load_tile_frames", lambda prefix: (loaded.append(prefix) or ["frame"], None)
+    )
+    cell = _SeedableCell()
+
+    result = device_mod.seed_tracker_from_tile(cell, "camera", use_cellpose=True, segmenter="m")
+
+    assert result is device_mod.TrackerSeed.SEEDED
+    assert loaded == ["tile_a"]
+    assert cell.seeds == [("camera", ["frame"], True, {"segmenter": "m"})]
+
+
+@pytest.mark.parametrize("problem", list(device_mod.TileStackProblem))
+def test_a_stack_the_reader_refuses_leaves_the_cell_unseeded(monkeypatch, problem):
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: (None, problem))
+    cell = _SeedableCell()
+
+    assert device_mod.seed_tracker_from_tile(cell, "camera") is problem
+    assert cell.seeds == []
+
+
+def test_a_cell_whose_reference_cannot_be_cut_is_left_unseeded(monkeypatch, caplog):
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: (["frame"], None))
+    cell = _SeedableCell(cutError=ValueError("too close to the edge"))
+
+    with caplog.at_level("WARNING"):
+        result = device_mod.seed_tracker_from_tile(cell, "camera")
+
+    assert result is device_mod.TrackerSeed.EDGE
+    assert "tile_a" in caplog.text
+
+
+def test_a_cell_with_no_saved_stack_is_not_seeded(monkeypatch):
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: pytest.fail("read a stack"))
+    cell = _SeedableCell(prefix=None)
+    assert device_mod.seed_tracker_from_tile(cell, "camera") is device_mod.TrackerSeed.NO_STACK
+    assert cell.seeds == []
+
+
+def test_a_cell_that_already_has_a_tracker_is_not_reseeded(monkeypatch):
+    monkeypatch.setattr(device_mod, "load_tile_frames", lambda prefix: pytest.fail("read a stack"))
+    cell = _SeedableCell()
+    cell.isInitialized = True
+    assert device_mod.seed_tracker_from_tile(cell, "camera") is device_mod.TrackerSeed.ALREADY_INITIALIZED
+    assert cell.seeds == []
+
+
 @pytest.mark.parametrize(
     "outcome, expected",
     [
@@ -650,7 +714,7 @@ def test_verify_cell_seeds_the_tracker_from_the_survey_before_re_finding(ctx, pi
 def test_verify_cell_records_which_reference_it_checked_against(ctx, monkeypatch, outcome, expected):
     pytest.importorskip("acq4_automation", reason=_TRACKER_SKIP_REASON)
     monkeypatch.setattr(
-        device_mod, "seed_tracker_from_tile", lambda cell, imager, **kw: device_mod.TrackerSeed[outcome]
+        device_mod, "seed_tracker_from_tile", lambda cell, imager, **kw: getattr(device_mod.TrackerSeed, outcome, None) or device_mod.TileStackProblem[outcome]
     )
     entries = []
     ctx.on_log_action = entries.append

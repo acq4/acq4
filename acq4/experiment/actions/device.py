@@ -12,9 +12,12 @@ ctx.pipette is a PatchPipette; the underlying manipulator is ctx.pipette.pipette
 """
 from __future__ import annotations
 
+from enum import Enum
+
 import numpy as np
 import pyqtgraph as pg
 
+from acq4.logging_config import get_logger
 from acq4.util import Qt
 from acq4.util.debug import log_and_ignore_exception
 from acq4.util.imaging.sequencer import run_image_sequence
@@ -22,7 +25,9 @@ from acq4.util.model_config import segmenter_path
 from acq4.util.task import Stopped, check_stop, run_in_gui_thread, sleep
 
 from ..exceptions import OrchestrationError
-from ..tile_detector import TrackerSeed, seed_tracker_from_tile
+from ..tile_detector import TileStackProblem, load_tile_frames
+
+logger = get_logger(__name__)
 
 # Retained trace length per sweep. More than a plot's pixel width, and small
 # enough that a 20-sweep sequence costs the pane well under a megabyte per cell
@@ -464,18 +469,71 @@ def snap(ctx, name: str = "image") -> None:
         ).wait()
 
 
+class TrackerSeed(Enum):
+    """Why `seed_tracker_from_tile` did or did not seed a cell's tracker (a
+    `TileStackProblem` stands for a stack it could not use); the value reads as a
+    phrase for an action log."""
+
+    SEEDED = "seeded from the survey stack"
+    ALREADY_INITIALIZED = "the cell already has a tracker"
+    NO_STACK = "the cell records no saved survey stack"
+    EDGE = "the cell is too close to the survey stack's edge"
+
+
+def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed | TileStackProblem:
+    """Build `cell`'s tracker reference from the saved survey stack it was detected in.
+
+    Returns SEEDED if a tracker was built, otherwise the reason it was not, in
+    which case the cell is left with no tracker: it records no saved stack, the
+    stack is unusable (a `TileStackProblem`), or the cell sits too close to the
+    stack's edge to cut. A cell that already has a tracker is left alone.
+    """
+    prefix = getattr(cell, "detection_prefix", None)
+    if getattr(cell, "isInitialized", False):
+        return TrackerSeed.ALREADY_INITIALIZED
+    if prefix is None:
+        return TrackerSeed.NO_STACK
+    frames, problem = load_tile_frames(prefix)
+    if frames is None:
+        return problem
+    try:
+        cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
+    except ValueError:
+        logger.warning(
+            "Could not cut a tracker reference for %r from the survey stack %r",
+            cell,
+            prefix,
+            exc_info=True,
+        )
+        return TrackerSeed.EDGE
+    return TrackerSeed.SEEDED
+
+
 def verify_cell(ctx) -> None:
     """Check the cell is still findable where its tracker expects it.
 
-    A cell with no tracker gets one seeded from the survey stack it was detected
-    in, then is re-found in a fresh acquisition, so tissue that moved since the
-    survey is followed. A cell with no saved survey stack takes its reference
-    from that fresh acquisition instead. A cell the tracker cannot find goes to
-    the tissue_moved hook. The tracker's reference cube is attached as this
-    action's details.
+    Where the cell's tracker reference comes from:
 
-    Acquires under whatever imaging preset is loaded, and moves the imager
-    itself; the pipette should be parked clear of the light path.
+    - A survey cell with a seedable saved stack is seeded from the survey image
+      it was detected in, then re-found in a fresh acquisition, so tissue that
+      moved since the survey is followed. That reference was imaged under the
+      survey's preset (`Autopatch._surveyPreset()`), while the re-find is imaged
+      under whatever preset is loaded here, so the survey has to image the way
+      the approach tracks the cell.
+    - A cell with no seedable stack (none recorded, unreadable, no transform, a
+      z step the tracker cannot use, or too close to the stack's edge) takes its
+      reference from a fresh acquisition under the loaded preset, verified
+      against itself.
+    - A cell that already has a tracker is re-found against that reference.
+
+    Survey cells are seeded only here. A protocol that skips this action gets,
+    from `PatchPipetteState.startVisualTargetTracking`, a fresh reference that
+    verifies only against itself, so drift since the survey goes undetected.
+
+    A cell the tracker cannot find goes to the tissue_moved hook. The tracker's
+    reference cube is attached as this action's details.
+
+    Moves the imager itself; the pipette should be parked clear of the light path.
     """
     with ctx.log_action("Verify Cell") as action_entry:
         imager = ctx.pipette.imagingDevice()

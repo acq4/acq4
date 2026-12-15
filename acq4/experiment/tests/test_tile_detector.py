@@ -11,6 +11,7 @@ from pyqtgraph.configfile import readConfigFile
 
 import acq4.util.DataManager as dm
 from acq4.experiment import tile_detector
+from acq4.experiment.actions.device import TrackerSeed, seed_tracker_from_tile
 from acq4.experiment.slice import SearchConstraints
 from acq4.experiment.survey_record import TileDetections
 from acq4.util.geometry import load_transform
@@ -875,24 +876,12 @@ def _savedTile(sliceDir, shape=(3, 4, 5), transform=True, step=TRACKER_Z_STEP, f
     return os.path.join(tiles.name(), "tile_a"), data
 
 
-def _surveyCell(prefix):
-    cell = FakeCell((0.0, 0.0, 0.0))
-    cell.detection_prefix = prefix
-    return cell
-
-
-def test_a_tracker_is_seeded_from_the_saved_tile_stack(sliceDir, trackerStep):
+def test_the_saved_tile_stack_is_read_back_as_placed_frames(sliceDir, trackerStep):
     prefix, data = _savedTile(sliceDir)
-    cell = _surveyCell(prefix)
 
-    assert (
-        tile_detector.seed_tracker_from_tile(cell, "camera", use_cellpose=True, segmenter="m")
-        is tile_detector.TrackerSeed.SEEDED
-    )
+    frames, problem = tile_detector.load_tile_frames(prefix)
 
-    assert cell.trackerUseCellpose is True
-    assert cell.trackerKwargs == {"segmenter": "m"}
-    frames = cell.trackerStack
+    assert problem is None
     assert len(frames) == data.shape[0]
     for i, frame in enumerate(frames):
         # Frame data is (x, y); the file is (z, y, x).
@@ -907,7 +896,7 @@ def test_a_tracker_is_seeded_from_the_saved_tile_stack(sliceDir, trackerStep):
         )
 
 
-def test_a_seeded_reference_is_centred_on_the_cell(sliceDir, trackerStep):
+def test_a_tile_stack_reference_is_centred_on_the_cell(sliceDir, trackerStep):
     """The frames the tracker is handed put the cell's voxel at the middle of its ROI."""
     from acq4_automation.feature_tracking import CameraCellTracker
 
@@ -916,8 +905,8 @@ def test_a_seeded_reference_is_centred_on_the_cell(sliceDir, trackerStep):
     zi, yi, xi = 20, 80, 80
     data[zi, yi, xi] = 1000
     prefix, _ = _savedTile(sliceDir, data=data)
-    frames, reason = tile_detector._saved_tile_frames(prefix)
-    assert reason is None
+    frames, problem = tile_detector.load_tile_frames(prefix)
+    assert problem is None
     target = frames[zi].globalTransform().map((xi, yi, 0))
 
     roi, _, center = CameraCellTracker.__new__(CameraCellTracker)._extract_object_roi(frames, target, single=False)
@@ -931,44 +920,27 @@ def test_a_seeded_reference_is_centred_on_the_cell(sliceDir, trackerStep):
 
 def test_a_stack_at_another_z_step_is_not_used(sliceDir, trackerStep, caplog):
     prefix, _ = _savedTile(sliceDir, step=2 * TRACKER_Z_STEP)
-    cell = _surveyCell(prefix)
 
     with caplog.at_level("WARNING"):
-        result = tile_detector.seed_tracker_from_tile(cell, "camera")
+        frames, problem = tile_detector.load_tile_frames(prefix)
 
-    assert result is tile_detector.TrackerSeed.Z_STEP_MISMATCH
-    assert cell.trackerInits == 0
+    assert frames is None
+    assert problem is tile_detector.TileStackProblem.Z_STEP_MISMATCH
     assert "tile_a.ma" in caplog.text and "2e-06" in caplog.text and "1e-06" in caplog.text
-
-
-def test_a_cell_with_no_saved_stack_is_not_seeded():
-    cell = _surveyCell(None)
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.NO_STACK
-    assert cell.trackerInits == 0
-
-
-def test_a_cell_that_already_has_a_tracker_is_not_reseeded(sliceDir):
-    prefix, _ = _savedTile(sliceDir)
-    cell = _surveyCell(prefix)
-    cell.isInitialized = True
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.ALREADY_INITIALIZED
-    assert cell.trackerInits == 0
 
 
 def test_a_saved_stack_with_no_transform_is_not_used(sliceDir):
     prefix, _ = _savedTile(sliceDir, transform=False)
-    cell = _surveyCell(prefix)
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.NO_TRANSFORM
-    assert cell.trackerInits == 0
+    assert tile_detector.load_tile_frames(prefix) == (None, tile_detector.TileStackProblem.NO_TRANSFORM)
 
 
 def test_the_transform_saved_in_the_stack_file_is_used_when_the_index_has_none(sliceDir, trackerStep):
     prefix, data = _savedTile(sliceDir, transform=False, fileTransform=True)
-    cell = _surveyCell(prefix)
 
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.SEEDED
+    frames, problem = tile_detector.load_tile_frames(prefix)
 
-    assert len(cell.trackerStack) == data.shape[0]
+    assert problem is None
+    assert len(frames) == data.shape[0]
 
 
 def test_the_transform_in_the_stack_file_wins_over_the_index_entrys(sliceDir, trackerStep):
@@ -978,31 +950,29 @@ def test_the_transform_in_the_stack_file_wins_over_the_index_entrys(sliceDir, tr
     tiles.indexFile(
         "tile_a.ma", info={"transform": tile_detector._stack_transform(_frames(3), 2 * TRACKER_Z_STEP).save_state()}
     )
-    cell = _surveyCell(prefix)
 
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.SEEDED
+    frames, problem = tile_detector.load_tile_frames(prefix)
+
+    assert problem is None
 
 
-def test_a_stack_deleted_after_indexing_leaves_the_cell_unseeded(sliceDir, trackerStep, caplog):
+def test_a_stack_deleted_after_indexing_is_unreadable(sliceDir, trackerStep, caplog):
     prefix, _ = _savedTile(sliceDir)
     os.remove(f"{prefix}.ma")
-    cell = _surveyCell(prefix)
 
     with caplog.at_level("WARNING"):
-        result = tile_detector.seed_tracker_from_tile(cell, "camera")
+        result = tile_detector.load_tile_frames(prefix)
 
-    assert result is tile_detector.TrackerSeed.UNREADABLE
-    assert cell.trackerInits == 0
+    assert result == (None, tile_detector.TileStackProblem.UNREADABLE)
     assert "tile_a.ma" in caplog.text
 
 
-def test_a_truncated_stack_leaves_the_cell_unseeded(sliceDir, trackerStep):
+def test_a_truncated_stack_is_unreadable(sliceDir, trackerStep):
     prefix, _ = _savedTile(sliceDir)
     with open(f"{prefix}.ma", "r+b") as f:
         f.truncate(60)
-    cell = _surveyCell(prefix)
 
-    assert tile_detector.seed_tracker_from_tile(cell, "camera") is tile_detector.TrackerSeed.UNREADABLE
+    assert tile_detector.load_tile_frames(prefix) == (None, tile_detector.TileStackProblem.UNREADABLE)
 
 
 # -- detections the tracker could not cut a reference for ------------------
@@ -1058,8 +1028,8 @@ def test_detection_keeps_exactly_the_cells_their_saved_stack_can_seed(
     prefix, _ = _savedTile(sliceDir, data=np.zeros(WIDE_SHAPE[::-1], dtype=np.uint16))
     cell = Cell(Point(np.asarray(position), "global"))
     cell.detection_prefix = prefix
-    seeded = tile_detector.seed_tracker_from_tile(cell, None)
-    assert seeded is (tile_detector.TrackerSeed.SEEDED if kept else tile_detector.TrackerSeed.EDGE)
+    seeded = seed_tracker_from_tile(cell, None)
+    assert seeded is (TrackerSeed.SEEDED if kept else TrackerSeed.EDGE)
     assert cell.isInitialized is kept
 
 

@@ -53,7 +53,7 @@ def make_tile_detector(
     """Build the detector seam `Slice.makeCellProducer()` needs.
 
     The callable returns the tile's `Detection`s (as `TileDetections`, which
-    carries the tile's record header); it builds no cells and seeds no trackers.
+    carries the tile's record header); it builds no cells and seeds no trackers (seeding is `verify_cell`'s).
 
     `camera`, `scope` and `pipette` must be resolved on the GUI thread and passed
     in; the returned callable runs on the orchestrator's worker thread, where
@@ -282,52 +282,19 @@ def _index_tile_files(tile_dir, base_name, center, transform) -> tuple[bool, str
     return stack_landed, tile_id
 
 
-class TrackerSeed(Enum):
-    """Why `seed_tracker_from_tile` did or did not seed a cell's tracker; the value
-    reads as a phrase for an action log."""
+class TileStackProblem(Enum):
+    """Why a saved tile stack cannot be used as a tracker reference; the value reads
+    as a phrase for an action log."""
 
-    SEEDED = "seeded from the survey stack"
-    ALREADY_INITIALIZED = "the cell already has a tracker"
-    NO_STACK = "the cell records no saved survey stack"
+    UNREADABLE = "the saved survey stack could not be read"
     NO_TRANSFORM = "the saved survey stack records no transform"
     Z_STEP_MISMATCH = "the saved survey stack's z step is not the tracker's"
-    UNREADABLE = "the saved survey stack could not be read"
-    EDGE = "the cell is too close to the survey stack's edge"
 
 
-def seed_tracker_from_tile(cell, camera, **tracker_kwargs) -> TrackerSeed:
-    """Build `cell`'s tracker reference from the saved survey stack it was detected in.
-
-    Returns SEEDED if a tracker was built, otherwise the reason it was not, in
-    which case the cell is left with no tracker: it records no saved stack, the
-    stack is unreadable, has no transform or a z step the tracker cannot use, or
-    the cell sits too close to the stack's edge to cut. A cell that already has a
-    tracker is left alone.
-    """
-    prefix = getattr(cell, "detection_prefix", None)
-    if getattr(cell, "isInitialized", False):
-        return TrackerSeed.ALREADY_INITIALIZED
-    if prefix is None:
-        return TrackerSeed.NO_STACK
-    frames, reason = _saved_tile_frames(prefix)
-    if frames is None:
-        return reason
-    try:
-        cell.initializeTrackerFromStack(camera, frames, **tracker_kwargs)
-    except ValueError:
-        logger.warning(
-            "Could not cut a tracker reference for %r from the survey stack %r",
-            cell,
-            prefix,
-            exc_info=True,
-        )
-        return TrackerSeed.EDGE
-    return TrackerSeed.SEEDED
-
-
-def _saved_tile_frames(prefix) -> tuple[list | None, TrackerSeed | None]:
+def load_tile_frames(prefix) -> tuple[list | None, TileStackProblem | None]:
     """The tile stack saved under `prefix` as one Frame per plane, and None for the
-    reason; or None and why the stack cannot seed a tracker.
+    problem; or None and the `TileStackProblem` that keeps the stack from being a
+    tracker reference.
 
     The transform is the one saved in the stack file, which is what the detector
     mapped its detections through, else the one on the stack's index entry.
@@ -347,10 +314,10 @@ def _saved_tile_frames(prefix) -> tuple[list | None, TrackerSeed | None]:
         data = stack.asarray()
     except OSError:
         logger.warning("Could not read the survey stack %r", name, exc_info=True)
-        return None, TrackerSeed.UNREADABLE
+        return None, TileStackProblem.UNREADABLE
     if state is None:
         logger.warning("The survey stack %r records no transform", name)
-        return None, TrackerSeed.NO_TRANSFORM
+        return None, TileStackProblem.NO_TRANSFORM
     transform = load_transform(state).as_affine()
     if not _is_tracker_z_step(transform):
         logger.warning(
@@ -360,7 +327,7 @@ def _saved_tile_frames(prefix) -> tuple[list | None, TrackerSeed | None]:
             np.linalg.norm(transform.matrix[:, 2]),
             CameraCellTracker._ROI_Z_STEP,
         )
-        return None, TrackerSeed.Z_STEP_MISMATCH
+        return None, TileStackProblem.Z_STEP_MISMATCH
     return _plane_frames(transform, data), None
 
 
@@ -418,9 +385,9 @@ def _detect(stack, xy_scale, z_scale, models, min_volume_m3, save_prefix=None) -
     tile's imagery is discarded the moment its cells exist.
 
     A kept stack is what each cell's tracker is later seeded from
-    (`seed_tracker_from_tile`), so when there is one, the candidates the tracker
+    (`verify_cell`), so when there is one, the candidates the tracker
     could not cut a reference for out of it are dropped: the tracker is asked
-    (`CameraCellTracker.can_cut_reference`) about the very frames seeding would
+    (`CameraCellTracker.can_cut_reference`) about the very frames `load_tile_frames` would
     hand it. Without a kept stack, or with one at a z step seeding refuses, nothing
     can be seeded from it and every candidate is returned -- such a cell gets a
     fresh reference instead, which an edge does not prevent.

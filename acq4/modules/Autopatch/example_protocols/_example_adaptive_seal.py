@@ -109,8 +109,9 @@ def run(
     force_clean=False,
 ):
     clean(ctx, only_if_needed=not force_clean)
-    # The tracker's reference is acquired under the loaded preset, so check under
-    # the imaging the approach tracks in, while the pipette is still parked.
+    # verify_cell re-finds the cell under the loaded preset (and a cell with no
+    # seedable survey stack takes its reference under it), so check under the
+    # imaging the approach tracks in, while the pipette is still parked.
     load_preset(ctx, patch_preset)
     if check_cell_present:
         verify_cell(ctx)
