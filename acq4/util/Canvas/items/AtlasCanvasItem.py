@@ -8,10 +8,15 @@ logger = get_logger(__name__)
 try:
     from aiccf.ui import AtlasSliceView
     from aiccf.data import CCFAtlasData
-    HAVE_AICCF = True
-except Exception:
-    HAVE_AICCF = False
-    logger.exception("Could not import aiccf module; AtlasCanvasItem will not be available.")
+    _AICCF_IMPORT_ERROR = None
+except ImportError as exc:
+    # aiccf is optional; most rigs simply don't have it installed. Only complain loudly
+    # when it is installed but fails to import (e.g. a broken dependency inside aiccf).
+    _AICCF_IMPORT_ERROR = exc
+    if isinstance(exc, ModuleNotFoundError) and exc.name == "aiccf":
+        logger.debug("aiccf not installed; AtlasCanvasItem will not be available.")
+    else:
+        logger.exception("Could not import aiccf module; AtlasCanvasItem will not be available.")
 
 
 class AtlasCanvasItem(CanvasItem):
@@ -22,8 +27,11 @@ class AtlasCanvasItem(CanvasItem):
     _typeName = "Atlas"
     
     def __init__(self, **kwds):
-        if not HAVE_AICCF:
-            raise Exception("This item requires the aiccf module, but it could not be imported.")
+        if _AICCF_IMPORT_ERROR is not None:
+            raise ImportError(
+                "This item requires the aiccf module (github.com/AllenInstitute/ccfviewer), "
+                "but it could not be imported."
+            ) from _AICCF_IMPORT_ERROR
         kwds.pop('viewRect', None)
         
         self.atlas = CCFAtlasData()
