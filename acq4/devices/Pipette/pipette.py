@@ -882,7 +882,9 @@ class Pipette(Device, OptomechDevice):
     def goSearch(self, speed='fast', distance=0):
         """Focus the scope above the surface, then move the tip to the search position.
 
-        *distance* adjusts the position along the pipette axis relative to the camera center.
+        *distance* moves the target back along the pipette axis, away from the camera center
+        (toward the manipulator), so that several pipettes searching at once stay apart.
+        Negative values place the tip past the center.
         """
         scope = self.scopeDevice()
         cam = self.imagingDevice()
@@ -895,7 +897,7 @@ class Pipette(Device, OptomechDevice):
 
         globalCenter = cam.globalCenterPosition("roi")
         globalCenter[2] = surfaceDepth + self._opts["searchTipHeight"]
-        target = globalCenter + self.globalDirection() * distance
+        target = globalCenter - self.globalDirection() * distance
 
         return self.dm.move(
             MoveSpec(scope, scope_pos, speed=speed),

@@ -66,8 +66,8 @@ The optional configuration keys are:
 
 * **enableMockPatch** When True, adds mock patching controls to each pipette panel. Useful for testing without hardware.
 * **useStacksForSavedTipImages** When True (default), z-stacks are collected when saving pipette tip position images.
-* **coarseSearchDistance** Distance (in meters) for the Coarse Search move. Defaults to 400 µm.
-* **fineSearchDistance** Distance (in meters) used when multiple pipettes perform a Fine Search. Defaults to 50 µm. Ignored when only a single pipette is selected.
+* **coarseSearchDistance** Distance (in meters) that Coarse Search stops each tip short of the camera center, measured back along the pipette axis. Defaults to 400 µm.
+* **fineSearchDistance** Distance (in meters) that Fine Search stops each tip short of the camera center, measured back along the pipette axis, when multiple pipettes are selected. Defaults to 50 µm. Ignored when only a single pipette is selected.
 * **controlSurface** An optional control surface (an XKeys keypad, a Stream Dock) for
   button-based control of the module, written either as a nested block (as above) or
   inline as ``{'device': name, 'page': int, 'actions': {'buttonName': [row, col]}}``.
