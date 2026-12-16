@@ -6,7 +6,7 @@ import threading
 import traceback
 from contextlib import contextmanager
 from types import FrameType
-from typing import Optional, TYPE_CHECKING
+from typing import Optional
 
 import pyqtgraph as pg
 
@@ -16,9 +16,6 @@ from acq4.logging_config import get_logger
 from acq4.util import Qt
 from acq4.util.Mutex import Mutex
 from acq4.util.optional_weakref import Weakref
-
-if TYPE_CHECKING:
-    from acq4.util.partial_results import SettleSpec
 
 
 class Device(InterfaceMixin, Qt.QObject):  # QObject calls super, which is disastrous if not last in the MRO
@@ -334,23 +331,10 @@ class DeviceTask(object):
         Called on the parent task's emitter thread while the task runs (after every device was
         configured and started), one call at a time. Task.stop() waits only a bounded time for a
         call in progress, so a call may still be running during getResult() or the next
-        configure(); the device must keep its state consistent across such overlaps. A device
-        that cannot provide values during the run returns None and declares that in
-        settleSpecs().
+        configure(); the device must keep its state consistent across such overlaps. An
+        exception is logged and ends partial results for the rest of the run.
         """
         return None
-
-    def settleSpecs(self) -> dict[str, SettleSpec]:
-        """Return {component: SettleSpec} for this task's partial-result components.
-
-        The parent task calls it once per run, on its own thread, only when partial results are
-        on (the task has an updateInterval), after every device is configured and before any
-        partialResult() call. It may prepare state for partialResult(), but nothing else the run
-        needs: runs without partial results do not call it. A raise fails the task like a
-        configure() error. Component '' means the device as a whole; a component that will not
-        update during the run declares SettleSpec(math.inf, reason). Default {}.
-        """
-        return {}
 
     def storeResult(self, dirHandle):
         """

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import queue
 import threading
 from collections import deque
@@ -22,7 +21,7 @@ from acq4.util.Mutex import Mutex
 from acq4.util.Mutex import RecursiveMutex
 from acq4.util.Thread import Thread
 from acq4.util.imaging.frame import Frame
-from acq4.util.partial_results import SettleSpec, SettlementMixin
+from acq4.util.partial_results import SettlementMixin
 from acq4.util.task import ManualQtFriendlyTask, asynch, sleep, Event
 from coorx import TTransform, SRT3DTransform
 from pyqtgraph import Vector
@@ -807,20 +806,6 @@ class CameraTask(DAQGenericTask):
         else:
             arrived = future.peekAtResult()
         return CameraTaskResult(arrived, daqResult, complete=False, onsets=onsets)
-
-    def settleSpecs(self):
-        """Return the DAQ channels' SettleSpecs plus 'frames'."""
-        specs = dict(DAQGenericTask.settleSpecs(self))
-        settling = self._frameSettling()
-        if settling == "fixed":
-            specs["frames"] = SettleSpec(
-                math.inf, "fixed frame count: frames arrive when acquisition ends"
-            )
-        elif settling == "exposure":
-            specs["frames"] = SettleSpec(specs["exposure"].delay, "waits for the exposure channel")
-        else:
-            specs["frames"] = SettleSpec(0.0, "camera timestamps")
-        return specs
 
     def _timedByExposure(self):
         """True if frame times come from the exposure channel's rising edges.

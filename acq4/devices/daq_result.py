@@ -27,9 +27,8 @@ class ResultAccumulator:
     copying it, so a partial result's settled part equals the final values bit for bit.
 
     *columns* is fn() -> [ResultColumn, ...] in result row order; it is called once per run, when
-    the buffer is first needed (settleSpecs(), which the parent Task calls on its own thread
-    before any partial result, or getResult()), and may raise if the task cannot produce a
-    result. *buildInfo* is fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
+    the buffer is first needed (partialResult() or getResult()), and may raise if the task cannot
+    produce a result. *buildInfo* is fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
     {name: daqTask.getData() result's 'info'}, in column order. Each info carries 'validSamples',
     public stored metadata: the number of valid samples in the record, currently always the full
     record.
@@ -94,20 +93,6 @@ class ResultAccumulator:
             if n > prev:
                 self._buffer[row, prev:n] = col.mapping(settled[prev:n])
                 self._filled[row] = n
-
-    def settleSpecs(self):
-        """Return {column name: SettleSpec} for columns recorded from DAQ input channels.
-
-        Allocates this run's buffer if not yet done: call after the DAQ tasks are configured.
-        """
-        specs = {}
-        with self._lock:
-            cols = self._allocate()
-        for col in cols:
-            spec = col.daqTask.channelLayout(col.channel).settleSpec
-            if spec is not None:
-                specs[col.name] = spec
-        return specs
 
     def partialResult(self):
         """Return a TaskResultArray over the buffer, settled as far as the DAQ tasks are, or None without columns.

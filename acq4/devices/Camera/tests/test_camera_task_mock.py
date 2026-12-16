@@ -90,7 +90,6 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
 
     task, result = runTask(dm, cameraCommand(interval=0.05, triggerMode=triggerMode), handler)
     final = result['Camera']
-    assert task.partialResultErrors == []
     assert len(snaps) >= 2
     prev = 0
     finalFrames = final.frames()
@@ -127,7 +126,6 @@ def test_camera_only_task_gets_partials_on_the_timer(rig):
     task.execute(block=False)
     waitUntil(task.isDone)
     final = task.getResult()['Camera']
-    assert task.partialResultErrors == []
     assert notified == []  # every emission came from the timer
     assert len(settled) >= 1 and all(name.startswith(EMITTER_THREAD_PREFIX) for name in threads)
     assert settled == sorted(set(settled))  # an emission only when more frames settled

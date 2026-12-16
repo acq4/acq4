@@ -1,6 +1,5 @@
 """Results of DAQGenericTask subclasses (Laser, MockClamp, AxoPatch200) on the mock NiDAQ."""
 
-import math
 import threading
 from collections import OrderedDict
 
@@ -21,7 +20,7 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
 from acq4.tests.task_fakes import FakeManager
 from acq4.devices.Laser.Laser import LaserTask
 from acq4.devices.MockClamp.MockClamp import MockClampTask, ivModes
-from acq4.util.partial_results import SettleSpec, TaskResultArray
+from acq4.util.partial_results import TaskResultArray
 
 RATE = 50_000.0
 NPTS = 10_000  # 0.2 s
@@ -92,7 +91,6 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
 
     assert len(rec.calls) >= 2 and all('Laser1' not in call['keys'] for call in rec.calls)
     assert laserTask.partialResult() is None
-    assert task.settleSpecs()['Laser1'] == {'': SettleSpec(math.inf, "laser result is assembled when the task ends")}
     assert type(final) is MetaArray
     assert laser.lastResult is final
 

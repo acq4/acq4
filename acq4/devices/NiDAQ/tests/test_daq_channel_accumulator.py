@@ -214,23 +214,7 @@ def test_non_integer_downsampling_raises():
     with pytest.raises(ValueError, match="whole number"):
         makeTask(cmd, 'ai', makeSignal('ai', 1000))
     acc = DaqChannelAccumulator(CHAN, 'ai', {**cmd, 'downsample': 4.0})
-    assert acc.numOutput == 250 and acc.settleSpec.delay == 3 / RATE
-
-
-def test_settle_specs():
-    base = {'rate': RATE, 'numPts': 10000}
-
-    def spec(typ='ai', **cmd):
-        return DaqChannelAccumulator(CHAN, typ, {**base, **cmd}).settleSpec
-
-    assert spec().delay == 0 and spec().reason == ''
-    assert spec(downsample=10).delay == 9 / RATE  # a mean bin needs all of its inputs
-    assert spec(downsample=10).reason == "10x mean downsampling"
-    assert spec('di', downsample=10).delay == 0  # subsampling
-    assert all(
-        spec(t, downsample=d) is None for t in ('ao', 'do') for d in (1, 10)
-    )  # settled up front
-    assert all(spec(t, downsample=d).updates for t in ('ai', 'di') for d in (1, 3))
+    assert acc.numOutput == 250
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,3 @@
-import dataclasses
-import math
 import threading
 import time
 
@@ -12,7 +10,6 @@ from acq4.tests.task_fakes import Snapshot, emitterThreads, waitUntil
 from acq4.util.partial_results import (
     EMITTER_THREAD_PREFIX,
     PartialRun,
-    SettleSpec,
     SettlementMixin,
     TaskResultArray,
 )
@@ -39,29 +36,6 @@ def _assertInfoEqual(a, b):
         assert np.array_equal(a, b)
     else:
         assert a == b
-
-
-# SettleSpec
-
-
-def test_settle_spec_updates():
-    assert SettleSpec(0.0).updates
-    assert SettleSpec(0.0335, "10x mean downsampling").updates
-    assert not SettleSpec(math.inf, "fixed frame count").updates
-
-
-def test_settle_spec_fields():
-    spec = SettleSpec(0.01)
-    assert spec.reason == ''
-    assert spec == SettleSpec(0.01, '')
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        spec.delay = 1.0
-
-
-@pytest.mark.parametrize('delay', [-1.0, math.nan])
-def test_settle_spec_rejects_invalid_delay(delay):
-    with pytest.raises(ValueError):
-        SettleSpec(delay)
 
 
 # SettlementMixin

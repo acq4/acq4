@@ -4,7 +4,6 @@ import acq4.util.Mutex as Mutex
 from acq4.devices.Device import Device, DeviceTask
 from acq4.devices.NiDAQ.accumulator import DaqChannelAccumulator, binSize, checkCommand
 from acq4.devices.NiDAQ.taskGUI import NiDAQTask
-from acq4.util.partial_results import SettleSpec
 
 
 class NiDAQ(Device):
@@ -175,10 +174,6 @@ class Task(DeviceTask):
         self.st = self.dev.n.createSuperTask()
 
         self._accumulators = {}  # absolute channel name -> DaqChannelAccumulator, per addChannel()
-        self._resetRunState()
-
-    def _resetRunState(self):
-        self._failedChannels = set()  # channels whose accumulator update raised, this run
 
     def getChanSampleRate(self, ch):
         """Return the sample rate that will be used for ch"""
@@ -187,7 +182,6 @@ class Task(DeviceTask):
 
     def configure(self):
         # defaultAIMode = self.dev.config.get('defaultAIMode', None)
-        self._resetRunState()
 
         ## Request to all devices that they create the channels they use on this task
         tasks = self.parentTask().tasks
@@ -217,46 +211,28 @@ class Task(DeviceTask):
             acc.reset()
             if not acc.isInput:  # outputs are settled before the run starts
                 acc.setOutputWaveform(self.st.outputChannelData(acc.channel))
-        chunkSize, _ = self._chunking()
+        chunkSize = self._chunkSize()
         if chunkSize is not None:
-            self.st.setChunkHandler(chunkSize, self._onChunk, self._onReadError)
+            self.st.setChunkHandler(chunkSize, self._onChunk)
 
-    def _chunking(self):
-        """Return (chunked-read size, None) for the requested partial-result interval, or (None, why not)."""
+    def _chunkSize(self):
+        """Return the chunked-read size for the requested partial-result interval, or None for whole-record reads."""
         interval = self.parentTask().updateInterval()
         if interval is None:
-            return None, "no update interval"
+            return None
         ds = binSize(self.cmd)
         chunkSize = math.ceil(round(interval * self.cmd['rate'] / ds, 6)) * ds  # round: float error must not add a bin
-        numPts = self.cmd['numPts']
-        if chunkSize < numPts:
-            return chunkSize, None
-        return None, (
-            f"update interval {interval:g} s needs {chunkSize}-sample chunks; the record is only {numPts} samples"
-        )
+        return chunkSize if chunkSize < self.cmd['numPts'] else None
 
     def _onChunk(self, nRead):
-        """SuperTask chunk handler (reader thread): update input accumulators, then notify the parent task.
-
-        A channel whose update raises is reported and not updated again this run; getData() then
-        completes it from the raw buffer and flags it 'partialsFailed'.
-        """
+        """SuperTask chunk handler (reader thread): update input accumulators, then notify the parent task."""
         for acc in self._accumulators.values():
-            if not acc.isInput or acc.channel in self._failedChannels:
-                continue
-            try:
+            if acc.isInput:
                 acc.update(self.st.rawChannelData(acc.channel), nRead)
-            except Exception as exc:
-                self._failedChannels.add(acc.channel)
-                self.parentTask().reportPartialFailure(f"DAQ channel {acc.channel}", exc)
         self.parentTask().notifyPartialData()
 
-    def _onReadError(self, exc):
-        """SuperTask chunk-reader error (reader thread): chunked reads have stopped for this run."""
-        self.parentTask().reportPartialFailure(f"DAQ '{self.dev.name()}' chunked reads", exc)
-
     def channelLayout(self, channel):
-        """Return *channel*'s ChannelLayout (numOutput, rate, dtype, settleSpec). Valid after configure()."""
+        """Return *channel*'s ChannelLayout (numOutput, rate, dtype). Valid after configure()."""
         return self._accumulators[self.st.absChanName(channel)].layout()
 
     def settledData(self, channel):
@@ -266,15 +242,6 @@ class Task(DeviceTask):
         """
         acc = self._accumulators[self.st.absChanName(channel)]
         return acc.output[: acc.nSettled]
-
-    def settleSpecs(self):
-        """Return {'': SettleSpec} if partial results cannot run, else {}."""
-        if not self.st.hasTasks():
-            return {}
-        chunkSize, reason = self._chunking()
-        if chunkSize is not None:
-            return {}
-        return {'': SettleSpec(math.inf, reason)}
 
     def getStartOrder(self):
         before = []
@@ -325,15 +292,10 @@ class Task(DeviceTask):
     def getData(self, channel):
         """Return {'data': ndarray, 'info': {'rate': ..., 'numPts': ..., ...}} for *channel*.
 
-        Completes the channel: values already settled are returned unchanged. If its partial
-        results failed during the run, info gets 'partialsFailed': True.
+        Completes the channel: values already settled are returned unchanged.
         """
         res = self.st.getResult(channel)
-        acc = self._accumulators[self.st.absChanName(channel)]
-        res = acc.finalize(res)
-        if acc.channel in self._failedChannels:
-            res['info']['partialsFailed'] = True
-        return res
+        return self._accumulators[self.st.absChanName(channel)].finalize(res)
 
     def devName(self):
         return self.dev.name()

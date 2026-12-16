@@ -1,11 +1,10 @@
 """Per-channel NI-DAQ result processing (downsampling), computed incrementally while the record is acquired."""
 
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import numpy as np
 
 from acq4.drivers.nidaq.SuperTask import RAW_DTYPES
-from acq4.util.partial_results import SettleSpec
 
 
 def checkCommand(cmd):
@@ -43,7 +42,6 @@ class ChannelLayout(NamedTuple):
     numOutput: int  # number of output samples
     rate: float  # output sample rate (Hz)
     dtype: np.dtype
-    settleSpec: Optional[SettleSpec]  # None for output channels: settled before the run starts
 
 
 class DaqChannelAccumulator:
@@ -61,8 +59,6 @@ class DaqChannelAccumulator:
             update() or finalize().
         nSettled: settled output samples; never decreases within a run. Set after the values it
             covers are written, so output[:nSettled] may be read from another thread.
-        settleSpec: for input channels, the SettleSpec of the delay behind the acquisition edge
-            at which output settles; None for output channels, settled before the run starts.
 
     Output channels (ao/do) are settled by setOutputWaveform(); input channels by update().
     *cmd* must pass checkCommand().
@@ -82,15 +78,8 @@ class DaqChannelAccumulator:
         self.numOutput = self._outputCount(self._numInput)
         self.outputRate = rate / self._ds
 
-        self.settleSpec = None
         self._dtype = None  # input channels' output dtype
         if self.isInput:
-            if self._method == 'mean':
-                self.settleSpec = SettleSpec(
-                    (self._ds - 1) / rate, f"{self._ds}x mean downsampling"
-                )
-            else:
-                self.settleSpec = SettleSpec(0.0)
             probe = np.zeros((1, self._ds), dtype=RAW_DTYPES[chanType])
             self._dtype = probe.mean(axis=1).dtype if self._method == 'mean' else probe.dtype
 
@@ -99,7 +88,7 @@ class DaqChannelAccumulator:
     def layout(self):
         """Return this channel's ChannelLayout. For output channels, valid once setOutputWaveform() ran."""
         dtype = self._dtype if self.isInput else self.output.dtype
-        return ChannelLayout(self.numOutput, self.outputRate, dtype, self.settleSpec)
+        return ChannelLayout(self.numOutput, self.outputRate, dtype)
 
     def _outputCount(self, nIn):
         """Return the number of output samples computable from the first *nIn* input samples."""

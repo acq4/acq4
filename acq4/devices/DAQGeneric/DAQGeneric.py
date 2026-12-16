@@ -430,9 +430,6 @@ class DAQGenericTask(DeviceTask):
         """Return the recorded channels settled so far as a TaskResultArray, or None if none are buffered."""
         return self._resultAcc.partialResult()
 
-    def settleSpecs(self):
-        return self._resultAcc.settleSpecs()
-
     def _resultColumns(self):
         """Return a ResultColumn per buffered channel, in result order."""
         return [

@@ -39,8 +39,8 @@ class SuperTask:
         self._samplesRead = {}  # input task key -> samples read into raw this run; per run
         self._chunkSize = None
         self._chunkHandler = None
-        self._chunkErrorHandler = None
         self._readerThread = None
+        self._readerError = []  # this run's reader exception, once it raised; per run
         self._stopReader = threading.Event()
         self._finishReader = threading.Event()
 
@@ -256,19 +256,18 @@ class SuperTask:
             self.raw[key] = np.empty((self.numPts, nChans), dtype=RAW_DTYPES[key[1]])
             self._samplesRead[key] = 0
 
-    def setChunkHandler(self, chunkSize, handler, onError):
+    def setChunkHandler(self, chunkSize, handler):
         """Have a reader thread call ``handler(nRead)`` each time *chunkSize* more samples are read.
 
         *nRead* is the number of samples now valid in every input channel's raw buffer.
         The handler runs on the reader thread. If a read (other than a read timeout) or the
-        handler raises, the reader calls ``onError(exc)`` and stops for this run; getResult()
-        then reads the samples it did not get to. Call after configureClocks() and before start().
+        handler raises, the reader stops and every read() of the run raises an error caused by it.
+        Call after configureClocks() and before start().
         """
         if int(chunkSize) < 1:
             raise ValueError(f"chunkSize must be at least 1 (got {chunkSize})")
         self._chunkSize = int(chunkSize)
         self._chunkHandler = handler
-        self._chunkErrorHandler = onError
 
     def rawChannelData(self, chan):
         """Return input channel *chan*'s full-length (nPts) raw buffer as a 1-D view.
@@ -316,6 +315,7 @@ class SuperTask:
 
         self.result = None
         self._allocateRaw()
+        self._readerError = []
         # TODO: Reserve all hardware needed before starting tasks
 
         keys = list(self.tasks.keys())
@@ -347,23 +347,23 @@ class SuperTask:
             devs = ", ".join(sorted({k[0] for k in self.raw}))
             self._readerThread = threading.Thread(
                 target=self._readChunks,
-                args=(self.raw, self._samplesRead, self._stopReader, self._finishReader),
+                args=(self.raw, self._samplesRead, self._stopReader, self._finishReader, self._readerError),
                 name=f"{READER_THREAD_PREFIX} ({devs})",
                 daemon=True,
             )
             self._readerThread.start()
 
-    def _readChunks(self, raw, samplesRead, stop, finish):
+    def _readChunks(self, raw, samplesRead, stop, finish, error):
         """Reader thread: read all input tasks in lockstep, a chunk at a time, calling the chunk handler after each.
 
-        *raw* and *samplesRead* are its run's buffers and read counts. Exits when every sample is
-        read, when *stop* is set, or on an error (passed to the error handler). Once *finish* is
-        set, reads all remaining samples as one chunk. Once *stop* is set it starts no further
-        handler call, which keeps a reader that outlives its run (see _joinReader) from acting on
-        the next run, whose state the handlers read and report to. A handler call already in
-        progress when the join times out is not covered.
+        *raw*, *samplesRead* and *error* are its run's buffers, read counts and exception list.
+        Exits when every sample is read, when *stop* is set, or on an error (appended to *error*
+        for read() to raise). Once *finish* is set, reads all remaining samples as one chunk.
+        Once *stop* is set it starts no further handler call, which keeps a reader that outlives
+        its run (see _joinReader) from acting on the next run, whose state the handlers read. A
+        handler call already in progress when the join times out is not covered.
         """
-        handler, onError = self._chunkHandler, self._chunkErrorHandler
+        handler = self._chunkHandler
         nPts = self.numPts
         try:
             while not stop.is_set():
@@ -385,8 +385,7 @@ class SuperTask:
                     return
                 handler(target)
         except Exception as exc:
-            if not stop.is_set():
-                onError(exc)
+            error.append(exc)
 
     def _joinReader(self, finish=False):
         """End the reader thread, waiting at most _READER_JOIN_TIMEOUT; no-op if there is none.
@@ -415,9 +414,12 @@ class SuperTask:
     def read(self):
         """Read every input sample not yet read; return ``{taskKey: (data, nPts)}``, data (nChans, nPts).
 
-        Lets a running chunk reader finish first. The data arrays are views of the raw buffers.
+        Lets a running chunk reader finish first. Raises RuntimeError, caused by the reader's
+        exception, if one stopped it. The data arrays are views of the raw buffers.
         """
         self._joinReader(finish=True)
+        if self._readerError:
+            raise RuntimeError("NI-DAQ chunk reader failed") from self._readerError[0]
         for key, raw in self.raw.items():
             i0 = self._samplesRead[key]
             if i0 >= self.numPts:
@@ -459,8 +461,8 @@ class SuperTask:
     def getResult(self, channel=None):
         # print "getresult"
         if self.result is None:
-            self.result = {}
             readData = self.read()
+            self.result = {}
             for k in self.tasks.keys():
                 # print "  ", k
                 if self.tasks[k].isOutputTask():

@@ -6,7 +6,7 @@ import numpy as np
 
 from MetaArray import axis
 from acq4.devices.Camera.Camera import CameraTask
-from acq4.util.partial_results import SettleSpec, TaskResultArray
+from acq4.util.partial_results import TaskResultArray
 
 RATE = 10_000.0
 NPTS = 2000
@@ -88,16 +88,13 @@ class SyntheticDaq:
     complete result over the same buffer.
     """
 
-    def __init__(self, exposure, specs=None, channels=('trigger', 'exposure')):
+    def __init__(self, exposure, channels=('trigger', 'exposure')):
         self.channels = tuple(channels)
         self.full = np.vstack([exposure if ch == 'exposure' else np.zeros_like(exposure) for ch in self.channels])
         self.data = np.empty_like(self.full)
         self.data[:] = np.arange(self.full.shape[1]) % 2
         self.nSettled = 0
         self.final = self.complete(self.data)
-        if specs is None:
-            specs = {ch: SettleSpec(0.0) for ch in self.channels}
-        self.specs = specs
 
     def complete(self, data):
         """A complete result over *data*, laid out as this DAQ's results."""
@@ -128,9 +125,6 @@ class SyntheticDaq:
         self.settle(self.full.shape[1])
         return self.final
 
-    def settleSpecs(self):
-        return dict(self.specs)
-
 
 class NoDaq:
     def partialResult(self):
@@ -138,9 +132,6 @@ class NoDaq:
 
     def getResult(self):
         return None
-
-    def settleSpecs(self):
-        return {}
 
 
 class FakeCameraDev:
