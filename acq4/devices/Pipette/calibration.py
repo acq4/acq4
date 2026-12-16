@@ -4,7 +4,7 @@ import scipy.interpolate
 import pyqtgraph as pg
 from acq4.devices.Camera import Camera
 from acq4.util import Qt
-from acq4.util.task import asynch, current_task, asynch_with_qt_signals
+from acq4.util.task import Stopped, asynch, asynch_with_qt_signals, check_stop, current_task, set_state
 from acq4.util.imaging.sequencer import acquire_z_stack
 from acq4 import getManager
 from acq4.motion import MoveSpec
@@ -155,6 +155,8 @@ def scan_pipette_z_stack(pipette, imager=None, z_range=50e-6, z_step=5e-6, show=
         Predicted z offset of tip from focal plane in µm per frame.
     confidences : ndarray, shape (n,)
         Detection confidence (0–1) per frame.
+    heatmaps : list of (ndarray or None)
+        The detector's cropped heatmap per frame, None where it returned none.
     """
     from acq4_automation.object_detection import do_pipette_tip_detection
 
@@ -449,23 +451,54 @@ def getPipettePositionAtTime(events, time):
     return events[pipIndex]['position']
 
 
+def _upward_axis_directions(manipulator, pos):
+    """Return +1 or -1 per device axis: the direction the current axis transform says raises the tip.
+
+    An axis the transform calls level gets +1.
+    """
+    here = manipulator.mapDeviceToGlobalPosition(pos)[2]
+    directions = []
+    for axis in range(manipulator.nAxes):
+        stepped = pos.copy()
+        stepped[axis] += 1
+        directions.append(-1 if manipulator.mapDeviceToGlobalPosition(stepped)[2] < here else 1)
+    return directions
+
+
+def _restore_saved_tip_offset(pipette: Pipette, saved_offset):
+    """Put back the tip offset saved in the pipette's calibration file before the run.
+
+    A failed iterativelyFindTip saves the offset it started from, which mid-sweep is a
+    prediction through the transform being calibrated.
+    """
+    cal = pipette.readConfigFile('calibration')
+    if cal.get('offset') == saved_offset:
+        return
+    if saved_offset is None:
+        del cal['offset']
+    else:
+        cal['offset'] = saved_offset
+    pipette.writeConfigFile(cal, 'calibration')
+
+
 @asynch_with_qt_signals
-def calibrate_manipulator_axes(
-    pipette: Pipette,
-    n_steps: int = 10,
-    step_size: float = 50e-6,
-    z_search_range: float = 100e-6,
-):
+def calibrate_manipulator_axes(pipette: Pipette, n_steps: int = 10, step_size: float = 50e-6):
     """Automatically collect axis calibration data for a manipulator using the pipette tip finder.
 
-    Moves the manipulator along each axis in incremental steps, using ML-based z-stack detection
-    to locate the tip after each move. Returns calibration points suitable for use with
-    ManipulatorAxesCalibrationWindow.
+    Steps the manipulator along each axis in turn, starting from the same position every time,
+    and locates the tip with `Pipette.iterativelyFindTip` after every step. Each axis is stepped
+    in the direction the current axis transform says raises the tip; if the first step lowers it
+    instead, the axis goes back to the start and is swept the other way. Each measured
+    displacement must be within half a step of *step_size*, or the run fails.
+
+    If the run fails, the manipulator retraces its sweep back to the start and the pipette's tip
+    offset is restored. A stopped run leaves the manipulator where it stopped.
 
     Pre-conditions:
       - Pipette tip is in focus and visible in the camera frame.
       - Manipulator scale (meters per device unit) is correctly configured.
       - Stage and focus device are calibrated.
+      - There is n_steps * step_size of clear travel upward along every axis.
 
     Parameters
     ----------
@@ -474,67 +507,89 @@ def calibrate_manipulator_axes(
     n_steps : int
         Number of steps to take per axis. Total points collected per axis = n_steps + 1.
     step_size : float
-        Distance to move per step, in meters. Should be small enough that the tip stays
-        within the camera field of view (50 µm is a typical starting value).
-    z_search_range : float
-        Half-range of the z-scan used to locate the tip after each move, in meters.
-        Should be at least as large as the expected z displacement per step.
+        Distance to move per step, in meters. The tip must stay within the camera field of
+        view after one step.
 
     Returns
     -------
-    list of (device_pos, parent_pos) pairs
-        Each pair contains the raw device position and the corresponding tip position in
-        the parent device coordinate system. Pass these directly to
-        ManipulatorAxesCalibrationWindow as calibration points.
+    list of (device_pos, parent_pos, global_pos)
+        The raw device position, and the measured tip position in the manipulator's parent
+        coordinate system and in global coordinates. The (device_pos, parent_pos) pairs are
+        ManipulatorAxesCalibrationWindow calibration points. On return the manipulator is at
+        its start, the pipette's tip offset puts the tip at its measured start position, and
+        the camera is centred there.
     """
-    # Movement and position queries go to the parent manipulator (a Stage); the pipette
-    # itself is only used for tip detection and focus control.
     manipulator = pipette.parentStage
-    imager = pipette.imagingDevice()
-    scale = manipulator.getAxisScale()  # meters per device unit, shape (nAxes,)
     parent_dev = manipulator.parentDevice()
+    scale = np.abs(manipulator.getAxisScale())
+    start_pos = np.asarray(manipulator.getPosition(), dtype=float)
+    start_offset = pipette.offset.copy()
+    saved_offset = pipette.readConfigFile('calibration').get('offset')
+    upward = _upward_axis_directions(manipulator, start_pos)
+    points = []
 
-    calibration_points = []
+    def locate_tip():
+        # iterativelyFindTip first centres the camera where the pipette predicts its tip, so
+        # the prediction must be within a field of view of the real tip.
+        pipette.iterativelyFindTip(10, go_to_tip_first=True)
+        global_pos = np.asarray(pipette.globalPosition())
+        parent_pos = global_pos if parent_dev is None else parent_dev.mapFromGlobal(global_pos)
+        points.append((list(manipulator.getPosition()), list(parent_pos), list(global_pos)))
+        return global_pos
 
-    # Accurately locate the tip before starting the sweep.
-    pipette.iterativelyFindTip(10)
+    def return_to_start(start_global):
+        manipulator.move(start_pos, 'slow', name=f"{manipulator.name()} calibrate return to start").wait()
+        # Predicting the tip through the transform being calibrated would miss it by that
+        # transform's error over the whole sweep; the measured start does not.
+        pipette.resetGlobalPosition(start_global)
+        pipette.focusTip().wait()
 
-    for axis in range(manipulator.nAxes):
-        axis_start_pos = list(manipulator.getPosition())
-
-        # Record the initial point; tip is already accurately located from iterativelyFindTip.
-        device_pos = list(manipulator.getPosition())
-        global_pos = list(pipette.globalPosition())
-        parent_pos = list(parent_dev.mapFromGlobal(global_pos)) if parent_dev is not None else global_pos
-        calibration_points.append((device_pos, parent_pos))
-
+    def sweep(axis, direction, start_global, may_reverse):
+        """Step *axis* away from the start. Return False, back at the start, if the first step
+        lowered the tip and *may_reverse* is set."""
+        last_global = start_global
         for step_idx in range(1, n_steps + 1):
-            # Move along this axis to the next absolute position.
-            target_pos = list(axis_start_pos)
-            target_pos[axis] = axis_start_pos[axis] + step_idx * (step_size / scale[axis])
-            manipulator.move(target_pos, 'slow', name=f"{manipulator.name()} calibrate axis {axis} step {step_idx}").wait()
+            check_stop()
+            set_state(f"axis {axis + 1}/{manipulator.nAxes}, step {step_idx}/{n_steps}")
+            target = start_pos.copy()
+            target[axis] += direction * step_idx * step_size / scale[axis]
+            manipulator.move(
+                target, 'slow', name=f"{manipulator.name()} calibrate axis {axis} step {step_idx}"
+            ).wait()
+            global_pos = locate_tip()
+            moved = np.linalg.norm(global_pos - last_global)
+            if not 0.5 * step_size <= moved <= 1.5 * step_size:
+                raise RuntimeError(
+                    f"{pipette.name()} tip moved {moved * 1e6:.1f} µm for a {step_size * 1e6:.1f} µm "
+                    f"step of {manipulator.name()} axis {axis}; check the axis scale and the tip detection."
+                )
+            if may_reverse and step_idx == 1 and global_pos[2] < start_global[2] - 0.1 * step_size:
+                points.pop()
+                return_to_start(start_global)
+                return False
+            last_global = global_pos
+        return True
 
-            # Locate the tip via z-stack scan; this handles unknown axis orientation by
-            # searching a range of focal depths around the current focus.
-            _, global_positions, _, confidences = scan_pipette_z_stack(
-                pipette, imager, z_range=z_search_range
-            )
-            best = int(np.argmax(confidences))
-            detected_pos = global_positions[best]
+    try:
+        set_state("locating tip")
+        start_global = locate_tip()
+        for axis in range(manipulator.nAxes):
+            if axis > 0:
+                check_stop()
+                set_state(f"axis {axis + 1}/{manipulator.nAxes}, locating tip at start")
+                locate_tip()
+            if not sweep(axis, upward[axis], start_global, may_reverse=True):
+                sweep(axis, -upward[axis], start_global, may_reverse=False)
+            set_state(f"axis {axis + 1}/{manipulator.nAxes}, returning to start")
+            return_to_start(start_global)
+    except Stopped:
+        raise
+    except Exception:
+        # The way back to the start is the way the sweep just came.
+        manipulator.move(start_pos, 'slow', name=f"{manipulator.name()} calibrate retreat to start").wait()
+        pipette.setOffset(start_offset)
+        raise
+    finally:
+        _restore_saved_tip_offset(pipette, saved_offset)
 
-            # Update the tip position without the normal validation prompt, since
-            # we expect the tip to have moved during calibration.
-            pipette.resetGlobalPosition(detected_pos)
-            pipette.focusTip().wait()
-
-            device_pos = list(manipulator.getPosition())
-            global_pos = list(pipette.globalPosition())
-            parent_pos = list(parent_dev.mapFromGlobal(global_pos)) if parent_dev is not None else global_pos
-            calibration_points.append((device_pos, parent_pos))
-
-        # Return to the starting position before sweeping the next axis.
-        manipulator.move(axis_start_pos, 'slow', name=f"{manipulator.name()} calibrate axis {axis} return").wait()
-        # Re-locate tip at start before recording the first point of the next axis.
-        pipette.iterativelyFindTip(10)
-
-    return calibration_points
+    return points
