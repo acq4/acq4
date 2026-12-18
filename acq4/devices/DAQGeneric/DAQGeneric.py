@@ -273,6 +273,13 @@ class DAQGeneric(Device):
 
 
 class DAQGenericTask(DeviceTask):
+    """A task that records and drives a DAQGeneric device's channels through its DAQ tasks.
+
+    Subclasses add to the result by extending _resultColumns(), the rows of both getResult() and
+    partialResult(), and _resultInfo(), the final result's info. A subclass that changes
+    getResult()'s output instead must override partialResult() to match it, or to return None.
+    """
+
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.daqTasks = {}

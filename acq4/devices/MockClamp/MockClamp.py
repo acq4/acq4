@@ -286,11 +286,16 @@ class MockClampTask(DAQGenericTask):
     def stop(self, abort=False):
         DAQGenericTask.stop(self, abort)
 
-    def getResult(self):
-        result = DAQGenericTask.getResult(self)
-        result._info[-1]['startTime'] = next(iter(result._info[-1]['DAQ'].values()))['startTime']
-        result._info[-1]['ClampState'] = self.ampState
-        return result
+    def _resultInfo(self, infos):
+        """Return DAQGenericTask's result info plus the recording's 'startTime' and the 'ClampState'.
+
+        Extends the info here rather than in getResult(), so partial results stay shaped like the
+        final result (see DAQGenericTask).
+        """
+        info = DAQGenericTask._resultInfo(self, infos)
+        info['startTime'] = next(iter(info['DAQ'].values()))['startTime']
+        info['ClampState'] = self.ampState
+        return info
 
 
 class MockClampTaskGui(DAQGenericTaskGui):
