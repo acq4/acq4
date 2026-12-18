@@ -236,6 +236,31 @@ def test_update_interval_is_not_shorter_than_a_repaint(runner):
     assert runner.ui.protoUpdateIntervalSpin.value() == pytest.approx(0.05)
 
 
+@pytest.mark.parametrize(
+    'liveUpdate, interval, warned', [(True, 0.5, True), (True, 1.0, True), (True, 0.05, False), (False, 1.0, False)]
+)
+def test_a_slow_update_interval_is_warned_once_per_start_click(runner, monkeypatch, caplog, liveUpdate, interval, warned):
+    monkeypatch.setattr(runner, 'runSingle', lambda store=True, storeDirHandle=None: None)
+    monkeypatch.setattr(runner, 'runSequence', lambda store=True, storeDirHandle=None: None)
+    runner.ui.protoDurationSpin.setValue(0.5)
+    runner.ui.protoUpdateCheck.setChecked(liveUpdate)
+    runner.ui.protoUpdateIntervalSpin.setValue(interval)
+    message = (
+        f"The live update interval ({interval:g} s) is not shorter than the task (0.5 s);"
+        " partial results may not arrive before it ends."
+    )
+    with caplog.at_level(logging.WARNING, logger='acq4'):
+        for click in (runner.runSingleClicked, runner.testSingleClicked, runner.runSequenceClicked, runner.testSequenceClicked):
+            caplog.clear()
+            click()
+            assert [r.getMessage() for r in caplog.records] == ([message] if warned else [])
+        caplog.clear()
+        runner.loopEnabled = True
+        runner.loop()  # a loop's later runs are not warned about again
+        runner.loopEnabled = False
+        assert caplog.records == []
+
+
 def test_update_controls_and_generate_task(runner):
     ui = runner.ui
     assert not ui.protoUpdateCheck.isChecked()
@@ -332,24 +357,26 @@ def test_docks_share_one_repaint_rate(qtbot, runner):
     runner.handlePartialFrame(_sigFrame(1, changed={'B'}, A=0, B=1))
     runner.handlePartialFrame(_sigFrame(2, changed={'A'}, A=2, B=1))
     qtbot.waitUntil(lambda: len(a.partials) == 2 and len(b.partials) == 1, timeout=1000)
-    assert a.partials[1] == (2, {'i': 2}) and b.partials == [(1, {'i': 1})]
+    assert a.partials[1] == (2, {'i': 2}) and b.partials == [(1, {'i': 2})]  # the newest frame's
     interval = 1 / MAX_REPAINT_RATE
     assert abs(a.partialTimes[1] - b.partialTimes[0]) < interval / 2  # one repaint for both
     assert b.partialTimes[0] - a.partialTimes[0] >= interval * 0.9  # not sooner than the rate allows
 
 
-def test_dock_gets_the_newest_of_a_burst_of_partials(qtbot, runner):
+def test_docks_and_analysis_modules_get_the_newest_of_a_burst_of_partials(qtbot, runner):
     gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
     runner.taskStarted({})
     emitted = []
     runner.sigPartialFrame.connect(emitted.append)
-    frames = [_sigFrame(i, Dev=i) for i in range(50)]
+    frames = [_sigFrame(i, changed={'Dev'} if i % 2 else {'Other'}, Dev=i, Other=i) for i in range(50)]
     for frame in frames:
         runner.handlePartialFrame(frame)
-    assert emitted == frames  # analysis modules get every frame
+    assert emitted == []  # never synchronous
     qtbot.waitUntil(lambda: len(gui.partials) > 0, timeout=1000)
     qtbot.wait(150)
     assert gui.partials == [(49, {'i': 49})]
+    # the newest frame, naming every device that changed in the frames it replaced
+    assert emitted == [dict(frames[-1], changed=frozenset({'Dev', 'Other'}))]
 
 
 def test_final_frame_cancels_the_pending_partial(qtbot, runner):
@@ -396,7 +423,7 @@ def test_loading_a_task_drops_the_running_tasks_queued_partial_frames(qtbot, run
 
     runner.taskStarted({})  # the next run's frames are handled
     runner.handlePartialFrame(_sigFrame(2))
-    assert emitted == [_sigFrame(2)]
+    qtbot.waitUntil(lambda: emitted == [_sigFrame(2)], timeout=1000)
 
 
 def test_partial_path_never_collects_garbage(runner, monkeypatch):
@@ -425,7 +452,7 @@ def test_partial_frames_queued_to_gui_thread(qtbot, runner):
     t.start()
     t.join()
     assert threads == [] and emitted == []
-    qtbot.waitUntil(lambda: len(emitted) == 3 and len(threads) == 1, timeout=2000)
+    qtbot.waitUntil(lambda: len(emitted) == 1 and len(threads) == 1, timeout=2000)
     assert set(threads + emitted) == {threading.get_ident()}
 
 
@@ -462,9 +489,9 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
 
     final = gui.results[0][0]
     assert events[0] == 'started'  # before any of the run's partials
-    assert events[-1] == 4 and len(events) >= 2
+    assert len(events) >= 2
     counts = [result.settlement.counts['ch'] for result, _ in gui.partials]
-    assert counts == sorted(set(counts)) and set(counts) <= set(events[1:])
+    assert counts == sorted(set(counts)) and counts == events[1:]
     assert final is runner.manager.tasks[0].tasks['Dev'].result
 
 
@@ -496,9 +523,9 @@ def test_analysis_module_receives_partial_frames_until_quit(qtbot, runner):
     frame = _sigFrame()
     runner.taskStarted({})
     runner.handlePartialFrame(frame)
-    runner.handlePartialFrame(frame)
-    assert module.partials == [frame, frame]
+    qtbot.waitUntil(lambda: module.partials == [frame], timeout=1000)
 
     module.quit()
     runner.handlePartialFrame(frame)
-    assert len(module.partials) == 2
+    qtbot.wait(150)
+    assert module.partials == [frame]

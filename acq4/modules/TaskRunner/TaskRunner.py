@@ -21,6 +21,10 @@ from acq4.util.Thread import Thread
 from pyqtgraph.debug import Profiler
 from pyqtgraph.util.mutex import Mutex
 from acq4.util.repaint_throttle import MAX_REPAINT_RATE, RepaintThrottle
+
+# shortest live update interval: partial results arriving faster than the docks repaint would only
+# load the GUI thread
+MIN_UPDATE_INTERVAL = 1 / MAX_REPAINT_RATE
 from acq4.util.task import ManualQtFriendlyTask
 from acq4.util.ui_state import UiState
 from . import analysisModules
@@ -101,9 +105,8 @@ class TaskRunner(Module):
         self.ui.protoLeadTimeSpin.setOpts(dec=True, bounds=[0, None], step=1, minStep=10e-3, suffix='s', siPrefix=True)
         self.ui.protoCycleTimeSpin.setOpts(dec=True, bounds=[0, None], step=1, minStep=1e-3, suffix='s', siPrefix=True)
         self.ui.seqCycleTimeSpin.setOpts(dec=True, bounds=[0, None], step=1, minStep=1e-3, suffix='s', siPrefix=True)
-        # partial results arriving faster than the docks repaint would only load the GUI thread
         self.ui.protoUpdateIntervalSpin.setOpts(
-            dec=True, bounds=[1 / MAX_REPAINT_RATE, None], step=1, minStep=1e-3, suffix='s', siPrefix=True
+            dec=True, bounds=[MIN_UPDATE_INTERVAL, None], step=1, minStep=1e-3, suffix='s', siPrefix=True
         )
         self.protoStateGroup = pg.WidgetGroup([
             (self.ui.protoContinuousCheck, 'continuous'),
@@ -118,8 +121,10 @@ class TaskRunner(Module):
         ])
 
         self._failedPartialDocks = set()  # docks whose handlePartialResult() raised this run
-        self._pendingPartials = {}  # {dock name: (newest partial result, params)} not yet shown
-        # one throttle for every dock, so the repaint rate is limited for the whole window
+        # the newest partial frame not yet shown, its 'changed' merged with the frames it replaced
+        self._pendingPartialFrame = None
+        # one throttle for every dock and analysis module, so the repaint rate is limited for the
+        # whole window
         self._partialRepaint = RepaintThrottle(self._showPendingPartials, parent=self)
         self._acceptPartialFrames = False  # False from clearDocks() until the next run starts
 
@@ -152,7 +157,7 @@ class TaskRunner(Module):
 
         self.ui.testSingleBtn.clicked.connect(self.testSingleClicked)
         self.ui.runTaskBtn.clicked.connect(self.runSingleClicked)
-        self.ui.testSequenceBtn.clicked.connect(self.testSequence)
+        self.ui.testSequenceBtn.clicked.connect(self.testSequenceClicked)
         self.ui.runSequenceBtn.clicked.connect(self.runSequenceClicked)
         self.ui.stopSingleBtn.clicked.connect(self.stopSingle)
         self.ui.stopSequenceBtn.clicked.connect(self.stopSequence)
@@ -462,7 +467,7 @@ class TaskRunner(Module):
         'continuous': False,
         'duration': 0.2,
         'liveUpdate': False,
-        'liveUpdateInterval': 1 / MAX_REPAINT_RATE,  # the spin box's lower bound
+        'liveUpdateInterval': MIN_UPDATE_INTERVAL,
         'leadTime': 0.01,
         'loop': False,
         'loopCycleTime': 0.3,
@@ -569,10 +574,25 @@ class TaskRunner(Module):
         self.currentTask.write(fileHandle.name())
 
     def testSingleClicked(self):
+        self._warnIfUpdateIntervalTooLong()
         self.testSingle()
 
     def runSingleClicked(self):
+        self._warnIfUpdateIntervalTooLong()
         self.runSingle(store=True)
+
+    def _warnIfUpdateIntervalTooLong(self):
+        """Log a warning if live updates are on with an interval not shorter than the task duration.
+
+        Called once per Start click, so a loop or sequence is warned about once.
+        """
+        state = self.protoStateGroup.state()
+        interval, duration = state['liveUpdateInterval'], state['duration']
+        if state['liveUpdate'] and interval >= duration:
+            logger.warning(
+                f"The live update interval ({interval:g} s) is not shorter than the task"
+                f" ({duration:g} s); partial results may not arrive before it ends."
+            )
 
     def testSingle(self):
         return self.runSingle(store=False)
@@ -629,7 +649,12 @@ class TaskRunner(Module):
         return future
 
     def runSequenceClicked(self):
+        self._warnIfUpdateIntervalTooLong()
         self.runSequence(store=True)
+
+    def testSequenceClicked(self):
+        self._warnIfUpdateIntervalTooLong()
+        self.testSequence()
 
     def testSequence(self):
         return self.runSequence(store=False)
@@ -859,16 +884,16 @@ class TaskRunner(Module):
         self.sigTaskStarted.emit(params)
 
     def handleFrame(self, frame):
-        """Pass a finished run's results to the device docks in place of any pending partial result, then emit sigNewFrame."""
+        """Pass a finished run's results to the device docks, dropping any pending partial frame, then emit sigNewFrame."""
 
         ## Request each device handles its own data
         ## Note that this is only used to display results; data storage is handled by Manager and the individual devices.
         # print "got frame", frame
         prof = Profiler('TaskRunner.handleFrame', disabled=True)
+        self._dropPendingPartials()
         for d in frame['result']:
             try:
                 if d != 'protocol':
-                    self._pendingPartials.pop(d, None)
                     self.docks[d].widget().handleResult(frame['result'][d], frame['params'])
                     prof.mark('finished %s' % d)
             except:
@@ -889,13 +914,12 @@ class TaskRunner(Module):
             gc.collect()
 
     def handlePartialFrame(self, frame):
-        """Pass a partial frame's results to the device docks, then emit sigPartialFrame.
+        """Schedule a repaint of the docks and analysis modules with the newest partial frame.
 
-        Each changed device's dock gets the newest of its partial results, though not necessarily
-        every one; the docks with new partial results are repainted together, at most
-        MAX_REPAINT_RATE times per second for all of them. A dock whose handlePartialResult()
-        raises is logged and gets no more partials this run. Frames arriving after clearDocks()
-        and before the next run starts (from a run stopped by loading another task) are dropped.
+        The repaint (_showPendingPartials) shows only the newest frame, with 'changed' merged
+        across the frames it replaced, at most MAX_REPAINT_RATE times per second for the whole
+        window. Frames arriving after clearDocks() and before the next run starts (from a run
+        stopped by loading another task) are dropped.
 
         Parameters
         ----------
@@ -904,28 +928,30 @@ class TaskRunner(Module):
         """
         if not self._acceptPartialFrames:
             return
-        params = frame['params']
-        for d in frame['changed']:
-            if d not in self._failedPartialDocks:
-                self._pendingPartials[d] = (frame['result'][d], params)
-        if self._pendingPartials:
-            self._partialRepaint.submit()
-        self.sigPartialFrame.emit(frame)
+        pending = self._pendingPartialFrame
+        if pending is not None:
+            frame = dict(frame, changed=pending['changed'] | frame['changed'])
+        self._pendingPartialFrame = frame
+        self._partialRepaint.request()
 
     def _dropPendingPartials(self):
-        """Drop the partial results not yet shown, and the repaint scheduled for them."""
-        self._pendingPartials = {}
+        """Drop the partial frame not yet shown, and the repaint scheduled for it."""
+        self._pendingPartialFrame = None
         self._partialRepaint.cancel()
 
     def _showPendingPartials(self):
-        """Pass each dock with a pending partial result the newest one, as handlePartialFrame() describes."""
-        pending, self._pendingPartials = self._pendingPartials, {}
-        for d, (result, params) in pending.items():
+        """Pass the pending partial frame to the changed devices' docks, then emit sigPartialFrame.
+
+        A dock whose handlePartialResult() raises is logged and gets no more partials this run.
+        """
+        frame, self._pendingPartialFrame = self._pendingPartialFrame, None
+        for d in frame['changed'] - self._failedPartialDocks:
             try:
-                self.docks[d].widget().handlePartialResult(result, params)
+                self.docks[d].widget().handlePartialResult(frame['result'][d], frame['params'])
             except Exception:
                 self._failedPartialDocks.add(d)
                 logger.exception(f"Error while handling partial result from device '{d}'; no more this run")
+        self.sigPartialFrame.emit(frame)
 
     def loop(self):
         """Run one iteration when in loop mode"""

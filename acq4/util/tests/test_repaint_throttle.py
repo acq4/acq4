@@ -6,76 +6,72 @@ from acq4.util.repaint_throttle import RepaintThrottle
 
 
 class _Recorder:
-    """A throttled function that records each call's args and time.perf_counter()."""
+    """A throttled function that records the time.perf_counter() of each call."""
 
     def __init__(self):
-        self.calls = []
         self.times = []
 
-    def __call__(self, *args):
-        self.calls.append(args)
+    def __call__(self):
         self.times.append(time.perf_counter())
 
 
-def test_burst_paints_once_with_newest_args(qtbot):
+def test_burst_of_requests_calls_once(qtbot):
     rec = _Recorder()
     throttle = RepaintThrottle(rec)
-    for i in range(1000):
-        throttle.submit(i, 'x')
-    assert rec.calls == []  # never synchronous
-    qtbot.waitUntil(lambda: len(rec.calls) > 0, timeout=1000)
+    for _ in range(1000):
+        throttle.request()
+    assert rec.times == []  # never synchronous
+    qtbot.waitUntil(lambda: len(rec.times) > 0, timeout=1000)
     qtbot.wait(150)
-    assert rec.calls == [(999, 'x')]
+    assert len(rec.times) == 1
 
 
-def test_paint_rate_is_bounded_and_newest_is_painted(qtbot):
+def test_call_rate_is_bounded_and_the_last_request_is_served(qtbot):
     rec = _Recorder()
     throttle = RepaintThrottle(rec, maxRate=20.0)
     n = 0
     start = time.perf_counter()
     while time.perf_counter() - start < 0.6:
-        throttle.submit(n)
+        throttle.request()
         n += 1
         qtbot.wait(2)
-    elapsed = time.perf_counter() - start
+    lastRequest = time.perf_counter()
+    elapsed = lastRequest - start
     qtbot.wait(150)
 
     assert n > 50
-    assert 3 <= len(rec.calls) <= elapsed * 20 + 2
+    assert 3 <= len(rec.times) <= elapsed * 20 + 2
     assert np.diff(rec.times).min() >= 0.045
-    assert rec.calls[-1] == (n - 1,)
-    values = [c[0] for c in rec.calls]
-    assert values == sorted(values)
+    assert rec.times[-1] >= lastRequest - 0.01  # a call follows the last request
 
 
-def test_first_submission_after_idle_paints_promptly(qtbot):
+def test_first_request_after_idle_calls_promptly(qtbot):
     rec = _Recorder()
     throttle = RepaintThrottle(rec, maxRate=0.1)
-    throttle.submit(1)
+    throttle.request()
     # well under the 10 s interval a throttle that waited out a full interval would take
-    qtbot.waitUntil(lambda: len(rec.calls) > 0, timeout=3000)
-    assert rec.calls == [(1,)]
+    qtbot.waitUntil(lambda: len(rec.times) > 0, timeout=3000)
+    assert len(rec.times) == 1
 
 
-def test_cancel_drops_pending_repaint(qtbot):
+def test_cancel_drops_the_scheduled_call(qtbot):
     rec = _Recorder()
     throttle = RepaintThrottle(rec)
-    throttle.submit(1)
+    throttle.request()
     throttle.cancel()
     qtbot.wait(150)
-    assert rec.calls == []
+    assert rec.times == []
 
 
-def test_cancel_drops_trailing_repaint(qtbot):
+def test_cancel_drops_a_trailing_call_and_later_requests_still_work(qtbot):
     rec = _Recorder()
     throttle = RepaintThrottle(rec)
-    throttle.submit(1)
-    qtbot.waitUntil(lambda: len(rec.calls) > 0, timeout=1000)
-    throttle.submit(2)  # within the interval: scheduled for later
+    throttle.request()
+    qtbot.waitUntil(lambda: len(rec.times) > 0, timeout=1000)
+    throttle.request()  # within the interval: scheduled for later
     throttle.cancel()
     qtbot.wait(150)
-    assert rec.calls == [(1,)]
+    assert len(rec.times) == 1
 
-    throttle.submit(3)
-    qtbot.waitUntil(lambda: len(rec.calls) == 2, timeout=1000)
-    assert rec.calls[-1] == (3,)
+    throttle.request()
+    qtbot.waitUntil(lambda: len(rec.times) == 2, timeout=1000)
