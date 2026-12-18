@@ -6,7 +6,7 @@ import numpy as np
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ, Task as NiDAQTask
-from acq4.tests.task_fakes import readerThreads, waitUntil
+from acq4.tests.task_fakes import waitUntil
 
 
 class _WaveTask(NiDAQTask):
@@ -15,7 +15,7 @@ class _WaveTask(NiDAQTask):
     def addChannel(self, channel, type, mode=None, **kwargs):
         """Add *channel* as NiDAQTask does, with its wave as mockFunc unless the caller gave one."""
         if channel in self.dev.waves and 'mockFunc' not in kwargs:
-            kwargs['mockFunc'] = self.dev.waves[channel]
+            kwargs['mockFunc'] = lambda nPts, rate, start, stop, clockStart, wave=self.dev.waves[channel]: wave(nPts, rate)[start:stop]
         return NiDAQTask.addChannel(self, channel, type, mode, **kwargs)
 
 
@@ -60,7 +60,6 @@ def runTask(dm, command, handler=None):
     task.execute(block=False)
     waitUntil(task.isDone)
     result = task.getResult()
-    waitUntil(lambda: readerThreads() == [])
     return task, result
 
 

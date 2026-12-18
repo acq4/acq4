@@ -325,8 +325,8 @@ class DeviceTask(object):
         Called one at a time on a non-GUI thread, only after every device task of the parent task
         was started and never once the parent task begins stopping them, so never during
         configure() or getResult(). It is called whenever the parent task polls for partial
-        results (after Task.notifyPartialData() and each updateInterval), whether or not this
-        device acquired anything, so it must cost no more than handling the data settled since the
+        results (every updateInterval), whether or not this device acquired anything, so it must
+        cost no more than handling the data settled since the
         previous call. An exception is logged and ends partial results for the rest of the run.
 
         Returns

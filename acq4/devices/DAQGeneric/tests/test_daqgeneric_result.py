@@ -20,7 +20,7 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
     downsampled,
     runTask,
 )
-from acq4.tests.task_fakes import FakeManager, emitterThreads, readerThreads, waitUntil
+from acq4.tests.task_fakes import FakeManager, emitterThreads, waitUntil
 from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.tests.daq_result_fakes import FakeDaqTask
 
@@ -317,15 +317,13 @@ def test_accumulator_error_fails_the_daq_results(rig, caplog):
         task.execute(block=False)
         waitUntil(task.isDone)
         result = task.getResult()
-    waitUntil(lambda: readerThreads() == [])
 
     assert result['Gen'] is None
     assert {r.getMessage() for r in caplog.records} == {
-        "Error while stopping DAQ task:",  # DAQGeneric stopping its DAQ task
-        "Error while stopping task DAQ",  # Manager.Task stopping the DAQ task
+        "Partial results stopped for this run",  # the emitter's poll, which settles AI1
         "Error getting result for task Gen (will set result=None for this task)",
     }
-    assert all(str(r.exc_info[1].__cause__) == "accumulator failure" for r in caplog.records)
+    assert all(str(r.exc_info[1]) == "accumulator failure" for r in caplog.records)
 
 
 def test_store_result_writes_the_final_result(rig, tmp_path):

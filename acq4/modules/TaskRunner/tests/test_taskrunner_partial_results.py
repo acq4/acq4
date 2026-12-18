@@ -56,7 +56,6 @@ class _StreamingDeviceTask(DeviceTask):
         parent = self.parentTask()
         for i in range(self.nPartials):
             self.acquired = i + 1
-            parent.notifyPartialData()
             time.sleep(0.002)
         if parent.updateInterval is not None:
             self._collected.wait(5)
