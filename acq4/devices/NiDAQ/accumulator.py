@@ -3,6 +3,7 @@
 from typing import NamedTuple
 
 import numpy as np
+import pyqtgraph as pg
 
 from acq4.drivers.nidaq.SuperTask import RAW_DTYPES
 
@@ -28,12 +29,6 @@ def binSize(cmd):
     """Return the number of input samples per output sample for DAQ task command *cmd*."""
     ds = cmd.get('downsample', 1)
     return int(ds) if ds > 1 else 1
-
-
-def binMeans(data, ds):
-    """Return the mean of each complete bin of *ds* samples of 1-D *data*; a trailing partial bin is dropped."""
-    n = data.shape[0] // ds
-    return data[: n * ds].reshape(n, ds).mean(axis=1)
 
 
 class ChannelLayout(NamedTuple):
@@ -70,13 +65,12 @@ class DaqChannelAccumulator:
     outputRate : float
         Output sample rate (Hz).
     output : ndarray
-        1-D; output[:nSettled] holds final values. Output channels get a new array at each
-        setOutputWaveform(). Input channels get a new array at each reset() when downsampling;
-        without downsampling, output is the run's raw buffer itself, bound by update() or
-        settleAndFill().
+        1-D; output[:nSettled] holds final values. Output channels: set by setOutputWaveform(), a
+        view of the written waveform unless mean-downsampled. Input channels get a new array at
+        each reset() when downsampling; without downsampling, output is the run's raw buffer
+        itself, bound by update() or settleAndFill().
     nSettled : int
-        Settled output samples; never decreases within a run. Set after the values it covers are
-        written, so output[:nSettled] may be read from another thread.
+        Settled output samples; never decreases within a run.
     """
 
     def __init__(self, channel, chanType, cmd):
@@ -92,10 +86,8 @@ class DaqChannelAccumulator:
         self.numOutput = self._outputCount(self._numInput)
         self.outputRate = rate / self._ds
 
-        self._dtype = None  # input channels' output dtype
-        if self.isInput:
-            probe = np.zeros((1, self._ds), dtype=RAW_DTYPES[chanType])
-            self._dtype = probe.mean(axis=1).dtype if self._method == 'mean' else probe.dtype
+        # input channels' output dtype: the raw one, as mean-binning (ai only) keeps float64
+        self._dtype = RAW_DTYPES[chanType] if self.isInput else None
 
         self.reset()
 
@@ -116,7 +108,7 @@ class DaqChannelAccumulator:
         """Return output samples [j0, j1) from *raw*, which holds at least the input they need."""
         ds = self._ds
         if self._method == 'mean':
-            return binMeans(raw[j0 * ds : j1 * ds], ds)
+            return pg.downsample(raw[j0 * ds : j1 * ds], ds)
         if self._method == 'subsample':
             return raw[j0 * ds : j1 * ds : ds]
         return raw[j0:j1]
@@ -139,10 +131,13 @@ class DaqChannelAccumulator:
             )
 
     def setOutputWaveform(self, waveform):
-        """Fill output from the full *waveform* written to this output channel and mark it all settled."""
+        """Set output from the full *waveform* written to this output channel and mark it all settled.
+
+        Without mean-downsampling, output is a view of *waveform*, which must not change afterwards.
+        """
         waveform = np.asarray(waveform)
         self._checkLength(waveform)
-        self.output = np.array(self._outputSamples(waveform, 0, self.numOutput))
+        self.output = self._outputSamples(waveform, 0, self.numOutput)
         self.nSettled = self.numOutput
 
     def update(self, raw, nRead):

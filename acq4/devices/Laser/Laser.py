@@ -1,4 +1,5 @@
 import numpy as np
+import pyqtgraph as pg
 import time
 from scipy import stats
 
@@ -6,7 +7,6 @@ from scipy import stats
 from MetaArray import MetaArray
 from acq4.Manager import getManager
 from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
-from acq4.devices.NiDAQ.accumulator import binMeans
 from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
 from acq4.util.HelpfulException import HelpfulException
@@ -928,7 +928,7 @@ class LaserTask(DAQGenericTask):
             ## downsample power waveform to match other channels
             power = self.cmd['powerWaveform']
             if ds > 1:
-                power = binMeans(power, int(ds))
+                power = pg.downsample(power, int(ds))
             arr = np.append(arr, power[np.newaxis, :], axis=0)
             
             #result = np.append(result, self.cmd['powerWaveform'][np.newaxis, :], axis=0)
@@ -936,7 +936,7 @@ class LaserTask(DAQGenericTask):
         elif 'switchWaveform' in self.cmd:
             switch = self.cmd['switchWaveform']
             if ds > 1:
-                switch = binMeans(switch, int(ds))
+                switch = pg.downsample(switch, int(ds))
             arr = np.append(arr, switch[np.newaxis, :], axis=0)
             #result = np.append(result, self.cmd['switchWaveform'][np.newaxis, :], axis=0)
             result._info[0]['cols'].append({'name': 'switch'})
