@@ -195,14 +195,11 @@ def _checkResult(result, frames, daqResult, times, precise, callOrder):
     """Check a final camera *result* of *frames* (the very objects), with frame times *times* (precise or
     not) and DAQ result *daqResult*, calling its accessors in *callOrder*.
 
-    info() has the first frame's info, with preciseTiming False until the frame times are computed (by
-    frameTimes() or asMetaArray()).
+    info() has the first frame's info and preciseTiming, whatever was called before it.
     """
     stack = np.stack([f.data() for f in frames])
-    timed = False
+    info = {**frames[0].info(), 'preciseTiming': precise}
     for name in callOrder:
-        timed = timed or name in ('frameTimes', 'asMetaArray')
-        info = {**frames[0].info(), 'preciseTiming': precise and timed}
         value = getattr(result, name)()
         if name == 'frames':
             assert len(value) == len(frames) and all(x is y for x, y in zip(value, frames))
@@ -335,6 +332,25 @@ def test_frame_times_never_rescan_settled_samples():
     for (a, aPrecise), (b, bPrecise) in zip(clean, scribbled):
         assert aPrecise == bPrecise
         np.testing.assert_array_equal(a, b)
+
+
+def test_early_partials_keep_their_frame_times_as_edges_accumulate():
+    """Partial results taken while more than a few dozen exposure edges are found keep their own
+    frame times, read only later."""
+    pulses = [(10 + 19 * k, 15 + 19 * k) for k in range(100)]
+    daq = SyntheticDaq(pulseTrace(pulses))
+    task = makeTask(PRECISE, daq, FakeFuture(makeFrames(len(pulses))))
+    partials = []
+    for n in range(50, NPTS, 50):
+        daq.settle(n)
+        partials.append(task.partialResult())
+    finalTimes, finalPrecise = task.getResult().frameTimes()
+    assert finalPrecise and len(finalTimes) == len(pulses)
+    for res in partials:
+        times, precise = res.frameTimes()
+        if times is not None:
+            assert precise
+            np.testing.assert_array_equal(times, finalTimes[: len(times)])
 
 
 def test_get_result_without_partials():

@@ -40,10 +40,14 @@ class FakeFuture:
         self.is_done = False
 
     def arrive(self, frames):
+        """Append *frames* to the acquired frames."""
         self._frames.extend(frames)
 
     def peekAtResult(self):
         return self._frames[:]
+
+    def framesSoFar(self):
+        return self._frames
 
     def stop(self):
         self.is_done = True
@@ -58,9 +62,6 @@ class FakeFixedFuture:
     def __init__(self, frames):
         self._frames = list(frames)
         self.is_done = False
-
-    def peekAtResult(self):
-        return self._frames[:]
 
     def stop(self):
         self.is_done = True

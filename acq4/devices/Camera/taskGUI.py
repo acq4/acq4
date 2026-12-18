@@ -132,7 +132,7 @@ class CameraTaskGui(DAQGenericTaskGui):
         """Show the newest settled frame of a partial *result*, if display is enabled."""
         if not self.ui.displayCheck.isChecked():
             return
-        self.ui.imageView.setImage(result.frames()[-1].data(), autoRange=not self._liveImageShown)
+        self.ui.imageView.setImage(result.lastFrame().data(), autoRange=not self._liveImageShown)
         self._liveImageShown = True
 
     def handleResult(self, result, params):
