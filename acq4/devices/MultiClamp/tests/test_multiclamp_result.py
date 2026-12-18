@@ -24,26 +24,44 @@ INTERVAL = 0.02
 AI0, AI1, AO = '/Dev1/ai0', '/Dev1/ai1', '/Dev1/ao0'
 
 STATES = {
-    'VC': {'primaryScaleFactor': 2e-9, 'primaryUnits': 'A', 'secondaryScaleFactor': 0.1, 'secondaryUnits': 'V',
-           'extCmdScale': 0.02},
-    'IC': {'primaryScaleFactor': 0.1, 'primaryUnits': 'V', 'secondaryScaleFactor': 2.5e-9,
-           'secondaryUnits': 'A', 'extCmdScale': 4e-10},
+    'VC': {
+        'primaryScaleFactor': 2e-9,
+        'primaryUnits': 'A',
+        'secondaryScaleFactor': 0.1,
+        'secondaryUnits': 'V',
+        'extCmdScale': 0.02,
+    },
+    'IC': {
+        'primaryScaleFactor': 0.1,
+        'primaryUnits': 'V',
+        'secondaryScaleFactor': 2.5e-9,
+        'secondaryUnits': 'A',
+        'extCmdScale': 4e-10,
+    },
 }
 STATES['I=0'] = dict(STATES['IC'])
 HOLDING = {'VC': -0.065, 'IC': 0.0, 'I=0': 0.0}  # FakeMultiClamp's holding levels
 
 
 def wave(phase):
-    """Return fn(n, rate): a 25 Hz sine at *phase* plus fixed pseudo-random noise, a mock input's data."""
+    """Return fn(n, rate): a 25 Hz sine at *phase* plus fixed pseudo-random noise, a mock input's
+    data.
+    """
 
     def fn(n, rate):
         t = np.arange(n) / rate
-        return 0.3 + 0.4 * np.sin(2 * np.pi * 25 * t + phase) + 0.01 * np.random.default_rng(n).standard_normal(n)
+        return (
+            0.3
+            + 0.4 * np.sin(2 * np.pi * 25 * t + phase)
+            + 0.01 * np.random.default_rng(n).standard_normal(n)
+        )
+
     return fn
 
 
 class _FakeMC:
-    """The MultiClamp commander connection: keeps set parameters; getParams() returns 0, 1, 2, ... in order.
+    """The MultiClamp commander connection: keeps set parameters; getParams() returns 0, 1, 2, ...
+    in order.
 
     Its methods stand in for the same-named methods of the real connection.
     """
@@ -112,7 +130,9 @@ class FakeMultiClamp:
 
 @pytest.fixture
 def rig():
-    """Return (FakeManager, FakeMultiClamp 'Clamp1') over a mock-driver DAQ with waves on AI0 and AI1."""
+    """Return (FakeManager, FakeMultiClamp 'Clamp1') over a mock-driver DAQ with waves on AI0 and
+    AI1.
+    """
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: wave(0.0), AI1: wave(2.0)})
     clamp = FakeMultiClamp(dm)
@@ -126,7 +146,11 @@ def command(mode='VC', daqCmd=None, interval=INTERVAL, **clampCmd):
     if interval is not None:
         protocol['updateInterval'] = interval
     clamp = {'mode': mode, **clampCmd}
-    return {'protocol': protocol, 'DAQ': {'rate': RATE, 'numPts': NPTS, **(daqCmd or {})}, 'Clamp1': clamp}
+    return {
+        'protocol': protocol,
+        'DAQ': {'rate': RATE, 'numPts': NPTS, **(daqCmd or {})},
+        'Clamp1': clamp,
+    }
 
 
 def vcCommand():
@@ -141,8 +165,9 @@ def icCommand():
 
 CASES = {
     'VC': dict(mode='VC', command=vcCommand(), holding=-0.065),
-    'VC_downsample10_recordState': dict(mode='VC', daqCmd={'downsample': 10}, command=vcCommand(), recordState=True,
-                                        primaryGain=2),
+    'VC_downsample10_recordState': dict(
+        mode='VC', daqCmd={'downsample': 10}, command=vcCommand(), recordState=True, primaryGain=2
+    ),
     'IC_downsample4': dict(mode='IC', daqCmd={'downsample': 4}, command=icCommand(), holding=0.0),
     'IC_noSecondary': dict(mode='IC', command=icCommand(), recordSecondary=False),
     'I0_primaryOnly': dict(mode='I=0', recordSecondary=False),
@@ -160,8 +185,9 @@ def expectedColumns(case):
 
 
 def assertClampResult(result, mcTask, case):
-    """Assert *result* is *mcTask*'s result for a run of *case*: each signal downsampled and scaled by the
-    clamp state's factor (the command to DAQ volts by 1 / extCmdScale and back), and the result info.
+    """Assert *result* is *mcTask*'s result for a run of *case*: each signal downsampled and scaled
+    by the clamp state's factor (the command to DAQ volts by 1 / extCmdScale and back), and the
+    result info.
     """
     mode = case['mode']
     state = STATES[mode]
@@ -242,14 +268,20 @@ def test_channels_on_two_daqs(rig):
     for ch in ('secondary', 'command'):
         clamp.config[f'{ch}Channel']['device'] = 'DAQ2'
     cmd = command(**CASES['VC'])
-    cmd = {'protocol': cmd['protocol'], 'DAQ2': dict(cmd['DAQ']), **cmd}  # DAQ2 listed before the clamp
+    cmd = {
+        'protocol': cmd['protocol'],
+        'DAQ2': dict(cmd['DAQ']),
+        **cmd,
+    }  # DAQ2 listed before the clamp
     rec = PartialRecorder('Clamp1')
     task, result = runTask(dm, cmd, rec)
     mcTask = task.tasks['Clamp1']
     final = result['Clamp1']
 
     assert {ch: t.devName() for ch, t in mcTask.daqTasks.items()} == {
-        'primary': 'DAQ', 'secondary': 'DAQ2', 'command': 'DAQ2'
+        'primary': 'DAQ',
+        'secondary': 'DAQ2',
+        'command': 'DAQ2',
     }
     checkPartials(rec, final, outputs=['command'])
     for ch in ('primary', 'secondary'):
@@ -258,7 +290,7 @@ def test_channels_on_two_daqs(rig):
 
 
 def test_partial_result_shows_the_primary_column_for_the_dock(rig):
-    """The MultiClamp dock reads result['primary'], settlement.counts['primary'] and xvals('Time')."""
+    """The MultiClamp dock reads result['primary'], settlement.counts['primary'], xvals('Time')."""
     dm, clamp = rig
     seen = []
 

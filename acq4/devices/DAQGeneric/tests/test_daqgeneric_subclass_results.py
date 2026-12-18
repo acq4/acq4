@@ -28,9 +28,13 @@ AI0, AI1, AO, SHUTTER = '/Dev1/ai0', '/Dev1/ai1', '/Dev1/ao0', '/Dev1/port0/line
 
 
 def wave(n, rate):
-    """Return *n* samples at *rate* of a 30 Hz sine plus fixed pseudo-random noise: a mock input channel's data."""
+    """Return *n* samples at *rate* of a 30 Hz sine plus fixed pseudo-random noise: a mock input
+    channel's data.
+    """
     t = np.arange(n) / rate
-    return 0.2 + 0.3 * np.sin(2 * np.pi * 30 * t) + 0.01 * np.random.default_rng(n).standard_normal(n)
+    return (
+        0.2 + 0.3 * np.sin(2 * np.pi * 30 * t) + 0.01 * np.random.default_rng(n).standard_normal(n)
+    )
 
 
 class FakeLaser(DAQGeneric):
@@ -43,8 +47,9 @@ class FakeLaser(DAQGeneric):
         chan = {'shutter': (SHUTTER, 'do'), 'pCell': (AO, 'ao')}[control]
         self.control = control
         config = {control: {'device': 'DAQ', 'channel': chan[0], 'type': chan[1]}}
-        DAQGeneric.__init__(self, dm, {control: dict(config[control]), 'power': {'type': 'ao', 'units': 'W'}},
-                            name)
+        DAQGeneric.__init__(
+            self, dm, {control: dict(config[control]), 'power': {'type': 'ao', 'units': 'W'}}, name
+        )
         self.config = config
         self.params = {'currentPower': 0.5, 'expectedPower': 0.55}
         self.lastResult = None
@@ -61,7 +66,9 @@ class FakeLaser(DAQGeneric):
         return self.params[name]
 
     def getChannelCmds(self, cmd, rate):
-        """Return the control command: the shutter open wherever the switch or power waveform is above 0, or the pCell following it."""
+        """Return the control command: the shutter open wherever the switch or power waveform is
+        above 0, or the pCell following it.
+        """
         waveform = cmd.get('switchWaveform', cmd.get('powerWaveform'))
         if self.control == 'pCell':
             return {'pCell': waveform * 1e3}
@@ -70,10 +77,16 @@ class FakeLaser(DAQGeneric):
 
 @pytest.fixture
 def dm():
-    """A FakeManager with a mock-driver DAQ (wave() on AI0 and AI1) and a DAQGeneric 'Probe' recording AI1."""
+    """A FakeManager with a mock-driver DAQ (wave() on AI0 and AI1) and a DAQGeneric 'Probe'
+    recording AI1.
+    """
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: wave, AI1: wave})
-    DAQGeneric(dm, {'channels': {'P': {'device': 'DAQ', 'channel': AI1, 'type': 'ai', 'units': 'V'}}}, 'Probe')
+    DAQGeneric(
+        dm,
+        {'channels': {'P': {'device': 'DAQ', 'channel': AI1, 'type': 'ai', 'units': 'V'}}},
+        'Probe',
+    )
     return dm
 
 
@@ -82,12 +95,15 @@ def pulses(n=NPTS):
     return 0.8 * ((np.arange(n) // 1000) % 2)
 
 
-@pytest.mark.parametrize('laserCmd, ds, column, npts', [
-    ({'switchWaveform': pulses()}, 1, {'name': 'switch'}, NPTS),
-    ({'powerWaveform': pulses() * 1e-3}, 2, {'name': 'power', 'units': 'W'}, NPTS),
-    # not a multiple of ds: the subsampled shutter row has one sample more than whole bins
-    ({'powerWaveform': pulses(NPTS + 1) * 1e-3}, 2, {'name': 'power', 'units': 'W'}, NPTS + 1),
-])
+@pytest.mark.parametrize(
+    'laserCmd, ds, column, npts',
+    [
+        ({'switchWaveform': pulses()}, 1, {'name': 'switch'}, NPTS),
+        ({'powerWaveform': pulses() * 1e-3}, 2, {'name': 'power', 'units': 'W'}, NPTS),
+        # not a multiple of ds: the subsampled shutter row has one sample more than whole bins
+        ({'powerWaveform': pulses(NPTS + 1) * 1e-3}, 2, {'name': 'power', 'units': 'W'}, NPTS + 1),
+    ],
+)
 def test_laser_appends_its_column_once(dm, laserCmd, ds, column, npts):
     laser = FakeLaser(dm)
     rec = PartialRecorder('Probe')
@@ -101,7 +117,8 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column, npts):
     laserTask = task.tasks['Laser1']
     final = result['Laser1']
 
-    # LaserTask overrides getResult() but not partialResult(), so DAQGenericTask gives it no partials
+    # LaserTask overrides getResult() but not partialResult(), so DAQGenericTask gives it no
+    # partials
     assert len(rec.calls) >= 2 and all('Laser1' not in call['keys'] for call in rec.calls)
     assert laserTask.partialResult() is None
     assert type(final) is MetaArray
@@ -141,9 +158,9 @@ def test_laser_power_row_is_downsampled_like_an_analog_pcell(dm, npts):
 
 
 def assertLaserResult(result, laserTask, waveform, ds, column):
-    """The shutter opened wherever *waveform* > 0 (a digital 1 is a port sample with every line high),
-    then *waveform* itself as the appended column, both downsampled by *ds* as the shutter's digital
-    channel is; then DAQ and Laser info.
+    """The shutter opened wherever *waveform* > 0 (a digital 1 is a port sample with every line
+    high), then *waveform* itself as the appended column, both downsampled by *ds* as the shutter's
+    digital channel is; then DAQ and Laser info.
     """
     shutter = downsampled('do', (waveform > 0).astype(float), ds) * 0xFFFFFFFF
     n = len(shutter)
@@ -168,7 +185,9 @@ def assertLaserResult(result, laserTask, waveform, ds, column):
 
 
 class _FakeSimJob:
-    """A simulator job over *params*; result() returns a response to its command data and records the calling threads."""
+    """A simulator job over *params*; result() returns a response to its command data and records
+    the calling threads.
+    """
 
     def __init__(self, params):
         self.params = params
@@ -198,10 +217,26 @@ class FakeMockClamp:
 
     def __init__(self, dm, name='Clamp1'):
         self._name = name
-        self.daqDev = DAQGeneric(dm, {
-            'command': {'device': 'DAQ', 'channel': AO, 'type': 'ao', 'units': 'V', 'scale': 50.0},
-            'primary': {'device': 'DAQ', 'channel': AI0, 'type': 'ai', 'units': 'A', 'scale': 1e-9},
-        }, f'{name}Daq')
+        self.daqDev = DAQGeneric(
+            dm,
+            {
+                'command': {
+                    'device': 'DAQ',
+                    'channel': AO,
+                    'type': 'ao',
+                    'units': 'V',
+                    'scale': 50.0,
+                },
+                'primary': {
+                    'device': 'DAQ',
+                    'channel': AI0,
+                    'type': 'ai',
+                    'units': 'A',
+                    'scale': 1e-9,
+                },
+            },
+            f'{name}Daq',
+        )
         self.simulator = _FakeSimulator()
         self.mode = 'VC'
         self.holding = {'VC': -0.05, 'IC': 0.0}
@@ -241,20 +276,25 @@ def test_mock_clamp_partials_and_result(dm, interval):
 
     assert isinstance(final, MetaArray)
     assert final._info[-1]['ClampState'] is clampTask.ampState
-    assert final._info[-1]['startTime'] == final._info[-1]['DAQ']['command']['startTime'] is not None
+    assert (
+        final._info[-1]['startTime'] == final._info[-1]['DAQ']['command']['startTime'] is not None
+    )
     if interval is None:
         assert rec.calls == []
     else:
         checkPartials(rec, final, outputs=['command'])
-    (job,) = clamp.simulator.jobs  # one simulation per run; the mock DAQ reads its result at each read
+    (job,) = (
+        clamp.simulator.jobs
+    )  # one simulation per run; the mock DAQ reads its result at each read
     assert job.resultThreads
     cmd = command['Clamp1']['command']
     assertMockClampResult(final, clampTask, cmd)
 
 
 def assertMockClampResult(result, clampTask, cmd):
-    """The command, to DAQ volts by its scale of 50 and back; the simulated primary (0.1 times the DAQ-side
-    command plus a sine, as _FakeSimJob gives) in A by its scale of 1e-9; then DAQ, clamp and start info.
+    """The command, to DAQ volts by its scale of 50 and back; the simulated primary (0.1 times the
+    DAQ-side command plus a sine, as _FakeSimJob gives) in A by its scale of 1e-9; then DAQ, clamp
+    and start info.
     """
     primary = (1e-1 * (cmd * 50.0) + 2e-2 * np.sin(np.arange(NPTS) / 50.0)) * 1e-9
     data = np.array([cmd * 50.0 * 50.0, primary])
@@ -280,14 +320,18 @@ def test_axopatch200_partials_and_result(qtbot, dm):
 
     dm.getDevice('DAQ').waves['/Dev1/ai5'] = wave
     tel = {'device': 'DAQ', 'type': 'ai'}
-    axo = AxoPatch200(dm, {
-        'version': '200B',
-        'ModeChannel': dict(tel, channel='/Dev1/ai13'),
-        'GainChannel': dict(tel, channel='/Dev1/ai14'),
-        'LPFChannel': dict(tel, channel='/Dev1/ai15'),
-        'Command': {'device': 'DAQ', 'channel': AO, 'type': 'ao'},
-        'ScaledSignal': {'device': 'DAQ', 'channel': '/Dev1/ai5', 'type': 'ai'},
-    }, 'Axo')
+    axo = AxoPatch200(
+        dm,
+        {
+            'version': '200B',
+            'ModeChannel': dict(tel, channel='/Dev1/ai13'),
+            'GainChannel': dict(tel, channel='/Dev1/ai14'),
+            'LPFChannel': dict(tel, channel='/Dev1/ai15'),
+            'Command': {'device': 'DAQ', 'channel': AO, 'type': 'ao'},
+            'ScaledSignal': {'device': 'DAQ', 'channel': '/Dev1/ai5', 'type': 'ai'},
+        },
+        'Axo',
+    )
     rec = PartialRecorder('Axo')
     command = {
         'protocol': {'duration': NPTS / RATE, 'updateInterval': INTERVAL},
@@ -301,7 +345,8 @@ def test_axopatch200_partials_and_result(qtbot, dm):
     assert isinstance(final, MetaArray)
     checkPartials(rec, final, outputs=['command'])
     cmd = command['Axo']['command']
-    # I-Clamp Fast with a gain of 0.05 (the mock telegraphs read 0 V): primary in V scaled by 1 / 0.05
+    # I-Clamp Fast with a gain of 0.05 (the mock telegraphs read 0 V): primary in V scaled by 1 /
+    # 0.05
     data = np.array([wave(NPTS, RATE) * 20.0, cmd])
     startTime = axoTask.daqTasks['primary'].st.startTime
     daq = OrderedDict(

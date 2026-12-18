@@ -13,4 +13,6 @@ def test_windows_have_their_length_and_join_into_one_sine(monkeypatch):
     windows = [(0, 300), (300, 301), (301, 1000)]
     pieces = [Imager._mock_PMT_waveform(None, N, RATE, start, stop, 0.0) for start, stop in windows]
     assert [len(p) for p in pieces] == [stop - start for start, stop in windows]
-    np.testing.assert_allclose(np.concatenate(pieces), np.sin(2 * np.pi * 500 * np.arange(N) / RATE), atol=1e-12)
+    np.testing.assert_allclose(
+        np.concatenate(pieces), np.sin(2 * np.pi * 500 * np.arange(N) / RATE), atol=1e-12
+    )

@@ -1,4 +1,6 @@
-"""Per-channel NI-DAQ result processing (downsampling), computed incrementally while the record is acquired."""
+"""Per-channel NI-DAQ result processing (downsampling), computed incrementally while the record is
+acquired.
+"""
 
 from typing import NamedTuple
 
@@ -17,8 +19,8 @@ def checkCommand(cmd):
         method = cmd.get(key, 'None')
         if method != 'None':
             raise ValueError(
-                f"DAQ task command requests {key}={method!r}, but filtering was removed from the NI-DAQ "
-                "device; filter the data downstream"
+                f"DAQ task command requests {key}={method!r}, but filtering was removed from the"
+                " NI-DAQ device; filter the data downstream"
             )
     ds = cmd.get('downsample', 1)
     if ds > 1 and ds != int(ds):
@@ -32,7 +34,8 @@ def binSize(cmd):
 
 
 def _downsampleMethod(chanType, ds):
-    """Return how a *chanType* ('ai', 'ao', 'di', 'do') channel is downsampled by *ds* samples per bin.
+    """Return how a *chanType* ('ai', 'ao', 'di', 'do') channel is downsampled by *ds* samples per
+    bin.
 
     None when *ds* is 1, 'subsample' (every ds-th sample) for digital channels, 'mean' (bin means)
     for analog ones.
@@ -52,7 +55,9 @@ def _outputCount(nIn, method, ds):
 
 
 def _outputSamples(raw, j0, j1, method, ds):
-    """Return output samples [j0, j1) computed by *method* from *raw*, which holds at least the input they need."""
+    """Return output samples [j0, j1) computed by *method* from *raw*, which holds at least the
+    input they need.
+    """
     if method == 'mean':
         return pg.downsample(raw[j0 * ds : j1 * ds], ds)
     if method == 'subsample':
@@ -93,9 +98,9 @@ class ChannelLayout(NamedTuple):
 class DaqChannelAccumulator:
     """One channel's getData() output, settled progressively while the task acquires it.
 
-    Settled values are final: getData() computes the rest with the same code and never rewrites them.
-    Output channels (ao/do) are settled by setOutputWaveform(); input channels by update(). One
-    accumulator serves one run: NiDAQ.Task.addChannel() makes a new one for each.
+    Settled values are final: getData() computes the rest with the same code and never rewrites
+    them. Output channels (ao/do) are settled by setOutputWaveform(); input channels by update().
+    One accumulator serves one run: NiDAQ.Task.addChannel() makes a new one for each.
 
     Parameters
     ----------
@@ -147,12 +152,15 @@ class DaqChannelAccumulator:
             self.output = np.empty(self.numOutput, dtype=self._dtype)
 
     def layout(self):
-        """Return this channel's ChannelLayout. For output channels, valid once setOutputWaveform() ran."""
+        """Return this channel's ChannelLayout. For output channels, valid once setOutputWaveform()
+        ran.
+        """
         dtype = self._dtype if self.isInput else self.output.dtype
         return ChannelLayout(self.numOutput, self.outputRate, dtype)
 
     def setOutputWaveform(self, waveform):
-        """Set output from the full *waveform* written to this output channel and mark it all settled.
+        """Set output from the full *waveform* written to this output channel and mark it all
+        settled.
 
         Without mean-downsampling, output is a view of *waveform*, which must not change afterwards.
         """
@@ -181,7 +189,8 @@ class DaqChannelAccumulator:
         self.nSettled = j1
 
     def settleAndFill(self, res):
-        """Settle all of output, and turn SuperTask.getResult(channel)'s *res* into getData()'s result in place.
+        """Settle all of output, and turn SuperTask.getResult(channel)'s *res* into getData()'s
+        result in place.
 
         Input channels: computes only the unsettled rest of output from res['data'] (the raw
         buffer). Output channels were settled before the run. res['data'] becomes output and

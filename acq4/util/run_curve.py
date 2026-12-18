@@ -1,5 +1,6 @@
-"""The curve a task dock draws for a run's trace: the settled samples while the run is live, then the
-final data."""
+"""The curve a task dock draws for a run's trace: the settled samples while the run is live, then
+the final data.
+"""
 
 import numpy as np
 from pyqtgraph import mkPen
@@ -8,17 +9,17 @@ PEN = mkPen(200, 200, 200)
 
 
 class RunCurve:
-    """The curve of the current run's trace in a plot: its settled samples while the run is live, then
-    its final data, on one curve.
+    """The curve of the current run's trace in a plot: its settled samples while the run is live,
+    then its final data, on one curve.
 
     Each run gets a new curve; curves with final data stay in the plot until it is cleared. Each
     curve draws large traces with pyqtgraph's peak auto-downsampling and clip-to-view, so the
-    painted path costs about the view's width. Each showSettled() call still makes pyqtgraph
-    process every settled sample (bounds and downsampling), so a repaint's cost grows with the
-    settled part of the record; the caller's repaint rate limit bounds how often that is paid.
-    While the run is live, the view's x range is held at the whole record's span, if x auto-range was on,
-    so the view does not rescale as samples settle; x auto-range is turned back on when the final
-    data arrive or the curve is discarded, unless the user changed the x range meanwhile.
+    painted path costs about the view's width. Each showSettled() call still makes pyqtgraph process
+    every settled sample (bounds and downsampling), so a repaint's cost grows with the settled part
+    of the record; the caller's repaint rate limit bounds how often that is paid. While the run is
+    live, the view's x range is held at the whole record's span, if x auto-range was on, so the view
+    does not rescale as samples settle; x auto-range is turned back on when the final data arrive or
+    the curve is discarded, unless the user changed the x range meanwhile.
 
     Parameters
     ----------
@@ -32,7 +33,8 @@ class RunCurve:
         self._heldXRange = None  # the view's x range showSettled() set for the live run, while held
 
     def showSettled(self, time, data, nSettled, params):
-        """Plot the first *nSettled* samples of *data* on the current run's curve, as views, not copies.
+        """Plot the first *nSettled* samples of *data* on the current run's curve, as views, not
+        copies.
 
         Parameters
         ----------
@@ -75,7 +77,9 @@ class RunCurve:
         self._releaseXRange()
 
     def _releaseXRange(self):
-        """Turn x auto-range back on if showSettled() turned it off for the run and the x range is still the one it set."""
+        """Turn x auto-range back on if showSettled() turned it off for the run and the x range is
+        still the one it set.
+        """
         if self._heldXRange is None:
             return
         view = self._plot.getViewBox()

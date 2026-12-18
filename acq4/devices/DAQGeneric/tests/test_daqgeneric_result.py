@@ -30,9 +30,20 @@ RATE = 100_000.0
 NPTS = 18_000  # 0.18 s; divisible by every downsampling factor used here
 INTERVAL = 0.02
 
-AI0, AI1, DI, AO, DO = '/Dev1/ai0', '/Dev1/ai1', '/Dev1/port0/line1', '/Dev1/ao0', '/Dev1/port0/line2'
+AI0, AI1, DI, AO, DO = (
+    '/Dev1/ai0',
+    '/Dev1/ai1',
+    '/Dev1/port0/line1',
+    '/Dev1/ao0',
+    '/Dev1/port0/line2',
+)
 
-BESSEL = {'filterMethod': 'Bessel', 'besselCutoff': 2000.0, 'besselOrder': 4, 'besselBidirectional': True}
+BESSEL = {
+    'filterMethod': 'Bessel',
+    'besselCutoff': 2000.0,
+    'besselOrder': 4,
+    'besselBidirectional': True,
+}
 DENOISE = {'denoiseMethod': 'Pointwise', 'denoiseWidth': 1, 'denoiseThreshold': 3.0}
 
 DAQ_VARIANTS = {
@@ -45,17 +56,34 @@ DAQ_VARIANTS = {
 
 
 CHANNELS = {
-    'In0': {'device': 'DAQ', 'channel': AI0, 'type': 'ai', 'units': 'A', 'scale': 2.5e-9, 'offset': 0.1},
+    'In0': {
+        'device': 'DAQ',
+        'channel': AI0,
+        'type': 'ai',
+        'units': 'A',
+        'scale': 2.5e-9,
+        'offset': 0.1,
+    },
     'In1': {'device': 'DAQ', 'channel': AI1, 'type': 'ai', 'units': 'V'},
     'Dig': {'device': 'DAQ', 'channel': DI, 'type': 'di'},
-    'Out': {'device': 'DAQ', 'channel': AO, 'type': 'ao', 'units': 'V', 'scale': 0.5, 'offset': -0.2, 'holding': 0.1},
+    'Out': {
+        'device': 'DAQ',
+        'channel': AO,
+        'type': 'ao',
+        'units': 'V',
+        'scale': 0.5,
+        'offset': -0.2,
+        'holding': 0.1,
+    },
     'DOut': {'device': 'DAQ', 'channel': DO, 'type': 'do', 'holding': 0},
 }
 
 
 @pytest.fixture
 def rig():
-    """Return (FakeManager, the DAQGeneric 'Gen' with CHANNELS) over a mock-driver DAQ with waves on the inputs."""
+    """Return (FakeManager, the DAQGeneric 'Gen' with CHANNELS) over a mock-driver DAQ with waves on
+    the inputs.
+    """
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: aiWave(0.0), AI1: aiWave(1.0), DI: diWave})
     gen = DAQGeneric(dm, {'channels': {k: dict(v) for k, v in CHANNELS.items()}}, 'Gen')
@@ -63,7 +91,9 @@ def rig():
 
 
 def genCommand(channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS):
-    """Return Gen's command: record each input of *channels*, and give each output an *npts* command waveform."""
+    """Return Gen's command: record each input of *channels*, and give each output an *npts* command
+    waveform.
+    """
     cmd = {}
     for ch in channels:
         if CHANNELS[ch]['type'] in ('ai', 'di'):
@@ -75,9 +105,12 @@ def genCommand(channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS):
     return cmd
 
 
-def taskCommand(daqCmd=None, interval=None, channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS):
-    """Return a Manager.Task command running Gen's *channels* for *npts* samples, with partial results
-    every *interval* s if it is not None; *daqCmd* adds to the DAQ's command."""
+def taskCommand(
+    daqCmd=None, interval=None, channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS
+):
+    """Return a Manager.Task command running Gen's *channels* for *npts* samples, with partial
+    results every *interval* s if it is not None; *daqCmd* adds to the DAQ's command.
+    """
     protocol = {'duration': npts / RATE}
     if interval is not None:
         protocol['updateInterval'] = interval
@@ -89,9 +122,10 @@ def taskCommand(daqCmd=None, interval=None, channels=('In0', 'In1', 'Dig', 'Out'
 
 
 def expectedRow(ch, ds, npts):
-    """Column *ch* of a result: its DAQ-side signal downsampled by *ds*, then mapped from DAQ units as
-    (x + offset) * scale; an output's DAQ-side signal is its command mapped as c * scale - offset, and
-    a digital output's 1 is written as a port sample with every line high (0xFFFFFFFF)."""
+    """Column *ch* of a result: its DAQ-side signal downsampled by *ds*, then mapped from DAQ units
+    as (x + offset) * scale; an output's DAQ-side signal is its command mapped as c * scale -
+    offset, and a digital output's 1 is written as a port sample with every line high (0xFFFFFFFF).
+    """
     command = genCommand((ch,), npts)[ch].get('command')
     rows = {
         'In0': lambda: (downsampled('ai', aiWave(0.0)(npts, RATE), ds) + 0.1) * 2.5e-9,
@@ -114,10 +148,11 @@ def assertGenResult(
     dtype=np.float64,
     stored=False,
 ):
-    """Assert *result* is *devTask*'s result for a genCommand(*channels*) run downsampled by *ds*, on a
-    device with *config* channels; its columns are *order* (default *channels*), of *dtype*. A *stored*
-    result, read back from a file, has its dicts as dict with sorted keys and its numbers and bools as
-    numpy scalars."""
+    """Assert *result* is *devTask*'s result for a genCommand(*channels*) run downsampled by *ds*,
+    on a device with *config* channels; its columns are *order* (default *channels*), of *dtype*. A
+    *stored* result, read back from a file, has its dicts as dict with sorted keys and its numbers
+    and bools as numpy scalars.
+    """
     n = npts // ds
     order = channels if order is None else order
     cols = [{'name': ch, 'units': CHANNELS[ch].get('units')} for ch in order]
@@ -141,8 +176,9 @@ def assertGenResult(
 
 
 def asStored(obj):
-    """*obj* as a MetaArray file reads it back: dicts, nested too, as dict with sorted keys; numbers and
-    bools as numpy scalars."""
+    """*obj* as a MetaArray file reads it back: dicts, nested too, as dict with sorted keys; numbers
+    and bools as numpy scalars.
+    """
     if isinstance(obj, dict):
         return {k: asStored(obj[k]) for k in sorted(obj)}
     if isinstance(obj, (bool, int, float)):
@@ -182,7 +218,9 @@ def test_no_update_interval_is_inert_and_gives_the_expected_result(rig, variant)
     final = result['Gen']
     assert rec.calls == []
     assert isinstance(final, MetaArray) and final.settlement.isComplete()
-    assert final.settlement.counts == dict.fromkeys(['In0', 'In1', 'Dig', 'Out', 'DOut'], final.shape[1])
+    assert final.settlement.counts == dict.fromkeys(
+        ['In0', 'In1', 'Dig', 'Out', 'DOut'], final.shape[1]
+    )
     assert rec.calls == [] and emitterThreads() == []
     ds = DAQ_VARIANTS[variant].get('downsample', 1)
     assertGenResult(final, genTask, tuple(CHANNELS), ds)
@@ -221,12 +259,16 @@ def test_no_buffered_channels_returns_none(rig):
 
 @pytest.mark.parametrize('interval', [INTERVAL, None], ids=['partials', 'noPartials'])
 def test_mismatched_lengths_fail_the_result(rig, caplog, interval):
-    """ai is mean-downsampled to floor(n/3) samples but di is subsampled to ceil(n/3): getResult() raises.
+    """ai is mean-downsampled to floor(n/3) samples but di is subsampled to ceil(n/3): getResult()
+    raises.
 
-    With partial results, the first partialResult() raises too, which ends partial results for the run.
+    With partial results, the first partialResult() raises too, which ends partial results for the
+    run.
     """
     dm, gen = rig
-    command = taskCommand({'downsample': 3}, interval=interval, channels=('In0', 'Dig'), npts=NPTS + 1)
+    command = taskCommand(
+        {'downsample': 3}, interval=interval, channels=('In0', 'Dig'), npts=NPTS + 1
+    )
     with caplog.at_level(logging.ERROR, logger='acq4'):
         task, result = runTask(dm, command)
     genTask = task.tasks['Gen']
@@ -258,7 +300,11 @@ def test_channels_on_two_daqs(rig):
     final = result['Split']
     splitTask = task.tasks['Split']
 
-    assert {ch: t.devName() for ch, t in splitTask.daqTasks.items()} == {'In0': 'DAQ', 'In1': 'DAQ2', 'Out': 'DAQ'}
+    assert {ch: t.devName() for ch, t in splitTask.daqTasks.items()} == {
+        'In0': 'DAQ',
+        'In1': 'DAQ2',
+        'Out': 'DAQ',
+    }
     checkPartials(rec, final, outputs=('Out',))
     for ch in ('In0', 'In1'):
         assert any(0 < call['settled'][ch] < final.shape[1] for call in rec.calls), ch
@@ -269,7 +315,7 @@ def test_channels_on_two_daqs(rig):
 
 
 def test_get_result_leaves_the_command_intact(rig):
-    """The result's 'Protocol' info omits waveforms without removing them from the task's command."""
+    """The result's 'Protocol' info omits waveforms but leaves them in the task's command."""
     dm, gen = rig
     command = taskCommand(interval=INTERVAL, channels=('In0', 'Out'))
     wave = command['Gen']['Out']['command']
@@ -286,9 +332,13 @@ def test_get_result_leaves_the_command_intact(rig):
 
 
 def test_accumulator_error_fails_the_daq_results(rig, caplog):
-    """An accumulator that raises fails the partial results (in the emitter's poll) and, again, every final result read from that DAQ."""
+    """An accumulator that raises fails the partial results (in the emitter's poll) and, again,
+    every final result read from that DAQ.
+    """
     dm, gen = rig
-    task = ManagerTask(dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'In1', 'Out')))
+    task = ManagerTask(
+        dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'In1', 'Out'))
+    )
     daqTask = task.tasks['DAQ']
     origAddChannel = daqTask.addChannel
 
@@ -297,9 +347,11 @@ def test_accumulator_error_fails_the_daq_results(rig, caplog):
         origAddChannel(channel, *args, **kwargs)
         acc = daqTask._accumulators[daqTask.st.absChanName(channel)]
         if acc.channel == AI1:
+
             def failingUpdate(raw, n):
                 """Stand in for the AI1 accumulator's update(): always raise."""
                 raise RuntimeError("accumulator failure")
+
             acc.update = failingUpdate
 
     daqTask.addChannel = addChannel
@@ -318,8 +370,11 @@ def test_accumulator_error_fails_the_daq_results(rig, caplog):
 
 def test_store_result_writes_the_final_result(rig, tmp_path):
     from acq4.util import DataManager
+
     dm, gen = rig
-    task, result = runTask(dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'Out')))
+    task, result = runTask(
+        dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'Out'))
+    )
     genTask = task.tasks['Gen']
     final = result['Gen']
 
@@ -349,7 +404,7 @@ def test_filter_commands_are_refused(rig, daqCmd):
 
 
 class _TelegraphUnitsGeneric(DAQGeneric):
-    """DAQGeneric whose getChanUnits() stands in for a hardware read; records the calling threads."""
+    """DAQGeneric whose getChanUnits() stands in for a hardware read; records calling threads."""
 
     def __init__(self, *args, **kwargs):
         self.unitThreads = []
@@ -363,7 +418,9 @@ class _TelegraphUnitsGeneric(DAQGeneric):
 def test_device_units_are_only_read_on_the_task_thread():
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: aiWave(0.0)})
-    gen = _TelegraphUnitsGeneric(dm, {'channels': {'In0': dict(CHANNELS['In0'], units=None)}}, 'Gen')
+    gen = _TelegraphUnitsGeneric(
+        dm, {'channels': {'In0': dict(CHANNELS['In0'], units=None)}}, 'Gen'
+    )
     rec = PartialRecorder('Gen')
     task, result = runTask(dm, taskCommand(interval=INTERVAL, channels=('In0',)), rec)
     final = result['Gen']

@@ -1,8 +1,10 @@
-"""DAQmx call sequence of the real driver's Task.read()/readInto(), against a recording fake (no DAQmx calls).
+"""DAQmx call sequence of the real driver's Task.read()/readInto(), against a recording fake (no
+DAQmx calls).
 
 Without PyDAQmx installed, the driver module is imported against a stand-in PyDAQmx holding only the
 constants and error classes it uses; the stand-in is not left in sys.modules.
 """
+
 import sys
 import types
 
@@ -29,7 +31,7 @@ def _standInPyDAQmx():
             self.mess, self.error, self.fname = mess, error, fname
 
     def errorClass(error):
-        """Return the DAQError subclass PyDAQmx raises for DAQmx *error*, which takes (mess, fname)."""
+        """Return the DAQError subclass PyDAQmx raises for DAQmx *error*; it takes (mess, fname)."""
 
         def __init__(self, mess, fname):
             DAQError.__init__(self, mess, error, fname)
@@ -52,18 +54,24 @@ except ImportError:
         from acq4.drivers.nidaq.nidaq import DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE, Task
     finally:
         del sys.modules["PyDAQmx"]
-        sys.modules.pop("acq4.drivers.nidaq.nidaq", None)  # later imports must not get the stand-in driver
+        sys.modules.pop(
+            "acq4.drivers.nidaq.nidaq", None
+        )  # later imports must not get the stand-in driver
 
 
 class _RecordingDriver:
-    """Stands in for _NIDAQ: records each call; *responses* maps a function name to a value or callable."""
+    """Stands in for _NIDAQ: records each call; *responses* maps a function name to a value or
+    callable.
+    """
 
     def __init__(self, responses):
         self.calls = []
         self.responses = responses
 
     def __getattr__(self, name):
-        """Return a stand-in for DAQmx function *name* that records its call and returns its response."""
+        """Return a stand-in for DAQmx function *name* that records its call and returns its
+        response.
+        """
         if name.startswith("__"):
             raise AttributeError(name)
 
@@ -81,16 +89,20 @@ class _RecordingDriver:
 
 
 def _task(chanType=PyDAQmx.Val_AI, numChans=2, read=None, sampsPerChan=None):
-    """Return (driver Task, its recording driver) for a task of *numChans* channels of *chanType*; *read* answers its reads."""
-    drv = _RecordingDriver({
-        "GetTaskNumChans": numChans,
-        "GetTaskChannels": ", ".join(f"Dev1/ai{i}" for i in range(numChans)),
-        "GetTaskDevices": "Dev1",
-        "GetChanType": chanType,
-        "GetSampQuantSampPerChan": sampsPerChan,
-        "ReadAnalogF64": read,
-        "ReadDigitalU32": read,
-    })
+    """Return (driver Task, its recording driver) for a task of *numChans* channels of *chanType*;
+    *read* answers its reads.
+    """
+    drv = _RecordingDriver(
+        {
+            "GetTaskNumChans": numChans,
+            "GetTaskChannels": ", ".join(f"Dev1/ai{i}" for i in range(numChans)),
+            "GetTaskDevices": "Dev1",
+            "GetChanType": chanType,
+            "GetSampQuantSampPerChan": sampsPerChan,
+            "ReadAnalogF64": read,
+            "ReadDigitalU32": read,
+        }
+    )
     task = Task.__new__(Task)  # skip CreateTask
     task.nidaq = drv
     task.handle = "H"
@@ -109,14 +121,26 @@ def test_readInto_reads_by_scan_at_offset_into_caller_buffer():
     task.readInto(out, 10, 0.1)
 
     assert drv.names() == [
-        "GetTaskNumChans", "GetTaskChannels", "GetTaskDevices", "GetChanType",
-        "SetReadRelativeTo", "SetReadOffset", "ReadAnalogF64",
+        "GetTaskNumChans",
+        "GetTaskChannels",
+        "GetTaskDevices",
+        "GetChanType",
+        "SetReadRelativeTo",
+        "SetReadOffset",
+        "ReadAnalogF64",
     ]
     calls = {c[0]: c[1:] for c in drv.calls}
     assert calls["SetReadRelativeTo"] == ("H", PyDAQmx.Val_FirstSample)
     assert calls["SetReadOffset"] == ("H", 10)
     h, n, timeout, fillMode, arr, size, sampsRead = calls["ReadAnalogF64"]
-    assert (h, n, timeout, fillMode, size, sampsRead) == ("H", 4, 0.1, PyDAQmx.Val_GroupByScanNumber, 8, None)
+    assert (h, n, timeout, fillMode, size, sampsRead) == (
+        "H",
+        4,
+        0.1,
+        PyDAQmx.Val_GroupByScanNumber,
+        8,
+        None,
+    )
     assert arr is out
     np.testing.assert_array_equal(raw[10:14], np.arange(8).reshape(4, 2))
 
@@ -162,11 +186,23 @@ def test_read_call_sequence_unchanged():
     buf, _ = task.read()
     assert buf.shape == (2, 6)
     assert drv.names() == [
-        "GetSampQuantSampPerChan", "GetTaskNumChans", "GetTaskChannels", "GetTaskDevices", "GetChanType",
-        "SetReadRelativeTo", "SetReadOffset", "ReadAnalogF64",
+        "GetSampQuantSampPerChan",
+        "GetTaskNumChans",
+        "GetTaskChannels",
+        "GetTaskDevices",
+        "GetChanType",
+        "SetReadRelativeTo",
+        "SetReadOffset",
+        "ReadAnalogF64",
     ]
     calls = {c[0]: c[1:] for c in drv.calls}
     assert calls["SetReadOffset"] == ("H", 0)
     h, n, timeout, fillMode, arr, size, sampsRead = calls["ReadAnalogF64"]
-    assert (n, timeout, fillMode, size, sampsRead) == (6, 10.0, PyDAQmx.Val_GroupByChannel, 12, None)
+    assert (n, timeout, fillMode, size, sampsRead) == (
+        6,
+        10.0,
+        PyDAQmx.Val_GroupByChannel,
+        12,
+        None,
+    )
     assert arr is buf

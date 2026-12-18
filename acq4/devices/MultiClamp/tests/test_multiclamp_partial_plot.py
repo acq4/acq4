@@ -1,4 +1,6 @@
-"""The primary signal's run curve in the MultiClamp task dock, driven by partial results of a fake DAQ run."""
+"""The primary signal's run curve in the MultiClamp task dock, driven by partial results of a fake
+DAQ run.
+"""
 
 import numpy as np
 import pyqtgraph as pg
@@ -40,7 +42,9 @@ class _FakeClamp(Qt.QObject):
 
 
 def _makeResult(seed=0, complete=False, **settled):
-    """A partial result with *settled* counts (others 0), or the final one; equal *seed* gives equal data."""
+    """A partial result with *settled* counts (others 0), or the final one; equal *seed* gives equal
+    data.
+    """
     data = np.random.default_rng(seed).normal(size=(3, N))
     channels = ['primary', 'secondary', 'command']
     run = FakeDaqRun(dict(zip(channels, data)), RATE, info={'ClampState': {}, 'DAQ': {}})

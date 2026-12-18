@@ -36,7 +36,7 @@ class FakeTaskRunner(Qt.QObject):
 
 
 class FakeDaqDock(Qt.QObject):
-    """The parts of the NiDAQ task dock that output channel docks use: the record's rate and length."""
+    """The parts of the NiDAQ task dock that output channel docks use: record rate and length."""
 
     sigChanged = Qt.Signal(object)
 
@@ -76,7 +76,9 @@ class FakeDaqDevice(Qt.QObject):
 
 
 def assertShowsSettled(curve, result, ch, n):
-    """Assert *curve* holds the first *n* samples of channel *ch* of the DAQ *result*, and their times, as views."""
+    """Assert *curve* holds the first *n* samples of channel *ch* of the DAQ *result*, and their
+    times, as views.
+    """
     x, y = curve.getOriginalDataset()
     time, row = result.xvals('Time'), channelRow(result, ch)
     assert np.shares_memory(x, time) and np.shares_memory(y, row)

@@ -1,4 +1,4 @@
-"""Shared fakes and checks for DAQ device result tests: the mock NiDAQ, task runs, expected results."""
+"""Shared fakes and checks for DAQ device result tests: mock NiDAQ, task runs, expected results."""
 
 from collections import OrderedDict
 
@@ -10,11 +10,18 @@ from acq4.tests.task_fakes import waitUntil
 
 
 def aiWave(phase):
-    """Return fn(n, rate): a 40 Hz sine at *phase* plus fixed pseudo-random noise, a mock analog input's data."""
+    """Return fn(n, rate): a 40 Hz sine at *phase* plus fixed pseudo-random noise, a mock analog
+    input's data.
+    """
 
     def fn(n, rate):
         t = np.arange(n) / rate
-        return -0.81 + 0.5 * np.sin(2 * np.pi * 40 * t + phase) + 0.02 * np.random.default_rng(n).standard_normal(n)
+        return (
+            -0.81
+            + 0.5 * np.sin(2 * np.pi * 40 * t + phase)
+            + 0.02 * np.random.default_rng(n).standard_normal(n)
+        )
+
     return fn
 
 
@@ -29,12 +36,16 @@ class _WaveTask(NiDAQTask):
     def addChannel(self, channel, type, mode=None, **kwargs):
         """Add *channel* as NiDAQTask does, with its wave as mockFunc unless the caller gave one."""
         if channel in self.dev.waves and 'mockFunc' not in kwargs:
-            kwargs['mockFunc'] = lambda nPts, rate, start, stop, clockStart, wave=self.dev.waves[channel]: wave(nPts, rate)[start:stop]
+            kwargs['mockFunc'] = lambda nPts, rate, start, stop, clockStart, wave=self.dev.waves[
+                channel
+            ]: wave(nPts, rate)[start:stop]
         return NiDAQTask.addChannel(self, channel, type, mode, **kwargs)
 
 
 class WaveDAQ(NiDAQ):
-    """Mock-driver NiDAQ that gives input channels in *waves* ({channel: fn(nPts, rate)}) their data."""
+    """Mock-driver NiDAQ that gives input channels in *waves* ({channel: fn(nPts, rate)}) their
+    data.
+    """
 
     def __init__(self, dm, name='DAQ', waves=None):
         NiDAQ.__init__(self, dm, {'mock': True}, name)
@@ -46,7 +57,9 @@ class WaveDAQ(NiDAQ):
 
 
 class PartialRecorder:
-    """Partial-result handler that snapshots one device's result: settled prefixes, settlement, axes."""
+    """Partial-result handler that snapshots one device's result: settled prefixes, settlement,
+    axes.
+    """
 
     def __init__(self, devName):
         self.devName = devName
@@ -58,14 +71,16 @@ class PartialRecorder:
         data = res.asarray()
         settled = res.settlement.counts
         names = [c['name'] for c in res._info[0]['cols']]
-        self.calls.append({
-            'obj': res,
-            'keys': set(payload),
-            'settled': settled,
-            'complete': res.settlement.isComplete(),
-            'nTime': len(res.xvals('Time')),
-            'prefix': {name: data[i, :settled[name]].copy() for i, name in enumerate(names)},
-        })
+        self.calls.append(
+            {
+                'obj': res,
+                'keys': set(payload),
+                'settled': settled,
+                'complete': res.settlement.isComplete(),
+                'nTime': len(res.xvals('Time')),
+                'prefix': {name: data[i, : settled[name]].copy() for i, name in enumerate(names)},
+            }
+        )
 
 
 def runTask(dm, command, handler=None):
@@ -112,8 +127,9 @@ def checkPartials(recorder, final, outputs=()):
 
 
 def downsampled(typ, data, ds):
-    """*data* downsampled by *ds* as a DAQ channel of type *typ* is: the mean of each whole bin of *ds*
-    samples for ai/ao (a trailing partial bin dropped), every *ds*-th sample for di/do."""
+    """*data* downsampled by *ds* as a DAQ channel of type *typ* is: the mean of each whole bin of
+    *ds* samples for ai/ao (a trailing partial bin dropped), every *ds*-th sample for di/do.
+    """
     if ds == 1:
         return data
     if typ in ('di', 'do'):
@@ -123,8 +139,9 @@ def downsampled(typ, data, ds):
 
 
 def channelInfo(typ, numPts, rate, startTime, ds=1, **extra):
-    """The info of a NiDAQ.Task.getData() result for a channel recorded at *rate* and downsampled by *ds*
-    to *numPts* samples, followed by *extra* (e.g. validSamples, holding) as DAQGeneric results add them.
+    """The info of a NiDAQ.Task.getData() result for a channel recorded at *rate* and downsampled by
+    *ds* to *numPts* samples, followed by *extra* (e.g. validSamples, holding) as DAQGeneric results
+    add them.
     """
     info = OrderedDict(
         [('startTime', startTime), ('numPts', numPts), ('rate', rate / ds), ('type', typ)]
@@ -160,8 +177,9 @@ def assertSameValue(a, b, path='info'):
 
 def assertResult(result, cols, data, period, last, dtype=np.float64):
     """Assert MetaArray *result* has Channel columns *cols* ({'name', 'units'} dicts) holding *data*
-    (one row per column, of *dtype*), a Time axis in seconds stepping by *period*, and last info *last*
-    (compared exactly, types included)."""
+    (one row per column, of *dtype*), a Time axis in seconds stepping by *period*, and last info
+    *last* (compared exactly, types included).
+    """
     assert type(result).__name__ == 'MetaArray'
     arr = result.asarray()
     assert arr.dtype == dtype and arr.shape == (len(cols), data.shape[1])
@@ -178,7 +196,9 @@ def assertResult(result, cols, data, period, last, dtype=np.float64):
 
 
 def assertSameChannelResult(new, expected):
-    """Assert NiDAQ.Task.getData() result *new* equals the {'data', 'info'} dict *expected*, types included."""
+    """Assert NiDAQ.Task.getData() result *new* equals the {'data', 'info'} dict *expected*, types
+    included.
+    """
     assert set(new) == {'data', 'info'}
     assert new['data'].dtype == expected['data'].dtype
     assert new['data'].shape == expected['data'].shape

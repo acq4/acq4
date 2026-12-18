@@ -1,4 +1,4 @@
-"""A rate-limited trigger for repaints: many requests, at most a fixed number of calls per second."""
+"""A rate-limited trigger for repaints: many requests, at most maxRate calls per second."""
 
 import math
 import time

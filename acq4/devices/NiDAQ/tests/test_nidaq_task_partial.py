@@ -1,4 +1,6 @@
-"""NiDAQ.Task partial results (readAvailable() and settledData() while the run goes on), driven through the real NiDAQ device on the mock driver."""
+"""NiDAQ.Task partial results (readAvailable() and settledData() while the run goes on), driven
+through the real NiDAQ device on the mock driver.
+"""
 
 import time
 
@@ -36,8 +38,9 @@ TYPES = {AI: 'ai', AI2: 'ai', DI: 'di', AO: 'ao', AO2: 'ao'}
 
 
 def expectedResult(daqTask, ch, ds=1, wave=None):
-    """getData(*ch*) of a run of _RecorderTask's channels: its signal (AO clipped to the ±10 V range),
-    downsampled by *ds*; *wave* is the signal, if not the recorder's default."""
+    """getData(*ch*) of a run of _RecorderTask's channels: its signal (AO clipped to the ±10 V
+    range), downsampled by *ds*; *wave* is the signal, if not the recorder's default.
+    """
     if wave is None:
         wave = {
             AI: aiWave(0.0)(NPTS, RATE),
@@ -58,7 +61,9 @@ class _FakeParentTask:
 
 
 class _RecorderTask(DeviceTask):
-    """Device task that records DAQ channels and snapshots their settled data on request, reading the DAQ first as a poll does."""
+    """Device task that records DAQ channels and snapshots their settled data on request, reading
+    the DAQ first as a poll does.
+    """
 
     channels = (AI, AI2, DI, AO)
 
@@ -68,7 +73,9 @@ class _RecorderTask(DeviceTask):
         self.waves = cmd.get('waves', {AO: aoWave})
 
     def createChannels(self, daqTask):
-        """Add the input channels (the DAQ's waves give their mock signals) and the output channels with their waveforms."""
+        """Add the input channels (the DAQ's waves give their mock signals) and the output channels
+        with their waveforms.
+        """
         daqTask.addChannel(AI, 'ai')
         daqTask.addChannel(AI2, 'ai')
         daqTask.addChannel(DI, 'di')
@@ -78,7 +85,9 @@ class _RecorderTask(DeviceTask):
         self.daqTask = daqTask
 
     def snapshot(self):
-        """Read the DAQ, then record a copy of every channel's settled data, as a partial-result poll does."""
+        """Read the DAQ, then record a copy of every channel's settled data, as a partial-result
+        poll does.
+        """
         self.daqTask.readAvailable()
         self.snapshots.append({ch: self.daqTask.settledData(ch).copy() for ch in self.channels})
 
@@ -95,7 +104,7 @@ def daq():
 
 
 def makeTasks(daq, recCmd=None, **cmd):
-    """Return (NiDAQ task, recorder task) under one fake parent task, for a DAQ command with *cmd*."""
+    """Return (NiDAQ task, recorder task) under one fake parent task, for DAQ command *cmd*."""
     parent = _FakeParentTask()
     daqCmd = {'rate': RATE, 'numPts': NPTS, **cmd}
     daqTask = daq.createTask(daqCmd, parent)
@@ -106,7 +115,9 @@ def makeTasks(daq, recCmd=None, **cmd):
 
 
 def settledAfterReading(daqTask, ch):
-    """Read *daqTask*'s newly acquired samples, as a partial-result poll does; return *ch*'s settled count."""
+    """Read *daqTask*'s newly acquired samples, as a partial-result poll does; return *ch*'s settled
+    count.
+    """
     daqTask.readAvailable()
     return len(daqTask.settledData(ch))
 
@@ -128,7 +139,9 @@ def test_polled_run_settles_prefixes_and_final_is_the_downsampled_signal(daq, cm
     daqTask, rec = makeTasks(daq, **cmd)
     daqTask.configure()
     layout = daqTask.channelLayout(AO)
-    assert len(daqTask.settledData(AO)) == layout.numOutput  # outputs are settled before the run starts
+    assert (
+        len(daqTask.settledData(AO)) == layout.numOutput
+    )  # outputs are settled before the run starts
     run(daqTask, rec.snapshot)
     assert len(rec.snapshots) >= 2
 
@@ -138,7 +151,9 @@ def test_polled_run_settles_prefixes_and_final_is_the_downsampled_signal(daq, cm
         assertSameChannelResult(result, expectedResult(daqTask, ch, cmd.get('downsample', 1)))
         finals[ch] = result['data'].copy()
         assert np.array_equal(daqTask.settledData(ch), finals[ch])
-    assert finals[AO].shape == (layout.numOutput,)  # the clipped waveform, processed like every channel
+    assert finals[AO].shape == (
+        layout.numOutput,
+    )  # the clipped waveform, processed like every channel
     assert daqTask.getData(AO)['info']['startTime'] == daqTask.st.startTime is not None
 
     for ch in (AI, AI2, DI, AO):
@@ -222,7 +237,9 @@ def test_accumulator_error_while_polling_leaves_the_final_result_exact(daq):
 
 
 def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
-    """Two AO waveforms of different dtypes: each channel's settled data is getData()'s, and getData() succeeds."""
+    """Two AO waveforms of different dtypes: each channel's settled data is getData()'s, and
+    getData() succeeds.
+    """
     waves = {
         AO: lambda n: (np.arange(n) % 7).astype(np.int16),
         AO2: lambda n: np.linspace(-12, 3, n, dtype=np.float32),
@@ -233,7 +250,9 @@ def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
     run(daqTask)
     for ch in waves:
         result = daqTask.getData(ch)
-        wave = np.clip(waves[ch](NPTS), -10, 10).astype(np.float32)  # the channels' common raw dtype
+        wave = np.clip(waves[ch](NPTS), -10, 10).astype(
+            np.float32
+        )  # the channels' common raw dtype
         assertSameChannelResult(result, expectedResult(daqTask, ch, 4, wave))
         assert settled[ch].dtype == np.float32
         np.testing.assert_array_equal(settled[ch], result['data'])

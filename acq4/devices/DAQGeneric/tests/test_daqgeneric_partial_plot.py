@@ -20,7 +20,9 @@ RATE = 10e3
 
 
 def _run(channels, seed=0):
-    """Return a FakeDaqRun of *channels*, each a random record of N samples; equal *seed* gives equal data."""
+    """Return a FakeDaqRun of *channels*, each a random record of N samples; equal *seed* gives
+    equal data.
+    """
     data = np.random.default_rng(seed).normal(size=(len(channels), N))
     return FakeDaqRun(dict(zip(channels, data)), RATE)
 

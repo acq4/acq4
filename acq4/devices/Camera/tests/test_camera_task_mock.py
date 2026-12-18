@@ -1,4 +1,5 @@
 """MockCamera tasks through a real Manager.Task and NiDAQ on the mock driver."""
+
 import threading
 
 import numpy as np
@@ -24,7 +25,9 @@ def rig(qtbot):
 
     dm = FakeManager()
     WaveDAQ(dm)
-    cam = MockCamera(dm, {'exposeChannel': {'device': 'DAQ', 'channel': EXPOSE, 'type': 'di'}}, 'Camera')
+    cam = MockCamera(
+        dm, {'exposeChannel': {'device': 'DAQ', 'channel': EXPOSE, 'type': 'di'}}, 'Camera'
+    )
     yield dm, cam
     Camera.quit(cam)
 
@@ -52,7 +55,10 @@ def test_no_update_interval_gives_the_expected_result(rig, triggerMode):
     task, result = runTask(dm, cameraCommand(triggerMode=triggerMode))
     final = result['Camera']
     assert isinstance(final, CameraTaskResult)
-    assert final.settlement.isComplete() and final.settlement.counts == {'exposure': NPTS, 'frames': len(final.frames())}
+    assert final.settlement.isComplete() and final.settlement.counts == {
+        'exposure': NPTS,
+        'frames': len(final.frames()),
+    }
     assert len(final.frames()) > 0
     assert final.daqResult().hasColumn('Channel', 'exposure')
     _checkResult(
@@ -71,9 +77,10 @@ def onEdges(trace):
 
 
 def expectedTimes(result, triggerMode):
-    """(frame times, precise) of a final *result*: camera timestamps when free-running; when triggered,
-    frame k at the k-th rising edge of the exposure trace, frames past the last edge following at the
-    mean edge interval."""
+    """(frame times, precise) of a final *result*: camera timestamps when free-running; when
+    triggered, frame k at the k-th rising edge of the exposure trace, frames past the last edge
+    following at the mean edge interval.
+    """
     frames = result.frames()
     if triggerMode == 'Normal':
         return cameraTimes(frames), False
@@ -90,7 +97,9 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
 
     def handler(payload, changed):
         res = payload['Camera']
-        snaps.append((res, res.settlement.counts['frames'], res.frames(), res.settlement.isComplete()))
+        snaps.append(
+            (res, res.settlement.counts['frames'], res.frames(), res.settlement.isComplete())
+        )
 
     task, result = runTask(dm, cameraCommand(interval=0.05, triggerMode=triggerMode), handler)
     final = result['Camera']
@@ -103,7 +112,10 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
         assert all(a is b for a, b in zip(frames, finalFrames))
         prev = settled
     assert 0 < prev <= len(finalFrames)
-    assert final.settlement.isComplete() and final.settlement.counts == {'exposure': NPTS, 'frames': len(finalFrames)}
+    assert final.settlement.isComplete() and final.settlement.counts == {
+        'exposure': NPTS,
+        'frames': len(finalFrames),
+    }
     _checkResult(
         final, finalFrames, final.daqResult(), *expectedTimes(final, triggerMode), ORDERS[1]
     )
@@ -122,7 +134,10 @@ def test_camera_only_task_gets_partials_on_the_timer(rig):
         settled.append(payload['Camera'].settlement.counts['frames'])
         threads.append(threading.current_thread().name)
 
-    command = {'protocol': {'duration': NPTS / RATE, 'updateInterval': 0.05}, 'Camera': {'record': True, 'params': {}}}
+    command = {
+        'protocol': {'duration': NPTS / RATE, 'updateInterval': 0.05},
+        'Camera': {'record': True, 'params': {}},
+    }
     task = ManagerTask(dm, command)
     task.addPartialResultHandler(handler)
     task.execute(block=False)
@@ -189,7 +204,9 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
         return res
 
     monkeypatch.setattr(MockCameraTask, 'partialResult', observedPartialResult)
-    _, chunked = runTask(dm, cameraCommand(interval=0.05, triggerMode='TriggerStart'), lambda payload, changed: None)
+    _, chunked = runTask(
+        dm, cameraCommand(interval=0.05, triggerMode='TriggerStart'), lambda payload, changed: None
+    )
     settled = [res.settlement.counts['frames'] for _, _, res in observed]
     plain, chunked = plain['Camera'], chunked['Camera']
 
@@ -232,4 +249,6 @@ def test_task_failing_before_the_camera_starts_leaves_no_exposure_log(rig, monke
         task.execute(block=False)
     task.tasks['Camera']._future.stop()
     assert cam._exposureLog is None
-    assert [r.levelname for r in caplog.records if 'Error in task execution' in r.getMessage()] == ['ERROR']
+    assert [r.levelname for r in caplog.records if 'Error in task execution' in r.getMessage()] == [
+        'ERROR'
+    ]

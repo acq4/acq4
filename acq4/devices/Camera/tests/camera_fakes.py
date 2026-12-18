@@ -1,4 +1,7 @@
-"""Fakes for CameraTask partial-result tests: frames, frame futures, a synthetic DAQ result, a task builder."""
+"""Fakes for CameraTask partial-result tests: frames, frame futures, a synthetic DAQ result, a task
+builder.
+"""
+
 import copy
 import logging
 
@@ -63,7 +66,9 @@ class FakeFuture:
 
 
 class FakeFixedFuture:
-    """The future of a fixed-count acquisition, its frames all arrived; the task must not peek at them."""
+    """The future of a fixed-count acquisition, its frames all arrived; the task must not peek at
+    them.
+    """
 
     def __init__(self, frames):
         self._frames = list(frames)
@@ -94,14 +99,16 @@ class SyntheticDaq:
     advances with settle().
 
     *data* is the accumulator's result buffer, writable (results are read-only views of it), so
-    tests can plant garbage in samples already examined. Its unsettled samples hold an alternating 0/1
-    pattern, so a task that read them would find exposure edges there. getResult() settles every
+    tests can plant garbage in samples already examined. Its unsettled samples hold an alternating
+    0/1 pattern, so a task that read them would find exposure edges there. getResult() settles every
     sample; *final* is the result it returned, None before.
     """
 
     def __init__(self, exposure, channels=('trigger', 'exposure')):
         self.channels = tuple(channels)
-        self.full = np.vstack([exposure if ch == 'exposure' else np.zeros_like(exposure) for ch in self.channels])
+        self.full = np.vstack(
+            [exposure if ch == 'exposure' else np.zeros_like(exposure) for ch in self.channels]
+        )
         self._run = FakeDaqRun(dict(zip(self.channels, self.full)), RATE, units=None)
         self.data = self._run.accumulator._buffer  # nothing settled yet
         self.data[:] = np.arange(self.full.shape[1]) % 2
@@ -117,7 +124,9 @@ class SyntheticDaq:
         return self._run.partial(**dict.fromkeys(self.channels, self.nSettled))
 
     def getResult(self, buildInfo):
-        """Return the accumulator's final result, every sample settled, and keep it in *final*; *buildInfo* is ignored."""
+        """Return the accumulator's final result, every sample settled, and keep it in *final*;
+        *buildInfo* is ignored.
+        """
         self.final = self._run.final()
         return self.final
 
@@ -135,7 +144,7 @@ class NoDaq:
 
 
 class FakeCameraDev:
-    """The parts of a Camera that CameraTask.getResult() uses; *calls* records stop() and start()."""
+    """The parts of a Camera that CameraTask.getResult() uses; *calls* records stop(), start()."""
 
     logger = logging.getLogger('acq4.tests.fakeCamera')
 
@@ -157,7 +166,9 @@ NORMAL = {'params': {'triggerMode': 'Normal'}}
 
 
 def makeTask(camCmd, daq=None, future=None):
-    """A configured-and-started CameraTask over fakes; *daq* is a SyntheticDaq (recording its channels) or None."""
+    """A configured-and-started CameraTask over fakes; *daq* is a SyntheticDaq (recording its
+    channels) or None.
+    """
     camCmd = copy.deepcopy(camCmd)
     channels = () if daq is None else daq.channels
     camCmd.setdefault('channels', {ch: {'record': True} for ch in channels})

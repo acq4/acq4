@@ -9,16 +9,20 @@ from acq4.util.partial_results import Settlement
 
 
 class DaqTask(Protocol):
-    """The DAQ device task interface that ResultAccumulator reads; acq4.devices.NiDAQ's Task implements it.
+    """The DAQ device task interface that ResultAccumulator reads; acq4.devices.NiDAQ's Task
+    implements it.
 
     *channel* is a channel name as passed to the task's addChannel(). Calls must not overlap.
     """
 
     def channelLayout(self, channel):
-        """Return *channel*'s getData() output length, rate and dtype (a ChannelLayout); valid after configure()."""
+        """Return *channel*'s getData() output length, rate and dtype (a ChannelLayout); valid after
+        configure().
+        """
 
     def readAvailable(self):
-        """Read the input samples acquired since the last read, without waiting, and settle the values they complete.
+        """Read the input samples acquired since the last read, without waiting, and settle the
+        values they complete.
 
         Does nothing before start() or after getData().
         """
@@ -101,7 +105,9 @@ class ResultAccumulator:
         ]
 
     def _fill(self):
-        """Copy each column's values settled since the last call into the buffer, mapped to device units."""
+        """Copy each column's values settled since the last call into the buffer, mapped to device
+        units.
+        """
         for row, col in enumerate(self._cols):
             settled = col.daqTask.settledData(col.channel)
             prev, n = self._filled[row], len(settled)
@@ -110,7 +116,8 @@ class ResultAccumulator:
                 self._filled[row] = n
 
     def partialResult(self):
-        """Read the DAQ tasks' newly acquired samples, without waiting for more, and return the result settled so far.
+        """Read the DAQ tasks' newly acquired samples, without waiting for more, and return the
+        result settled so far.
 
         Each DAQ task is read once (its readAvailable()), so all columns from one DAQ task are
         settled to the same sample.
@@ -172,12 +179,15 @@ class ResultAccumulator:
                     f"DAQ column {col.name!r} is settled to {filled} of {n} samples after getData()"
                 )
         result = MetaArray(self._buffer, info=self._axes() + [buildInfo(infos)])
-        result.settlement = Settlement(dict.fromkeys([col.name for col in self._cols], n), complete=True)
+        result.settlement = Settlement(
+            dict.fromkeys([col.name for col in self._cols], n), complete=True
+        )
         return result
 
 
 def channelRow(result, name):
-    """Return channel *name*'s samples in a DAQ device task's *result* as a plain ndarray view, not a copy.
+    """Return channel *name*'s samples in a DAQ device task's *result* as a plain ndarray view, not
+    a copy.
 
     Use it on paths that run per partial result or per repaint: result[name] and
     result['Channel': name] build a MetaArray whose info copies the Time axis values, a full-length

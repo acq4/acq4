@@ -23,6 +23,7 @@ taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
 
 # ---- stand-ins -------------------------------------------------------------------------------
 
+
 class _StreamingDeviceTask(DeviceTask):
     """Acquires nPartials chunks on its own thread; the task's emitter polls it for them.
 
@@ -53,7 +54,9 @@ class _StreamingDeviceTask(DeviceTask):
         self._reader.start()
 
     def _read(self):
-        """Reader thread body: acquire the chunks, then wait until a partial with all of them was collected."""
+        """Reader thread body: acquire the chunks, then wait until a partial with all of them was
+        collected.
+        """
         parent = self.parentTask()
         for i in range(self.nPartials):
             self.acquired = i + 1
@@ -164,8 +167,11 @@ def runner(qtbot, tmp_path, monkeypatch):
 
 # ---- TaskThread ------------------------------------------------------------------------------
 
+
 def _runThread(qtbot, manager, cmd):
-    """Run *cmd* on a TaskThread over *manager*; return what it emitted: partial frames, their threads, and frames."""
+    """Run *cmd* on a TaskThread over *manager*; return what it emitted: partial frames, their
+    threads, and frames.
+    """
     thread = TaskThread(SimpleNamespace(manager=manager, _reduceMemoryUsage=False))
     rec = SimpleNamespace(partials=[], partialThreads=set(), frames=[])
 
@@ -183,14 +189,24 @@ def _runThread(qtbot, manager, cmd):
 
 
 def _cmd(protocol=None, **devCmd):
-    """Return a task command for 'Dev' with *devCmd*, its protocol defaults updated by *protocol*."""
-    return {'protocol': {'duration': 0.0, 'cycleTime': 0.0, 'timeout': None, **(protocol or {})}, 'Dev': devCmd}
+    """Return a task command for 'Dev' with *devCmd*; *protocol* updates its protocol defaults."""
+    return {
+        'protocol': {'duration': 0.0, 'cycleTime': 0.0, 'timeout': None, **(protocol or {})},
+        'Dev': devCmd,
+    }
 
 
 def _sigFrame(i=0, changed=None, **results):
-    """A partial frame with *results*; *changed* (default: every device in it) names those that changed."""
+    """A partial frame with *results*; *changed* (default: every device in it) names those that
+    changed.
+    """
     changed = frozenset(results if changed is None else changed)
-    return {'params': {'i': i}, 'cmd': {}, 'result': {'protocol': {}, **results}, 'changed': changed}
+    return {
+        'params': {'i': i},
+        'cmd': {},
+        'result': {'protocol': {}, **results},
+        'changed': changed,
+    }
 
 
 def test_task_thread_emits_partial_frames(qtbot, tmp_path):
@@ -221,7 +237,9 @@ def test_task_thread_inert_without_update_interval(qtbot, tmp_path):
 def test_task_thread_partial_failure_is_logged_and_the_final_frame_arrives(qtbot, tmp_path, caplog):
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     with caplog.at_level(logging.ERROR, logger='acq4'):
-        rec = _runThread(qtbot, manager, _cmd({'updateInterval': 0.05}, nPartials=3, failPartial=True))
+        rec = _runThread(
+            qtbot, manager, _cmd({'updateInterval': 0.05}, nPartials=3, failPartial=True)
+        )
     (record,) = caplog.records
     assert record.getMessage().endswith(": partial results stopped for this run")
     assert str(record.exc_info[1]) == "partial failure"
@@ -231,15 +249,19 @@ def test_task_thread_partial_failure_is_logged_and_the_final_frame_arrives(qtbot
 
 # ---- TaskRunner module -----------------------------------------------------------------------
 
+
 def test_update_interval_is_not_shorter_than_a_repaint(runner):
     runner.ui.protoUpdateIntervalSpin.setValue(0.001)
     assert runner.ui.protoUpdateIntervalSpin.value() == pytest.approx(0.05)
 
 
 @pytest.mark.parametrize(
-    'liveUpdate, interval, warned', [(True, 0.5, True), (True, 1.0, True), (True, 0.05, False), (False, 1.0, False)]
+    'liveUpdate, interval, warned',
+    [(True, 0.5, True), (True, 1.0, True), (True, 0.05, False), (False, 1.0, False)],
 )
-def test_a_slow_update_interval_is_warned_once_per_start_click(runner, monkeypatch, caplog, liveUpdate, interval, warned):
+def test_a_slow_update_interval_is_warned_once_per_start_click(
+    runner, monkeypatch, caplog, liveUpdate, interval, warned
+):
     monkeypatch.setattr(runner, 'runSingle', lambda store=True, storeDirHandle=None: None)
     monkeypatch.setattr(runner, 'runSequence', lambda store=True, storeDirHandle=None: None)
     runner.ui.protoDurationSpin.setValue(0.5)
@@ -250,7 +272,12 @@ def test_a_slow_update_interval_is_warned_once_per_start_click(runner, monkeypat
         " partial results may not arrive before it ends."
     )
     with caplog.at_level(logging.WARNING, logger='acq4'):
-        for click in (runner.runSingleClicked, runner.testSingleClicked, runner.runSequenceClicked, runner.testSequenceClicked):
+        for click in (
+            runner.runSingleClicked,
+            runner.testSingleClicked,
+            runner.runSequenceClicked,
+            runner.testSequenceClicked,
+        ):
             caplog.clear()
             click()
             assert [r.getMessage() for r in caplog.records] == ([message] if warned else [])
@@ -348,7 +375,9 @@ def test_only_the_docks_of_changed_devices_are_repainted(qtbot, runner):
 
 
 def test_docks_share_one_repaint_rate(qtbot, runner):
-    """Docks with new partials are repainted together, at most MAX_REPAINT_RATE times per second in all."""
+    """Docks with new partials are repainted together, at most MAX_REPAINT_RATE times per second in
+    all.
+    """
     a = _addDock(runner, 'A', _RecordingTaskGui(runner))
     b = _addDock(runner, 'B', _RecordingTaskGui(runner))
     runner.taskStarted({})
@@ -360,7 +389,9 @@ def test_docks_share_one_repaint_rate(qtbot, runner):
     assert a.partials[1] == (2, {'i': 2}) and b.partials == [(1, {'i': 2})]  # the newest frame's
     interval = 1 / MAX_REPAINT_RATE
     assert abs(a.partialTimes[1] - b.partialTimes[0]) < interval / 2  # one repaint for both
-    assert b.partialTimes[0] - a.partialTimes[0] >= interval * 0.9  # not sooner than the rate allows
+    assert (
+        b.partialTimes[0] - a.partialTimes[0] >= interval * 0.9
+    )  # not sooner than the rate allows
 
 
 def test_docks_and_analysis_modules_get_the_newest_of_a_burst_of_partials(qtbot, runner):
@@ -368,7 +399,9 @@ def test_docks_and_analysis_modules_get_the_newest_of_a_burst_of_partials(qtbot,
     runner.taskStarted({})
     emitted = []
     runner.sigPartialFrame.connect(emitted.append)
-    frames = [_sigFrame(i, changed={'Dev'} if i % 2 else {'Other'}, Dev=i, Other=i) for i in range(50)]
+    frames = [
+        _sigFrame(i, changed={'Dev'} if i % 2 else {'Other'}, Dev=i, Other=i) for i in range(50)
+    ]
     for frame in frames:
         runner.handlePartialFrame(frame)
     assert emitted == []  # never synchronous
@@ -448,7 +481,9 @@ def test_partial_frames_queued_to_gui_thread(qtbot, runner):
     emitted = []
     runner.sigPartialFrame.connect(lambda frame: emitted.append(threading.get_ident()))
     frame = _sigFrame(Dev=1)
-    t = threading.Thread(target=lambda: [runner.taskThread.sigPartialFrame.emit(frame) for _ in range(3)])
+    t = threading.Thread(
+        target=lambda: [runner.taskThread.sigPartialFrame.emit(frame) for _ in range(3)]
+    )
     t.start()
     t.join()
     assert threads == [] and emitted == []
@@ -496,6 +531,7 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
 
 
 # ---- AnalysisModule --------------------------------------------------------------------------
+
 
 class _RecordingAnalysis(AnalysisModule):
     """An analysis module that records the partial frames it gets."""

@@ -1,4 +1,7 @@
-"""SuperTask reads (readAvailable() while running, read() at the end), driven through the mock NI-DAQ driver."""
+"""SuperTask reads (readAvailable() while running, read() at the end), driven through the mock
+NI-DAQ driver.
+"""
+
 import time
 
 import numpy as np
@@ -48,7 +51,9 @@ def makeSuperTask(nPts, daq=None):
 
 
 def runToCompletion(st, poll=None):
-    """Run *st* to the end and return its getResult(); *poll* is called after each readAvailable() while it runs."""
+    """Run *st* to the end and return its getResult(); *poll* is called after each readAvailable()
+    while it runs.
+    """
     st.start()
     while not st.isDone():
         nRead = st.readAvailable()
@@ -60,13 +65,17 @@ def runToCompletion(st, poll=None):
 
 
 def recordReads(st):
-    """Wrap each input task's readInto(); return a list of (task key, offset, samples, timeout) appended per call."""
+    """Wrap each input task's readInto(); return a list of (task key, offset, samples, timeout)
+    appended per call.
+    """
     reads = []
     for key in (AI_KEY, DI_KEY):
+
         def readInto(out, offset, timeout, orig=st.tasks[key].readInto, key=key):
             """Record the read, then read as the task does."""
             reads.append((key, offset, out.shape[0], timeout))
             return orig(out, offset, timeout)
+
         st.tasks[key].readInto = readInto
     return reads
 
@@ -99,7 +108,11 @@ def test_unpolled_run_reads_the_whole_record_at_the_end():
     chan = st.getResult(AI_CHANS[1])
     np.testing.assert_array_equal(chan["data"], aiWave(AI_CHANS[1], nPts))
     assert list(chan["info"]) == ["startTime", "numPts", "rate", "type"]
-    assert (chan["info"]["numPts"], chan["info"]["rate"], chan["info"]["type"]) == (nPts, RATE, "ai")
+    assert (chan["info"]["numPts"], chan["info"]["rate"], chan["info"]["type"]) == (
+        nPts,
+        RATE,
+        "ai",
+    )
 
 
 def test_polled_run_matches_unpolled_run():
@@ -113,7 +126,9 @@ def test_polled_run_matches_unpolled_run():
 
     def poll(nRead):
         """Record copies of the samples valid after a readAvailable() that returned *nRead*."""
-        prefixes.append((nRead, {ch: st.rawChannelData(ch)[:nRead].copy() for ch in AI_CHANS + DI_CHANS}))
+        prefixes.append(
+            (nRead, {ch: st.rawChannelData(ch)[:nRead].copy() for ch in AI_CHANS + DI_CHANS})
+        )
 
     result = runToCompletion(st, poll)
 
@@ -155,7 +170,9 @@ def test_readAvailable_reads_only_acquired_samples_without_waiting():
     nRead = 0
     while nRead < nPts:
         nRead = st.readAvailable()
-        assert nRead <= min(st.tasks[key].GetReadTotalSampPerChanAcquired() for key in (AI_KEY, DI_KEY))
+        assert nRead <= min(
+            st.tasks[key].GetReadTotalSampPerChanAcquired() for key in (AI_KEY, DI_KEY)
+        )
         time.sleep(2e-3)
     st.stop()
     assert all(timeout == 0.0 for *_, timeout in reads)
@@ -165,7 +182,9 @@ def test_readAvailable_reads_only_acquired_samples_without_waiting():
 
 def test_readAvailable_before_the_clock_starts_reads_nothing():
     daq = MockNIDAQ()
-    daq.startClock = lambda clock, duration: None  # clock never runs, as for a task awaiting its trigger
+    daq.startClock = (
+        lambda clock, duration: None
+    )  # clock never runs, as for a task awaiting its trigger
     st = makeSuperTask(5000, daq)
     reads = recordReads(st)
     assert st.readAvailable() == 0  # before start(): no buffers yet
@@ -252,7 +271,9 @@ def test_output_channel_data_and_channel_errors():
 
 
 def test_output_channel_data_matches_the_result_for_mixed_dtypes():
-    """Waveforms of different dtypes on one task: each channel's outputChannelData() is its result row."""
+    """Waveforms of different dtypes on one task: each channel's outputChannelData() is its result
+    row.
+    """
     nPts = 1000
     st = MockNIDAQ().createSuperTask()
     st.addChannel("/Dev1/ai0", "ai")

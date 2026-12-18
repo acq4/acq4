@@ -8,7 +8,7 @@ from acq4.devices.tests.daq_result_fakes import FakeDaqRun
 
 
 def _final(seed=0):
-    """Return the final result of a FakeDaqRun of channels 'primary' and 'command', 6 samples each."""
+    """Return the final result of a FakeDaqRun of channels 'primary', 'command', 6 samples each."""
     data = np.random.default_rng(seed).normal(size=(2, 6))
     info = {'DAQ': {'primary': {'validSamples': 6}}, 'startTime': 12.5}
     return FakeDaqRun({'primary': data[0], 'command': data[1]}, 1000.0, info=info).final()

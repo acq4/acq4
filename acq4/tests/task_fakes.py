@@ -1,4 +1,5 @@
 """Shared stand-ins and waits for tests that run tasks: a Manager fake, polling, emitter threads."""
+
 import threading
 import time
 
@@ -16,7 +17,9 @@ class Snapshot:
 
 
 class FakeDevice:
-    """A device whose createTask() makes a *taskClass*(dev, cmd, parentTask); None for no task interface."""
+    """A device whose createTask() makes a *taskClass*(dev, cmd, parentTask); None for no task
+    interface.
+    """
 
     def __init__(self, name, taskClass):
         self._name = name
@@ -79,7 +82,7 @@ class FakeManager:
 
 
 def waitUntil(condition, timeout=TIMEOUT):
-    """Poll *condition* every millisecond until it is true; fail the test after *timeout* seconds."""
+    """Poll *condition* every millisecond until it is true; fail the test after *timeout* s."""
     deadline = time.time() + timeout
     while not condition():
         assert time.time() < deadline, "timed out waiting"

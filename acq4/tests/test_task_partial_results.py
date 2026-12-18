@@ -1,4 +1,6 @@
-"""Manager.Task partial-result API and emitter thread, with a stand-in manager and fake device tasks."""
+"""Manager.Task partial-result API and emitter thread, with a stand-in manager and fake device
+tasks.
+"""
 
 import logging
 import threading
@@ -15,7 +17,9 @@ POLL = 0.01  # s; update interval of the tests that run the emitter
 
 
 class _FakeDeviceTask(DeviceTask):
-    """Partial result: cmd['partial'] (a value, or a callable giving one); cmd['partialError'] raises."""
+    """Partial result: cmd['partial'] (a value, or a callable giving one); cmd['partialError']
+    raises.
+    """
 
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
@@ -25,7 +29,7 @@ class _FakeDeviceTask(DeviceTask):
         self.partialThreads = set()
 
     def partialResult(self):
-        """Return cmd['partial'] (called if callable), or raise cmd['partialError']; count the call."""
+        """Return cmd['partial'] (called if callable) or raise cmd['partialError']; count calls."""
         self.partialCalls += 1
         self.partialThreads.add(threading.current_thread().name)
         if self.partialError is not None:
@@ -47,12 +51,16 @@ def _partial(n=0):
 
 
 def _run(task, handlers, startTime=None):
-    """An emitter for *task*'s devices, delivering when the test calls pollAndDeliver(), as its thread would."""
+    """An emitter for *task*'s devices, delivering when the test calls pollAndDeliver(), as its
+    thread would.
+    """
     return PartialResultEmitter(task.tasks, handlers, lambda: {'startTime': startTime})
 
 
 def _makeTask(devCmds, protocol=None, devClasses=None):
-    """Return a Manager.Task over FakeDevices named as in *devCmds* (task class from *devClasses*, default _FakeDeviceTask)."""
+    """Return a Manager.Task over FakeDevices named as in *devCmds* (task class from *devClasses*,
+    default _FakeDeviceTask).
+    """
     devClasses = devClasses or {}
     devices = [FakeDevice(name, devClasses.get(name, _FakeDeviceTask)) for name in devCmds]
     command = {'protocol': {'duration': 0.0, **(protocol or {})}, **devCmds}
@@ -71,7 +79,9 @@ class _Counter:
 
 
 class _Recorder:
-    """A partial-result handler recording each call's result, changed set and thread; it can be made to raise."""
+    """A partial-result handler recording each call's result, changed set and thread; it can be made
+    to raise.
+    """
 
     def __init__(self, fail=0):
         self.calls = []
@@ -117,7 +127,9 @@ def test_payload_shape():
 def test_every_handler_called_in_order():
     order = []
     task = _makeTask({'A': {'partial': _partial(1)}})
-    _run(task, [lambda r, c: order.append('first'), lambda r, c: order.append('second')]).pollAndDeliver()
+    _run(
+        task, [lambda r, c: order.append('first'), lambda r, c: order.append('second')]
+    ).pollAndDeliver()
     assert order == ['first', 'second']
 
 
@@ -166,7 +178,11 @@ def test_no_emission_without_device_partials():
 
 def _failureRecords(caplog):
     """Return the log records of partial results ending on an exception."""
-    return [r for r in caplog.records if r.getMessage().endswith(": partial results stopped for this run")]
+    return [
+        r
+        for r in caplog.records
+        if r.getMessage().endswith(": partial results stopped for this run")
+    ]
 
 
 @pytest.mark.parametrize('failure', ['handler', 'device'])
@@ -214,7 +230,12 @@ def test_a_second_execute_raises():
 
 @pytest.mark.parametrize(
     'protocol, expected',
-    [({}, None), ({'updateInterval': None}, None), ({'updateInterval': 0.05}, 0.05), ({'updateInterval': 1}, 1.0)],
+    [
+        ({}, None),
+        ({'updateInterval': None}, None),
+        ({'updateInterval': 0.05}, 0.05),
+        ({'updateInterval': 1}, 1.0),
+    ],
 )
 def test_update_interval(protocol, expected):
     task = _makeTask({'A': {}}, protocol=protocol)
@@ -258,7 +279,9 @@ def test_emitter_stopped_by_its_own_handler_ends_its_thread():
 
 def test_emitter_emits_on_its_timer():
     calls = []
-    run = PartialResultEmitter({'A': _CountingDeviceTask()}, [lambda result, changed: calls.append(result)], dict)
+    run = PartialResultEmitter(
+        {'A': _CountingDeviceTask()}, [lambda result, changed: calls.append(result)], dict
+    )
     run.start(POLL, "test")
     try:
         waitUntil(lambda: len(calls) >= 3)
@@ -294,7 +317,9 @@ def test_concurrent_stops_each_wait_for_the_call_in_progress():
         run.stop()
         events.append(f'{name} returned')
 
-    stoppers = [threading.Thread(target=stopper, args=(name,), daemon=True) for name in ('stop1', 'stop2')]
+    stoppers = [
+        threading.Thread(target=stopper, args=(name,), daemon=True) for name in ('stop1', 'stop2')
+    ]
     for t in stoppers:
         t.start()
     time.sleep(0.2)
@@ -317,7 +342,9 @@ def test_stop_before_start_returns_and_the_emitter_started_later_polls_nothing()
 
 
 class _StartRecordingTask(_FakeDeviceTask):
-    """Records in the shared cmd['log'] its start(), and at each partialResult() whether devices A and B had both started."""
+    """Records in the shared cmd['log'] its start(), and at each partialResult() whether devices A
+    and B had both started.
+    """
 
     def __init__(self, dev, cmd, parentTask):
         _FakeDeviceTask.__init__(self, dev, cmd, parentTask)
@@ -351,11 +378,15 @@ def test_partial_results_are_requested_only_after_every_device_task_started():
 
 
 def test_a_failure_after_the_emitter_started_aborts_without_holding_taskLock(monkeypatch):
-    """execute()'s error path stops the emitter only after releasing taskLock, which a handler call in progress may need."""
+    """execute()'s error path stops the emitter only after releasing taskLock, which a handler call
+    in progress may need.
+    """
     handlerEntered = threading.Event()
     counter = _Counter()
     counter.n = 1
-    task = _makeTask({'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': POLL})
+    task = _makeTask(
+        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': POLL}
+    )
 
     def handler(result, changed):
         handlerEntered.set()
@@ -472,7 +503,9 @@ def test_emitter_delivers_on_its_timer():
 
 def test_blocking_execute_returns_while_a_handler_calls_isDone():
     calls = []
-    task = _makeTask({'A': {'partial': _partial(1)}}, protocol={'duration': 0.3, 'updateInterval': POLL})
+    task = _makeTask(
+        {'A': {'partial': _partial(1)}}, protocol={'duration': 0.3, 'updateInterval': POLL}
+    )
 
     def handler(result, changed):
         calls.append(task.isDone())  # takes taskLock, which the blocking execute() must not hold
@@ -488,10 +521,14 @@ def test_blocking_execute_returns_while_a_handler_calls_isDone():
 
 
 def _runningTask(handler):
-    """Return (task, counter): a running task whose device has settled one value, delivering to *handler*."""
+    """Return (task, counter): a running task whose device has settled one value, delivering to
+    *handler*.
+    """
     counter = _Counter()
     counter.n = 1
-    task = _makeTask({'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': POLL})
+    task = _makeTask(
+        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': POLL}
+    )
     task.addPartialResultHandler(handler)
     task.execute(block=False)
     return task, counter

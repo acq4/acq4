@@ -30,11 +30,13 @@ class Settlement:
 
     @property
     def counts(self) -> Mapping[str, int]:
-        """Read-only {component: number of settled values}; a component not listed has none settled."""
+        """Read-only {component: number of settled values}; unlisted components have none."""
         return self._counts
 
     def isComplete(self) -> bool:
-        """Return whether this was made complete, which only a final result's Settlement is; False for every partial result."""
+        """Return whether this was made complete, which only a final result's Settlement is; False
+        for every partial result.
+        """
         return self._complete
 
     def __eq__(self, other):

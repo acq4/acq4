@@ -1,4 +1,4 @@
-"""A fake NI-DAQ device task, and DAQ device results built from it through a real ResultAccumulator."""
+"""A fake NI-DAQ device task, and DAQ device results built from it by a real ResultAccumulator."""
 
 import numpy as np
 
@@ -41,7 +41,9 @@ class FakeDaqTask:
         return self.records[channel][: self.settled[channel]]
 
     def getData(self, channel):
-        """Return {'data', 'info'} for *channel*'s whole record, settling it all first if *finalizes*."""
+        """Return {'data', 'info'} for *channel*'s whole record, settling it all first if
+        *finalizes*.
+        """
         if self.finalizes:
             self.settled[channel] = len(self.records[channel])
         return {'data': self.records[channel], 'info': {}}
@@ -65,7 +67,9 @@ class FakeDaqRun:
 
     def __init__(self, records, rate, units='V', info=None):
         self.daqTask = FakeDaqTask(records, rate)
-        columns = [ResultColumn(ch, units, self.daqTask, ch, np.asarray) for ch in self.daqTask.records]
+        columns = [
+            ResultColumn(ch, units, self.daqTask, ch, np.asarray) for ch in self.daqTask.records
+        ]
         self.accumulator = ResultAccumulator(columns)
         self._buildInfo = lambda infos: {'DAQ': infos} if info is None else info
 

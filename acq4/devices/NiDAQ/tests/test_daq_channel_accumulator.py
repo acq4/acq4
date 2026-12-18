@@ -1,4 +1,4 @@
-"""DaqChannelAccumulator and NiDAQ.Task.getData: settled values, and the values and info of results."""
+"""DaqChannelAccumulator and NiDAQ.Task.getData: settled values, and results' values and info."""
 
 import types
 from collections import OrderedDict
@@ -21,8 +21,11 @@ CHAN = '/Dev1/ai3'
 
 # ---- fakes ----
 
+
 class _FakeSuperTask:
-    """getResult(channel) like SuperTask's, over a (nPts, nChans) raw buffer (strided per channel if nChans > 1)."""
+    """getResult(channel) like SuperTask's, over a (nPts, nChans) raw buffer (strided per channel if
+    nChans > 1).
+    """
 
     def __init__(self, typ, data, nChans=4):
         self.typ = typ
@@ -46,7 +49,9 @@ class _FakeSuperTask:
         """Return the channel's whole record and info, as SuperTask.getResult(channel) does."""
         return {
             'data': self.raw.T[self.channelInfo[channel]['index']],
-            'info': OrderedDict([('startTime', START), ('numPts', self.numPts), ('rate', RATE), ('type', self.typ)]),
+            'info': OrderedDict(
+                [('startTime', START), ('numPts', self.numPts), ('rate', RATE), ('type', self.typ)]
+            ),
         }
 
 
@@ -117,11 +122,13 @@ def makeSignal(typ, n, seed=None):
     rng = np.random.default_rng(n if seed is None else seed)
     if typ in ('ai', 'ao'):
         return rng.uniform(-3, 3) + rng.uniform(0.01, 10) * rng.standard_normal(n)
-    return rng.integers(0, 2 ** 32, n, dtype=np.uint32) * rng.integers(0, 2, n, dtype=np.uint32)
+    return rng.integers(0, 2**32, n, dtype=np.uint32) * rng.integers(0, 2, n, dtype=np.uint32)
 
 
 def schedules(nPts, ds, rng):
-    """Chunk-end sample counts to feed update(): per sample, ds-unaligned, ds-aligned, large, irregular, none."""
+    """Chunk-end sample counts to feed update(): per sample, ds-unaligned, ds-aligned, large,
+    irregular, none.
+    """
     out = {'none': []}
     for name, chunk in [('one', 1), ('seven', 7), ('ds', ds), ('dsPlusOne', ds + 1), ('big', 4096)]:
         if chunk == 1 and nPts > 2000:
@@ -165,7 +172,9 @@ def test_getData_values_and_info(filt, typ, values):
 @pytest.mark.parametrize("ds", [1, 2, 3, 8, 10, 37])
 @pytest.mark.parametrize("typ", ['ai', 'di'])
 def test_settled_values_are_final(typ, ds, seed, nChans):
-    """For every chunk schedule: values never change once settled, and equal the downsampled signal exactly."""
+    """For every chunk schedule: values never change once settled, and equal the downsampled signal
+    exactly.
+    """
     rng = np.random.default_rng(seed)
     nPts = int(rng.integers(0, 3000)) if seed else 1234
     data = makeSignal(typ, nPts, seed=seed)
@@ -183,8 +192,8 @@ def test_settled_values_are_final(typ, ds, seed, nChans):
             prev = acc.nSettled
             acc.update(raw, n)
             assert acc.nSettled >= prev
-            published.append((prev, acc.output[prev:acc.nSettled].copy()))
-            prefixes.append(acc.output[:acc.nSettled].copy())
+            published.append((prev, acc.output[prev : acc.nSettled].copy()))
+            prefixes.append(acc.output[: acc.nSettled].copy())
         if ends and ends[-1] == nPts:
             assert acc.nSettled == acc.numOutput
 
@@ -192,19 +201,27 @@ def test_settled_values_are_final(typ, ds, seed, nChans):
         assertSameChannelResult(result, expected)
         final = result['data']
         for start, values in published:
-            assert np.array_equal(final[start:start + len(values)], values), name
+            assert np.array_equal(final[start : start + len(values)], values), name
         for prefix in prefixes:
-            assert np.array_equal(final[:len(prefix)], prefix), name
+            assert np.array_equal(final[: len(prefix)], prefix), name
 
 
-@pytest.mark.parametrize("cmd", [
-    {'filterMethod': 'Bessel', 'besselCutoff': 1000.0, 'besselOrder': 4},
-    {'filterMethod': 'Butterworth', 'butterworthPassband': 1000.0, 'butterworthStopband': 2000.0},
-    {'filterMethod': 'gaussian'},
-    {'filterMethod': None},
-    {'denoiseMethod': 'Pointwise', 'denoiseWidth': 2, 'denoiseThreshold': 4.0},
-    {'filterMethod': 'None', 'denoiseMethod': 'median'},
-], ids=['bessel', 'butterworth', 'unknownFilter', 'pyNone', 'pointwise', 'unknownDenoise'])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        {'filterMethod': 'Bessel', 'besselCutoff': 1000.0, 'besselOrder': 4},
+        {
+            'filterMethod': 'Butterworth',
+            'butterworthPassband': 1000.0,
+            'butterworthStopband': 2000.0,
+        },
+        {'filterMethod': 'gaussian'},
+        {'filterMethod': None},
+        {'denoiseMethod': 'Pointwise', 'denoiseWidth': 2, 'denoiseThreshold': 4.0},
+        {'filterMethod': 'None', 'denoiseMethod': 'median'},
+    ],
+    ids=['bessel', 'butterworth', 'unknownFilter', 'pyNone', 'pointwise', 'unknownDenoise'],
+)
 def test_filter_commands_raise(cmd):
     cmd = {'rate': RATE, 'numPts': 1000, **cmd}
     with pytest.raises(ValueError, match="filtering was removed"):
@@ -227,11 +244,8 @@ def test_non_integer_downsampling_raises():
     "typ, ds, expected",
     [
         ('ao', 1, np.arange(1.0, 1002) ** 2),
-        (
-            'ao',
-            3,
-            (27 * np.arange(333.0) ** 2 + 36 * np.arange(333.0) + 14) / 3,
-        ),  # means of (1, 4, 9), (16, 25, 36), ... (nonlinear, so mean != median); 1000², 1001² dropped
+        # means of (1, 4, 9), (16, 25, 36), ... (nonlinear, so mean != median); 1000², 1001² dropped
+        ('ao', 3, (27 * np.arange(333.0) ** 2 + 36 * np.arange(333.0) + 14) / 3),
         ('do', 1, np.arange(1001, dtype=np.uint32)),
         ('do', 4, np.arange(0, 1001, 4, dtype=np.uint32)),
     ],
@@ -243,7 +257,9 @@ def test_output_waveform_settles_up_front(typ, ds, expected):
     acc = DaqChannelAccumulator('/Dev1/ao0', typ, cmd)
     acc.setOutputWaveform(wave)
     assert acc.nSettled == acc.numOutput
-    assert np.shares_memory(acc.output, wave) == (typ == 'do' or ds == 1)  # only mean-binning copies
+    assert np.shares_memory(acc.output, wave) == (
+        typ == 'do' or ds == 1
+    )  # only mean-binning copies
     settled = acc.output.copy()
 
     task = makeTask(cmd, typ, wave)

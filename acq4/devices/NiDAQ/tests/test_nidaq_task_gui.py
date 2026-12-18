@@ -55,13 +55,19 @@ def gui(qtbot):
     disposeDock(gui)
 
 
-@pytest.mark.parametrize('key, method', [('filterMethod', 'Bessel'), ('denoiseMethod', 'Pointwise')])
+@pytest.mark.parametrize(
+    'key, method', [('filterMethod', 'Bessel'), ('denoiseMethod', 'Pointwise')]
+)
 def test_old_state_requesting_filtering_raises(gui, key, method):
     state = {**OLD_STATE, 'filterMethod': 'None', 'denoiseMethod': 'None', key: method}
     gui.restoreState({'rate': 20000.0, 'downsample': 2, 'triggerDevice': 'No Trigger'})
     with pytest.raises(ValueError, match=f"{key}='{method}'"):
         gui.restoreState(state)
-    assert gui.generateTask() == {'rate': 20000.0, 'downsample': 2, 'numPts': 4000}  # nothing restored
+    assert gui.generateTask() == {
+        'rate': 20000.0,
+        'downsample': 2,
+        'numPts': 4000,
+    }  # nothing restored
 
 
 def test_old_state_with_unfiltered_keys_restores(gui, caplog):
