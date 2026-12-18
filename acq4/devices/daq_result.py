@@ -1,6 +1,6 @@
 """A DAQ-backed device task's result buffer, filled with settled values while the task runs."""
 
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional, Protocol
 
 import numpy as np
 
@@ -8,12 +8,40 @@ from MetaArray import MetaArray, axis
 from acq4.util.partial_results import Settlement
 
 
+class DaqTask(Protocol):
+    """The DAQ device task interface that ResultAccumulator reads; acq4.devices.NiDAQ's Task implements it.
+
+    *channel* is a channel name as passed to the task's addChannel(). Calls must not overlap.
+    """
+
+    def channelLayout(self, channel):
+        """Return *channel*'s getData() output length, rate and dtype (a ChannelLayout); valid after configure()."""
+
+    def readAvailable(self):
+        """Read the input samples acquired since the last read, without waiting, and settle the values they complete.
+
+        Does nothing before start() or after getData().
+        """
+
+    def settledData(self, channel):
+        """Return a view of *channel*'s leading getData() values that are settled; reads nothing.
+
+        Settled values are final: later calls return the same values, possibly followed by more.
+        """
+
+    def getData(self, channel):
+        """Return {'data': all of *channel*'s values, 'info': dict}; call once the task is stopped.
+
+        Settles every value, so settledData() then returns the whole record.
+        """
+
+
 class ResultColumn(NamedTuple):
     """One channel (row) of a device task's result."""
 
     name: str
     units: Optional[str]
-    daqTask: object  # NiDAQ.Task
+    daqTask: DaqTask
     channel: str  # DAQ channel name, as passed to daqTask.addChannel(), getData() and settledData()
     mapping: Callable  # fn(daqData) -> data in device units; pointwise
 

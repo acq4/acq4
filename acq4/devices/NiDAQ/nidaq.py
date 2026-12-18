@@ -216,6 +216,9 @@ class Task(DeviceTask):
     def channelLayout(self, channel):
         """Return the length, rate and dtype of *channel*'s getData() output. Valid after configure().
 
+        This and readAvailable(), settledData() and getData() implement
+        acq4.devices.daq_result.DaqTask, which DAQ-backed device tasks read their results through.
+
         Parameters
         ----------
         channel : str

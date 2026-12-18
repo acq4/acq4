@@ -900,7 +900,6 @@ class CameraTaskResult:
     ):
         self.lock = Mutex(recursive=True)
         self._frames = frames
-        self._nFrames = len(frames)
         self._daqResult = daqResult
         self._onsets = onsets
         self._marr = None
@@ -908,7 +907,7 @@ class CameraTaskResult:
         self._frameTimes = None
         self._frameTimesPrecise = False
         counts = {} if daqResult is None else dict(daqResult.settlement.counts)
-        counts["frames"] = self._nFrames
+        counts["frames"] = len(frames)
         self.settlement = Settlement(counts, complete)
 
     def frames(self):
@@ -917,7 +916,7 @@ class CameraTaskResult:
 
     def lastFrame(self):
         """Return the newest Frame this result holds, or None if it holds none."""
-        return self._frames[self._nFrames - 1] if self._nFrames > 0 else None
+        return self._frames[-1] if self._frames else None
 
     def info(self):
         """Return meta-info for the first frame recorded or {} if there were no frames.
@@ -925,16 +924,16 @@ class CameraTaskResult:
         Adds 'preciseTiming' (the precise flag of frameTimes()) and 'validFrames' (number of frames
         in this result).
         """
-        if self._nFrames == 0:
+        if not self._frames:
             return {}
         info = self._frames[0].info().copy()
-        info.update({"preciseTiming": self.frameTimes()[1], "validFrames": self._nFrames})
+        info.update({"preciseTiming": self.frameTimes()[1], "validFrames": len(self._frames)})
         return info
 
     def asArray(self):
         """Return the frames' image data stacked along a new first axis, or None if there are no frames."""
         with self.lock:
-            if self._arr is None and self._nFrames > 0:
+            if self._arr is None and self._frames:
                 self._arr = np.concatenate([f.data()[np.newaxis, ...] for f in self.frames()])
             return self._arr
 
@@ -970,7 +969,7 @@ class CameraTaskResult:
         """
         with self.lock:
             if self._frameTimes is None:
-                if self._nFrames == 0:
+                if not self._frames:
                     return None, False
                 # camera timestamps are a first approximation
                 times = np.array([f.info()["time"] for f in self._frames])
