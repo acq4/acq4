@@ -2,6 +2,7 @@
 tasks.
 """
 
+import contextlib
 import logging
 import threading
 import time
@@ -50,11 +51,17 @@ def _partial(n=0):
     return Snapshot({'x': n})
 
 
-def _run(task, handlers, startTime=None):
-    """An emitter for *task*'s devices, delivering when the test calls pollAndDeliver(), as its
-    thread would.
+@contextlib.contextmanager
+def _emitter(task, handlers, startTime=None):
+    """Yield a started emitter for *task*'s devices whose thread never polls in the test's time, so
+    it delivers only when the test calls pollAndDeliver(), as its thread would; stop it on exit.
     """
-    return PartialResultEmitter(task.tasks, handlers, lambda: {'startTime': startTime})
+    emitter = PartialResultEmitter(task.tasks)
+    emitter.start(handlers, {'startTime': startTime}, 3600.0, "test")
+    try:
+        yield emitter
+    finally:
+        emitter.stop()
 
 
 def _makeTask(devCmds, protocol=None, devClasses=None):
@@ -117,7 +124,8 @@ def test_payload_shape():
     )
     assert set(task.tasks) == {'A', 'B', 'C'}
     handler = _Recorder()
-    _run(task, [handler], startTime=12.5).pollAndDeliver()
+    with _emitter(task, [handler], startTime=12.5) as emitter:
+        emitter.pollAndDeliver()
 
     assert handler.calls == [{'protocol': {'startTime': 12.5}, 'A': objA}]
     assert handler.calls[0]['A'] is objA
@@ -127,9 +135,9 @@ def test_payload_shape():
 def test_every_handler_called_in_order():
     order = []
     task = _makeTask({'A': {'partial': _partial(1)}})
-    _run(
-        task, [lambda r, c: order.append('first'), lambda r, c: order.append('second')]
-    ).pollAndDeliver()
+    handlers = [lambda r, c: order.append('first'), lambda r, c: order.append('second')]
+    with _emitter(task, handlers) as emitter:
+        emitter.pollAndDeliver()
     assert order == ['first', 'second']
 
 
@@ -139,10 +147,10 @@ def test_no_handler_is_called_once_a_handler_stopped_the_run():
 
     def stopper(result, changed):
         order.append('stopper')
-        run.stop()  # e.g. a handler stopping its task
+        emitter.stop()  # e.g. a handler stopping its task
 
-    run = _run(task, [stopper, lambda r, c: order.append('second')])
-    run.pollAndDeliver()
+    with _emitter(task, [stopper, lambda r, c: order.append('second')]) as emitter:
+        emitter.pollAndDeliver()
     assert order == ['stopper']
 
 
@@ -150,10 +158,10 @@ def test_emission_skipped_until_some_settlement_changes():
     counter = _Counter()
     task = _makeTask({'A': {'partial': counter}, 'B': {}})
     handler = _Recorder()
-    run = _run(task, [handler])
-    for n in (0, 0, 1, 1, 1, 5):
-        counter.n = n
-        run.pollAndDeliver()
+    with _emitter(task, [handler]) as emitter:
+        for n in (0, 0, 1, 1, 1, 5):
+            counter.n = n
+            emitter.pollAndDeliver()
     assert [call['A'].settlement.counts for call in handler.calls] == [{'x': 1}, {'x': 5}]
 
 
@@ -161,10 +169,10 @@ def test_each_emission_names_the_devices_that_settled_more():
     a, b = _Counter(), _Counter()
     task = _makeTask({'A': {'partial': a}, 'B': {'partial': b}})
     handler = _Recorder()
-    run = _run(task, [handler])
-    for na, nb in ((1, 0), (2, 0), (2, 3), (4, 5), (4, 5), (4, 6)):
-        a.n, b.n = na, nb
-        run.pollAndDeliver()
+    with _emitter(task, [handler]) as emitter:
+        for na, nb in ((1, 0), (2, 0), (2, 3), (4, 5), (4, 5), (4, 6)):
+            a.n, b.n = na, nb
+            emitter.pollAndDeliver()
     assert handler.changed == [{'A'}, {'A'}, {'B'}, {'A', 'B'}, {'B'}]
     assert all(set(call) == {'protocol', 'A', 'B'} for call in handler.calls)  # changed or not
 
@@ -172,7 +180,8 @@ def test_each_emission_names_the_devices_that_settled_more():
 def test_no_emission_without_device_partials():
     task = _makeTask({'A': {}, 'C': {}}, devClasses={'C': _PlainDeviceTask})
     handler = _Recorder()
-    _run(task, [handler]).pollAndDeliver()
+    with _emitter(task, [handler]) as emitter:
+        emitter.pollAndDeliver()
     assert handler.calls == []
 
 
@@ -219,13 +228,24 @@ def test_a_failure_is_logged_and_ends_partial_results_for_the_run(caplog, failur
     assert task.getResult() == expected  # the final result is unaffected
 
 
-def test_a_second_execute_raises():
+def test_a_second_execute_during_the_run_raises_and_leaves_the_run_going():
+    task = _makeTask({'A': {}}, protocol={'duration': 10.0})
+    task.execute(block=False)
+    try:
+        with pytest.raises(RuntimeError, match="already executed"):
+            task.execute(block=False)
+        assert not task.stopped and task.deviceLock is not None
+    finally:
+        task.stop()
+    assert task.getResult() == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
+
+
+def test_a_handler_registered_after_execute_raises():
     task = _makeTask({'A': {}})
     task.execute(block=False)
     task.stop()
-    with pytest.raises(RuntimeError, match="already executed"):
-        task.execute(block=False)
-    assert task.getResult() == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
+    with pytest.raises(RuntimeError, match="register handlers before execute"):
+        task.addPartialResultHandler(lambda result, changed: None)
 
 
 @pytest.mark.parametrize(
@@ -268,25 +288,23 @@ def test_emitter_stopped_by_its_own_handler_ends_its_thread():
 
     def handler(result, changed):
         calls.append(threading.current_thread().name)
-        run.stop()  # e.g. a handler stopping its task: returns without joining itself
+        emitter.stop()  # e.g. a handler stopping its task: returns without joining itself
 
-    run = PartialResultEmitter({'A': _CountingDeviceTask()}, [handler], dict)
-    run.start(POLL, "test")
+    emitter = PartialResultEmitter({'A': _CountingDeviceTask()})
+    emitter.start([handler], {}, POLL, "test")
     waitUntil(lambda: emitterThreads() == [])
-    run.stop()  # from another thread: the thread has exited, so this returns at once
+    emitter.stop()  # from another thread: the thread has exited, so this returns at once
     assert calls == [f"{EMITTER_THREAD_PREFIX} (test)"]
 
 
 def test_emitter_emits_on_its_timer():
     calls = []
-    run = PartialResultEmitter(
-        {'A': _CountingDeviceTask()}, [lambda result, changed: calls.append(result)], dict
-    )
-    run.start(POLL, "test")
+    emitter = PartialResultEmitter({'A': _CountingDeviceTask()})
+    emitter.start([lambda result, changed: calls.append(result)], {}, POLL, "test")
     try:
         waitUntil(lambda: len(calls) >= 3)
     finally:
-        run.stop()
+        emitter.stop()
     assert emitterThreads() == []
 
 
@@ -309,12 +327,12 @@ class _BlockingDeviceTask:
 def test_concurrent_stops_each_wait_for_the_call_in_progress():
     events = []
     dev = _BlockingDeviceTask(events)
-    run = PartialResultEmitter({'A': dev}, [], dict)
-    run.start(POLL, "test")
+    emitter = PartialResultEmitter({'A': dev})
+    emitter.start([], {}, POLL, "test")
     assert dev.entered.wait(TIMEOUT)
 
     def stopper(name):
-        run.stop()
+        emitter.stop()
         events.append(f'{name} returned')
 
     stoppers = [
@@ -334,9 +352,9 @@ def test_concurrent_stops_each_wait_for_the_call_in_progress():
 def test_stop_before_start_returns_and_the_emitter_started_later_polls_nothing():
     """A Panic abort can stop the emitter while execute() is still starting it."""
     dev = _CountingDeviceTask()
-    run = PartialResultEmitter({'A': dev}, [], dict)
-    run.stop()  # before start(): returns at once
-    run.start(POLL, "test")
+    emitter = PartialResultEmitter({'A': dev})
+    emitter.stop()  # before start(): returns at once
+    emitter.start([], {}, POLL, "test")
     waitUntil(lambda: emitterThreads() == [])
     assert dev.n == 0
 
@@ -511,10 +529,19 @@ def test_blocking_execute_returns_while_a_handler_calls_isDone():
         calls.append(task.isDone())  # takes taskLock, which the blocking execute() must not hold
 
     task.addPartialResultHandler(handler)
-    executor = threading.Thread(target=task.execute, kwargs={'processEvents': False}, daemon=True)
+    errors = []
+
+    def execute():
+        try:
+            task.execute(processEvents=False)
+        except Exception as exc:
+            errors.append(exc)
+
+    executor = threading.Thread(target=execute, daemon=True)
     executor.start()
     executor.join(TIMEOUT)
     assert not executor.is_alive()
+    assert errors == []
     assert calls and calls[0] is False
     assert task.result == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
     assert emitterThreads() == []
@@ -546,6 +573,7 @@ def test_handler_may_stop_its_task():
     waitUntil(lambda: emitterThreads() == [])
     assert len(calls) == 1
     assert task.result == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
+    assert calls[0]['protocol'] == task.result['protocol']  # partial and final agree
     t0 = time.perf_counter()
     task.stop()
     assert time.perf_counter() - t0 < 5.0  # a self-join would hang

@@ -996,17 +996,15 @@ EMITTER_THREAD_PREFIX = "Task partial results"  # PartialResultEmitter thread na
 class PartialResultEmitter:
     """A task's partial-result emitter: a thread that polls the devices and calls the handlers.
 
-    *tasks* is {devName: DeviceTask}; *handlers* is the list of handlers, called with each delivery
-    under the rules of Task.addPartialResultHandler (and DeviceTask.partialResult for the
-    devices); handlers appended to it before start() are called too. *protocolResult* returns a new
-    dict for each delivery's 'protocol' entry. An exception ends partial results for the run; its
-    final result is unaffected.
+    *tasks* is {devName: DeviceTask}. Deliveries follow the rules of Task.addPartialResultHandler
+    (and DeviceTask.partialResult for the devices). An exception ends partial results for the run;
+    its final result is unaffected.
     """
 
-    def __init__(self, tasks, handlers, protocolResult):
+    def __init__(self, tasks):
         self._tasks = tasks
-        self._handlers = handlers
-        self._protocolResult = protocolResult
+        self._handlers = ()  # set by start()
+        self._protocol = {}  # each delivery's 'protocol' entry is a copy of this; set by start()
         self._interval = None  # seconds between polls, set by start()
         self._lastSettlement = {}  # {devName: Settlement} of the devices' last partial results
         self._stopRequested = threading.Event()
@@ -1014,11 +1012,15 @@ class PartialResultEmitter:
         # started is not alive, and if start() starts it after stop(), it exits at its first wait
         self._thread = threading.Thread(target=self._run, daemon=True)
 
-    def start(self, interval, label):
+    def start(self, handlers, protocol, interval, label):
         """Start the emitter thread, which calls pollAndDeliver() every *interval* seconds until stop().
 
-        Call at most once. The thread is named EMITTER_THREAD_PREFIX followed by *label*.
+        Call at most once. *handlers* are called with each delivery, in order; *protocol* is the
+        dict copied into each delivery's 'protocol' entry. Both are copied here, so later changes
+        to them have no effect. The thread is named EMITTER_THREAD_PREFIX followed by *label*.
         """
+        self._handlers = tuple(handlers)
+        self._protocol = dict(protocol)
         self._interval = interval
         self._thread.name = f"{EMITTER_THREAD_PREFIX} ({label})"
         self._thread.start()
@@ -1037,7 +1039,7 @@ class PartialResultEmitter:
         Blocks while the devices and handlers are called, on the calling thread. 'changed' is as
         Task.addPartialResultHandler defines it. Calls no handler once stop() was called.
         """
-        result = {'protocol': self._protocolResult()}
+        result = {'protocol': dict(self._protocol)}
         changed = set()
         for devName, task in self._tasks.items():
             devResult = task.partialResult()
@@ -1093,8 +1095,9 @@ class Task:
 
         self._executed = False  # a Task runs once; execute() raises if called again
 
-        # Partial results: the handlers, and the emitter, built at the end of __init__ so stop()
-        # always has one. They never involve taskLock; stop() stops the emitter before taking it.
+        # Partial results: the handlers, copied by the emitter when it starts, and the emitter,
+        # built at the end of __init__ so stop() always has one. They never involve taskLock;
+        # stop() stops the emitter before taking it.
         self._partialHandlers = []
 
         # self.reserved = False
@@ -1127,7 +1130,7 @@ class Task:
                 logger.warning(f"Device '{devName}' does not have a task interface; ignoring.")
                 continue
             self.tasks[devName] = task
-        self._partialEmitter = PartialResultEmitter(self.tasks, self._partialHandlers, self._protocolResult)
+        self._partialEmitter = PartialResultEmitter(self.tasks)
 
     @staticmethod
     def getDevName(obj):
@@ -1246,7 +1249,12 @@ class Task:
                 self.startTime = ptime.time()
 
                 if self.updateInterval is not None:
-                    self._partialEmitter.start(self.updateInterval, f"Task[{self.id}]")
+                    self._partialEmitter.start(
+                        self._partialHandlers,
+                        self._protocolResult(),
+                        self.updateInterval,
+                        f"Task[{self.id}]",
+                    )
 
                 if not block:
                     prof.finish()
@@ -1262,14 +1270,17 @@ class Task:
 
                 ## Wait until all tasks are done
                 lastProcess = ptime.time()
-                isGuiThread = Qt.QThread.currentThread() == Qt.QCoreApplication.instance().thread()
+                # checked only when needed, so processEvents=False works without a QApplication
+                processGuiEvents = (
+                    processEvents
+                    and Qt.QThread.currentThread() == Qt.QCoreApplication.instance().thread()
+                )
                 while not self.isDone():
                     now = ptime.time()
                     elapsed = now - self.startTime
-                    if isGuiThread:
-                        if processEvents and now - lastProcess > 20e-3:  ## only process Qt events every 20ms
-                            Qt.QApplication.processEvents()
-                            lastProcess = ptime.time()
+                    if processGuiEvents and now - lastProcess > 20e-3:  ## only process Qt events every 20ms
+                        Qt.QApplication.processEvents()
+                        lastProcess = ptime.time()
 
                     ## If the task duration has not elapsed yet, only wake up every 10ms, and attempt to wake up 5ms before the end
                     if elapsed < self.cfg['duration'] - 10e-3:
@@ -1429,9 +1440,8 @@ class Task:
     def getResult(self):
         """Stop the device tasks and return the result: {devName: device result, ...}.
 
-        Call once isDone() is True: it stops the device tasks first, so an earlier call ends the
-        run early and raises RuntimeError or returns a truncated result (use abort() to end a run
-        on purpose). Must not be called with taskLock held (see stop()).
+        Call once isDone() is True; calling earlier is not supported (it stops the device tasks).
+        Use abort() to end a run early. Must not be called with taskLock held (see stop()).
 
         Raises
         ------
@@ -1444,7 +1454,8 @@ class Task:
     def addPartialResultHandler(self, fn):
         """Register a handler to receive partial results while this task runs.
 
-        Register before execute(). Partial results are on only when the task's protocol has an
+        Register before execute(); registering later raises RuntimeError. Partial results are on
+        only when the task's protocol has an
         ``updateInterval``, in seconds; absent or None turns them off, and a value that is not
         positive raises ValueError when the task is created. While the task runs, its devices are
         polled every updateInterval, and the handlers are called after each poll in which some
@@ -1464,11 +1475,14 @@ class Task:
         fn : callable
             Called as ``fn(result, changed)``. *result* has getResult()'s shape,
             ``{'protocol': {'startTime': ...}, devName: partial, ...}``, with every device whose
-            partialResult() returned one (see DeviceTask.partialResult). *changed* is a non-empty
+            partialResult() returned one (see DeviceTask.partialResult); a device in one call's
+            *result* is in every later call's. *changed* is a non-empty
             frozenset of the names of the devices whose partial result's settlement differs from
             the one at the previous poll; at a device's first poll, it is changed only if some
             component has settled values.
         """
+        if self._executed:
+            raise RuntimeError(f"Task[{self.id}] was already executed; register handlers before execute().")
         self._partialHandlers.append(fn)
 
     def _protocolResult(self):

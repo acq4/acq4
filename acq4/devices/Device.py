@@ -323,6 +323,8 @@ class DeviceTask(object):
     def partialResult(self):
         """Return the settled part of this task's result so far, or None (the default) if there is none.
 
+        Once it has returned a result, it returns one at every later call of the run.
+
         Called one at a time on a non-GUI thread, only after every device task of the parent task
         was started and never once the parent task begins stopping them, so never during
         configure() or getResult(). It may run at the same time as isDone(), which the thread
