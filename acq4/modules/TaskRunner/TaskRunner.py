@@ -421,6 +421,7 @@ class TaskRunner(Module):
                     self.updateSeqParams(d)
 
     def clearDocks(self):
+        """Close every device and analysis dock, and drop partial frames until the next run starts."""
         for d in self.docks:
             try:
                 # print "request dock %s quit" % d
@@ -823,6 +824,7 @@ class TaskRunner(Module):
         self.taskThread.pause(pause)
 
     def taskStarted(self, params):
+        """Prepare for a run's partial frames, show its sequence position, and emit sigTaskStarted with *params*."""
         # a run is starting and none of its partial frames has been handled yet
         self._acceptPartialFrames = True
         self._failedPartialDocks = set()
@@ -849,6 +851,7 @@ class TaskRunner(Module):
         self.sigTaskStarted.emit(params)
 
     def handleFrame(self, frame):
+        """Pass a finished run's results to the device docks in place of any pending partial result, then emit sigNewFrame."""
 
         ## Request each device handles its own data
         ## Note that this is only used to display results; data storage is handled by Manager and the individual devices.
@@ -881,22 +884,27 @@ class TaskRunner(Module):
     def handlePartialFrame(self, frame):
         """Pass a partial frame's results to the device docks, then emit sigPartialFrame.
 
-        *frame* is {'params', 'cmd', 'result', 'changed'}, where result holds the running task's
-        partial results and changed names the devices whose partial results settled more (see
-        Manager.Task.addPartialResultHandler). Each changed device's dock gets the newest of its
-        partial results, though not necessarily every one. A dock whose handlePartialResult()
-        raises is logged and gets no more partials this run. Frames arriving after clearDocks() and
-        before the next run starts (from a run stopped by loading another task) are dropped.
+        Each changed device's dock gets the newest of its partial results, though not necessarily
+        every one. A dock whose handlePartialResult() raises is logged and gets no more partials
+        this run. Frames arriving after clearDocks() and before the next run starts (from a run
+        stopped by loading another task) are dropped.
+
+        Parameters
+        ----------
+        frame : dict
+            {'params', 'cmd', 'result', 'changed'}, where 'result' holds the running task's partial
+            results and 'changed' names the devices whose partial results settled more (see
+            Manager.Task.addPartialResultHandler).
         """
         if not self._acceptPartialFrames:
             return
         params = frame['params']
         for d in frame['changed']:
             if d not in self._failedPartialDocks:
-                self._partialRepaint(d).submit(frame['result'][d], params)
+                self._partialRepaintThrottle(d).submit(frame['result'][d], params)
         self.sigPartialFrame.emit(frame)
 
-    def _partialRepaint(self, d):
+    def _partialRepaintThrottle(self, d):
         """Return the RepaintThrottle that passes dock *d* its partial results, creating it on first use."""
         throttle = self._partialRepaints.get(d)
         if throttle is None:
@@ -1035,7 +1043,7 @@ class Task:
 class TaskThread(Thread):
     sigPaused = Qt.Signal()
     sigNewFrame = Qt.Signal(object)
-    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result'}; emitted on a non-GUI thread
+    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result', 'changed'}; emitted on a non-GUI thread
     sigExitFromError = Qt.Signal()
     # (params) emitted before each run's execute(), so it precedes the run's partial frames; a run
     # that then fails to configure or start is followed by an error instead of sigNewFrame
@@ -1108,6 +1116,12 @@ class TaskThread(Thread):
             self._currentFuture = None
 
     def runOnce(self, params=None):
+        """Run one task with sequence parameters *params* and wait for it to finish, emitting its signals.
+
+        sigTaskStarted is emitted before the task executes, then, if the protocol has an
+        updateInterval, sigPartialFrame for each partial-result delivery while it runs, and
+        sigNewFrame with its result once it finishes (not if it is aborted).
+        """
         # good time to collect garbage
         if self.ui._reduceMemoryUsage:
             gc.collect()
@@ -1225,7 +1239,11 @@ class TaskThread(Thread):
         prof.finish()
 
     def _emitPartialFrame(self, params, cmd, result, changed):
-        """Partial-result handler (see Manager.Task.addPartialResultHandler); runs on a non-GUI thread."""
+        """Emit sigPartialFrame with a frame of *result* and *changed* for the run of *cmd* with *params*.
+
+        A partial-result handler bound to one run (see Manager.Task.addPartialResultHandler), so it
+        is called on a non-GUI thread.
+        """
         self.sigPartialFrame.emit({'params': params, 'cmd': cmd, 'result': result, 'changed': changed})
 
     def checkStop(self):

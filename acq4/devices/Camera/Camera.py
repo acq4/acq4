@@ -787,14 +787,14 @@ class CameraTask(DAQGenericTask):
     def partialResult(self):
         """Return a CameraTaskResult of the frames settled so far and the DAQ partial result.
 
-        Frames settle as _frameSettling() says. Never waits on the camera. Returns None before the
-        frame acquisition exists.
+        Frames settle as _frameSettlingRule() says. Never waits on the camera. Returns None before
+        the frame acquisition exists.
         """
         if self._future is None:
             return None
         daqResult = DAQGenericTask.partialResult(self)
         onsets = self._exposureOnsets(daqResult)
-        settling = self._frameSettling()
+        settling = self._frameSettlingRule()
         if settling == "fixed":
             arrived = []
         elif settling == "exposure":
@@ -804,7 +804,7 @@ class CameraTask(DAQGenericTask):
         return CameraTaskResult(arrived, daqResult, complete=False, onsets=onsets)
 
     def _timedByExposure(self):
-        """True if frame times come from the exposure channel's rising edges.
+        """Return True if frame times come from the exposure channel's rising edges.
 
         That is when the camera was triggered (or triggered the protocol) and the exposure channel
         is recorded. Frame k then has the time of rising edge k (see _ExposureEdges).
@@ -813,8 +813,8 @@ class CameraTask(DAQGenericTask):
         triggered = triggerMode != "Normal" or bool(self.camCmd.get("triggerProtocol", False))
         return triggered and "exposure" in self.bufferedChannels
 
-    def _frameSettling(self):
-        """Return when a frame settles during a run, which is when its time is final.
+    def _frameSettlingRule(self):
+        """Return a tag naming when a frame settles during a run, which is when its time is final.
 
         'fixed': never during the run; a fixed-count acquisition delivers its frames when it ends.
         'exposure': once its exposure's rising edge is settled (see _timedByExposure).
@@ -862,13 +862,13 @@ class _ExposureEdges:
         """Return the sample indices of the rising edges in *daqResult*'s settled exposure samples."""
         n = daqResult.settlement.counts["exposure"]
         if n > self._scanned:
-            found = self._scan(channelRow(daqResult, "exposure"), self._scanned, n)
+            found = self._risingEdges(channelRow(daqResult, "exposure"), self._scanned, n)
             if len(found) > 0:
                 self._onsets = np.concatenate([self._onsets, found])
             self._scanned = n
         return self._onsets[: np.searchsorted(self._onsets, n)]
 
-    def _scan(self, exposure, start, stop):
+    def _risingEdges(self, exposure, start, stop):
         """Return the sample indices in [start, stop) of the rising edges of the *exposure* trace.
 
         A rising edge is a sample whose int32 value exceeds the previous sample's by more than 0.5.
@@ -885,12 +885,22 @@ class _ExposureEdges:
 class CameraTaskResult:
     """Frames and DAQ recordings of a camera task.
 
-    A partial result (complete=False) holds only the frames settled so far (those whose times are
-    final). Its ``settlement`` attribute is a Settlement: the DAQ result's settled counts plus
-    'frames', the number of frames, complete only for the task's final result.
-    *onsets*: the sample indices of the rising edges in *daqResult*'s settled exposure samples
-    when frame k has the time of edge k, or None when frames have camera timestamps.
-    info() carries 'validFrames': the number of frames this result holds.
+    Its ``settlement`` attribute is a Settlement: the DAQ result's settled counts plus 'frames',
+    the number of frames, complete only for the task's final result. info() carries
+    'validFrames': the number of frames this result holds.
+
+    Parameters
+    ----------
+    frames : list of Frame
+        The frames; a partial result holds only the frames settled so far (those whose times are
+        final).
+    daqResult : MetaArray or None
+        The DAQ recordings, with a ``settlement`` (see DeviceTask.partialResult), or None.
+    complete : bool
+        True for a task's final result, False for a partial result.
+    onsets : ndarray or None
+        The sample indices of the rising edges in *daqResult*'s settled exposure samples when
+        frame k has the time of edge k, or None when frames have camera timestamps.
     """
 
     def __init__(
@@ -929,6 +939,7 @@ class CameraTaskResult:
         return info
 
     def asArray(self):
+        """Return the frames' image data stacked along a new first axis, or None if there are no frames."""
         with self.lock:
             if self._arr is None and len(self._frames) > 0:
                 self._arr = np.concatenate([f.data()[np.newaxis, ...] for f in self._frames])
@@ -968,6 +979,7 @@ class CameraTaskResult:
             return self._computeFrameTimes()
 
     def _computeFrameTimes(self):
+        """Return (times, precise) as frameTimes() documents, computing them at the first call; hold self.lock."""
         if self._frameTimes is None:
             if len(self._frames) == 0:
                 return None, False

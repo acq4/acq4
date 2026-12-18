@@ -288,6 +288,7 @@ class DAQGenericTask(DeviceTask):
         return [], list(daqs)  ## this device should be configured before its DAQs
 
     def configure(self):
+        """Start a run: reset per-run result state, read the mapping and units, and preset or record channel values."""
         ## Record initial state or set initial value
         ## NOTE:
         ## Subclasses should call this function only _after_ making any changes that will affect the mapping between
@@ -333,6 +334,10 @@ class DAQGenericTask(DeviceTask):
         prof.finish()
 
     def createChannels(self, daqTask):
+        """Add this device's commanded channels that belong to *daqTask*'s DAQ to it, recording the buffered ones.
+
+        Called once per DAQ task of the run, after configure(); adds to daqTasks and bufferedChannels.
+        """
         ## Is this the correct DAQ device for any of my channels?
         ## create needed channels + info
         ## write waveform to command channel if needed

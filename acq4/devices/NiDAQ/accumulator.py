@@ -30,7 +30,7 @@ def binSize(cmd):
     return int(ds) if ds > 1 else 1
 
 
-def meanDownsample(data, ds):
+def binMeans(data, ds):
     """Return the mean of each complete bin of *ds* samples of 1-D *data*; a trailing partial bin is dropped."""
     n = data.shape[0] // ds
     return data[: n * ds].reshape(n, ds).mean(axis=1)
@@ -48,24 +48,38 @@ class DaqChannelAccumulator:
     """One channel's getData() output, settled progressively while the task acquires it.
 
     Settled values are final: getData() computes the rest with the same code and never rewrites them.
-
-    Attributes:
-        channel: absolute channel name.
-        numOutput: length of output.
-        outputRate: output sample rate (Hz).
-        output: 1-D array; output[:nSettled] holds final values. Output channels get a new array
-            at each setOutputWaveform(). Input channels get a new array at each reset() when
-            downsampling; without downsampling, output is the run's raw buffer itself, bound by
-            update() or finalize().
-        nSettled: settled output samples; never decreases within a run. Set after the values it
-            covers are written, so output[:nSettled] may be read from another thread.
-
     Output channels (ao/do) are settled by setOutputWaveform(); input channels by update().
-    *cmd* must pass checkCommand().
+
+    Parameters
+    ----------
+    channel : str
+        The absolute channel name.
+    chanType : str
+        'ai', 'ao', 'di' or 'do'.
+    cmd : dict
+        The DAQ task command (rate, numPts, downsample); must pass checkCommand().
+
+    Attributes
+    ----------
+    channel : str
+        The absolute channel name.
+    isInput : bool
+        True for input channels (ai/di).
+    numOutput : int
+        Length of output.
+    outputRate : float
+        Output sample rate (Hz).
+    output : ndarray
+        1-D; output[:nSettled] holds final values. Output channels get a new array at each
+        setOutputWaveform(). Input channels get a new array at each reset() when downsampling;
+        without downsampling, output is the run's raw buffer itself, bound by update() or
+        settleAndFill().
+    nSettled : int
+        Settled output samples; never decreases within a run. Set after the values it covers are
+        written, so output[:nSettled] may be read from another thread.
     """
 
     def __init__(self, channel, chanType, cmd):
-        """*cmd* is the DAQ task command (rate, numPts, downsample)."""
         self.channel = channel
         self.isInput = chanType in ('ai', 'di')
         self._numInput = int(cmd['numPts'])
@@ -98,11 +112,11 @@ class DaqChannelAccumulator:
             return -(-nIn // self._ds)
         return nIn
 
-    def _compute(self, raw, j0, j1):
+    def _outputSamples(self, raw, j0, j1):
         """Return output samples [j0, j1) from *raw*, which holds at least the input they need."""
         ds = self._ds
         if self._method == 'mean':
-            return meanDownsample(raw[j0 * ds : j1 * ds], ds)
+            return binMeans(raw[j0 * ds : j1 * ds], ds)
         if self._method == 'subsample':
             return raw[j0 * ds : j1 * ds : ds]
         return raw[j0:j1]
@@ -118,6 +132,7 @@ class DaqChannelAccumulator:
             self.output = np.empty(self.numOutput, dtype=self._dtype)
 
     def _checkLength(self, data):
+        """Raise ValueError unless *data* is 1-D and as long as the run's input record."""
         if data.shape != (self._numInput,):
             raise ValueError(
                 f"{self.channel}: expected {self._numInput} samples, got shape {data.shape}"
@@ -127,7 +142,7 @@ class DaqChannelAccumulator:
         """Fill output from the full *waveform* written to this output channel and mark it all settled."""
         waveform = np.asarray(waveform)
         self._checkLength(waveform)
-        self.output = np.array(self._compute(waveform, 0, self.numOutput))
+        self.output = np.array(self._outputSamples(waveform, 0, self.numOutput))
         self.nSettled = self.numOutput
 
     def update(self, raw, nRead):
@@ -144,15 +159,25 @@ class DaqChannelAccumulator:
         if self._method is None:
             self.output = raw
         else:
-            self.output[j0:j1] = self._compute(raw, j0, j1)
+            self.output[j0:j1] = self._outputSamples(raw, j0, j1)
         self.nSettled = j1
 
-    def finalize(self, res):
-        """Return getData()'s result from SuperTask.getResult(channel)'s *res*, and settle all of output.
+    def settleAndFill(self, res):
+        """Settle all of output, and turn SuperTask.getResult(channel)'s *res* into getData()'s result in place.
 
         Input channels: computes only the unsettled rest of output from res['data'] (the raw
-        buffer). Output channels were settled before the run. *res* is updated in place; its
-        'data' becomes output. Safe to call more than once.
+        buffer). Output channels were settled before the run. res['data'] becomes output and
+        res['info'] gets the output's numPts and downsampling. Safe to call more than once.
+
+        Parameters
+        ----------
+        res : dict
+            {'data': ndarray, 'info': dict}, as SuperTask.getResult(channel) returns.
+
+        Returns
+        -------
+        dict
+            *res*, updated.
         """
         if self.isInput:
             self.update(res['data'], self._numInput)

@@ -240,6 +240,7 @@ class SuperTask:
                 self.tasks[k].CfgSampClkTiming("", rate, self.daq.Val_Rising, self.daq.Val_FiniteSamps, nPts)
 
     def _inputKeys(self):
+        """Return the keys (device, type) of the input tasks, the ones read into raw buffers."""
         return [k for k in self.tasks if k[1] in RAW_DTYPES]
 
     def _allocateRaw(self):
@@ -252,13 +253,20 @@ class SuperTask:
             self._samplesRead[key] = 0
 
     def setChunkHandler(self, chunkSize, handler):
-        """Have a reader thread call ``handler(nRead)`` each time *chunkSize* more samples are read.
+        """Have a reader thread call *handler* each time *chunkSize* more samples are read.
 
-        *nRead* is the number of samples now valid in every input channel's raw buffer.
         The handler runs on a non-GUI thread and must return: read() and stop() stop the reader and
         wait for a call in progress, so it may not be called for the last samples. If a read (other
         than a read timeout) or the handler raises, the reader stops and every read() of the run
         raises an error caused by it. Call after configureClocks() and before start().
+
+        Parameters
+        ----------
+        chunkSize : int
+            Samples per channel to read between handler calls; at least 1.
+        handler : callable
+            Called as ``handler(nRead)``, where *nRead* is the number of samples now valid in every
+            input channel's raw buffer.
         """
         if int(chunkSize) < 1:
             raise ValueError(f"chunkSize must be at least 1 (got {chunkSize})")
@@ -270,6 +278,21 @@ class SuperTask:
 
         Samples before samplesRead() are valid; later ones are written as they are read.
         Valid from start() on; each start() allocates new buffers.
+
+        Parameters
+        ----------
+        chan : str
+            An input channel name, as passed to addChannel().
+
+        Returns
+        -------
+        ndarray
+            A view of the buffer, not a copy.
+
+        Raises
+        ------
+        ValueError
+            If *chan* is not an input channel, or the task was not started.
         """
         info = self.channelInfo[self.absChanName(chan)]
         if info["task"] not in self.raw:
@@ -279,7 +302,20 @@ class SuperTask:
     def outputChannelData(self, chan):
         """Return a view of the waveform written to output channel *chan* (AO values clipped to +/-10 V).
 
-        It is the channel's row of the data written to its task and returned by getResult().
+        Parameters
+        ----------
+        chan : str
+            An output channel name, as passed to addChannel().
+
+        Returns
+        -------
+        ndarray
+            The channel's row of the data written to its task and returned by getResult().
+
+        Raises
+        ------
+        ValueError
+            If no waveform was set for *chan*.
         """
         info = self.channelInfo[self.absChanName(chan)]
         if "data" not in info:
@@ -306,6 +342,10 @@ class SuperTask:
         self.triggerChannel = trig
 
     def start(self):
+        """Write the output waveforms, allocate new raw buffers, and start the tasks and, with a chunk handler, the reader.
+
+        The previous run's results stay intact.
+        """
         self._joinReader()  # a reader left from an unstopped previous run
         self.writeTaskData()  # Only writes if needed.
 
@@ -389,10 +429,17 @@ class SuperTask:
         return True
 
     def read(self):
-        """Read every input sample not yet read; return ``{taskKey: (data, nPts)}``, data (nChans, nPts).
+        """Read every input sample not yet read, stopping a running chunk reader first, and return all of them.
 
-        Stops a running chunk reader first. Raises RuntimeError, caused by the reader's
-        exception, if one stopped it. The data arrays are views of the raw buffers.
+        Returns
+        -------
+        dict
+            ``{taskKey: (data, nPts)}``, data (nChans, nPts) views of the raw buffers.
+
+        Raises
+        ------
+        RuntimeError
+            Caused by the reader's exception, if one stopped the reader.
         """
         self._joinReader()
         if self._readerError is not None:
@@ -406,6 +453,11 @@ class SuperTask:
         return {key: (raw.T, self.numPts) for key, raw in self.raw.items()}
 
     def stop(self, wait=False, abort=False):
+        """Stop the reader and the tasks, and unreserve the hardware, even if reading fails.
+
+        With *wait*, first wait for the tasks to finish. Unless *abort*, finished tasks' data are
+        read first (getResult()), which raises if the reader failed.
+        """
         # print "ST stopping, wait=",wait, " abort:", abort
         # need to be very careful about stopping and unreserving all hardware, even if there is a failure at some point.
         try:
@@ -434,6 +486,12 @@ class SuperTask:
         # print "ST stop complete."
 
     def getResult(self, channel=None):
+        """Return the run's data, reading it at the first call.
+
+        Without *channel*: {taskKey: {'type', 'data', 'start', 'taskInfo', 'channelInfo'}}; with
+        *channel*: that channel's {'data', 'info'}. Raises RuntimeError if the chunk reader failed
+        (see read()); nothing is then kept, so every call raises.
+        """
         # print "getresult"
         if self.result is None:
             readData = self.read()

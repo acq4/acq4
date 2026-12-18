@@ -603,16 +603,23 @@ class MockCameraTask(CameraTask):
         self._exposures = []  # (time, exposure) per frame generated from start() to stop()
 
     def getStartOrder(self):
+        """Return CameraTask's start order, with the exposure channel's DAQ started after this task.
+
+        start() registers the exposure log, which must exist before the DAQ clock starts.
+        """
         before, after = CameraTask.getStartOrder(self)
         if "exposure" in self._DAQCmd:
             daqName = self.dev.getDAQName("exposure")
             if daqName not in before and daqName not in after:
-                # start() registers the exposure log, which must exist before the DAQ clock starts
                 after = after + [daqName]
         return before, after
 
     def start(self):
-        # registered here rather than in configure(): only a started task is sure to be stopped
+        """Register this run's exposure log with the camera, then start the camera task.
+
+        Registered here rather than in configure() because only a started task is sure to be stopped,
+        which unregisters it.
+        """
         self._exposures = []
         with self.dev._exposureLogsLock:
             self.dev._exposureLogs[self] = self._exposures
@@ -623,17 +630,22 @@ class MockCameraTask(CameraTask):
             raise
 
     def stop(self, abort=False):
+        """Stop the camera task, then unregister the exposure log, even if stopping fails."""
         try:
             CameraTask.stop(self, abort=abort)
         finally:
             self._unregisterExposureLog()
 
     def _unregisterExposureLog(self):
+        """Stop the camera from logging frames for this task; does nothing if it is not registered."""
         with self.dev._exposureLogsLock:
             self.dev._exposureLogs.pop(self, None)
 
     def makeExpWave(self, numPts, sampleRate):
-        # Called by the mock DAQ at each read to simulate the recorded exposure signal
+        """Return a simulated exposure signal of *numPts* samples at *sampleRate*: 1 while a frame is exposed.
+
+        The mock DAQ calls this at each read, so a read sees every frame logged so far.
+        """
         data = np.zeros(numPts, dtype=np.uint8)
         if self.fixedFrameCount is None:
             # sample 0 is when the DAQ clock started, which is before the DAQ's first read

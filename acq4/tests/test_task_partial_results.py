@@ -43,7 +43,7 @@ def _partial(n=0):
 
 
 def _run(task, handlers, startTime=None):
-    """A run of *task*'s devices, emitting when the test calls emit(), as its thread would."""
+    """A run of *task*'s devices, delivering when the test calls pollAndDeliver(), as its thread would."""
     run = PartialRun(task.tasks, handlers)
     run.startTime = startTime
     return run
@@ -99,7 +99,7 @@ def test_payload_shape():
     )
     assert set(task.tasks) == {'A', 'B', 'C'}
     handler = _Recorder()
-    _run(task, [handler], startTime=12.5).emit()
+    _run(task, [handler], startTime=12.5).pollAndDeliver()
 
     assert handler.calls == [{'protocol': {'startTime': 12.5}, 'A': objA}]
     assert handler.calls[0]['A'] is objA
@@ -109,7 +109,7 @@ def test_payload_shape():
 def test_every_handler_called_in_order():
     order = []
     task = _makeTask({'A': {'partial': _partial(1)}})
-    _run(task, [lambda r, c: order.append('first'), lambda r, c: order.append('second')]).emit()
+    _run(task, [lambda r, c: order.append('first'), lambda r, c: order.append('second')]).pollAndDeliver()
     assert order == ['first', 'second']
 
 
@@ -120,7 +120,7 @@ def test_emission_skipped_until_some_settlement_changes():
     run = _run(task, [handler])
     for n in (0, 0, 1, 1, 1, 5):
         counter.n = n
-        run.emit()
+        run.pollAndDeliver()
     assert [call['A'].settlement.counts for call in handler.calls] == [{'x': 1}, {'x': 5}]
 
 
@@ -131,7 +131,7 @@ def test_each_emission_names_the_devices_that_settled_more():
     run = _run(task, [handler])
     for na, nb in ((1, 0), (2, 0), (2, 3), (4, 5), (4, 5), (4, 6)):
         a.n, b.n = na, nb
-        run.emit()
+        run.pollAndDeliver()
     assert handler.changed == [{'A'}, {'A'}, {'B'}, {'A', 'B'}, {'B'}]
     assert all(set(call) == {'protocol', 'A', 'B'} for call in handler.calls)  # changed or not
 
@@ -139,7 +139,7 @@ def test_each_emission_names_the_devices_that_settled_more():
 def test_no_emission_without_device_partials():
     task = _makeTask({'A': {}, 'C': {}}, devClasses={'C': _PlainDeviceTask})
     handler = _Recorder()
-    _run(task, [handler]).emit()
+    _run(task, [handler]).pollAndDeliver()
     assert handler.calls == []
 
 

@@ -92,6 +92,7 @@ class CameraTaskGui(DAQGenericTaskGui):
         return task
         
     def taskStarted(self, params):
+        """Reset the live image state for a new run, as well as the DAQ channels'."""
         DAQGenericTaskGui.taskStarted(self, params)
         self._liveImageShown = False
         self._liveFrames = 0
@@ -118,6 +119,7 @@ class CameraTaskGui(DAQGenericTaskGui):
         return self.stateGroup.state()
         
     def handlePartialResult(self, result, params):
+        """Show the newest frame of the partial *result* if more frames settled, and its DAQ channels."""
         nFrames = result.settlement.counts.get('frames', 0)
         if nFrames > self._liveFrames:
             self._liveFrames = nFrames
@@ -134,6 +136,7 @@ class CameraTaskGui(DAQGenericTaskGui):
         self._liveImageShown = True
 
     def handleResult(self, result, params):
+        """Show the final *result*'s frames, if display is enabled, and its DAQ channels; *result* may be None."""
         state = self.stateGroup.state()
         if state['displayCheck']:
             if result is None or len(result.frames()) == 0:

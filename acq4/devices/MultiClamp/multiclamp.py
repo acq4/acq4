@@ -415,6 +415,11 @@ class MultiClamp(PatchClamp):
 
 
 def _scaled(scale, data):
+    """Return *data* times *scale*: a column's mapping to device units.
+
+    Bound per column with functools.partial(_scaled, scale) in MultiClampTask._resultColumns; a
+    lambda there would see the loop's last scale instead of its own column's.
+    """
     return data * scale
 
 

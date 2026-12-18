@@ -320,18 +320,20 @@ class DeviceTask(object):
     def partialResult(self):
         """Return the settled part of this task's result so far, or None (the default) if there is none.
 
-        The returned object is shaped like getResult()'s, plus a ``settlement`` attribute (an
-        acq4.util.partial_results.Settlement) saying how much of it is settled.
-        Its settled values never change and may be read from any thread at any time; values past
-        them are undefined. It may share memory with later partial results and with the final
-        result.
-
         Called one at a time on a non-GUI thread, only after every device task of the parent task
         was started and never once the parent task begins stopping them, so never during
-        configure() or getResult(). It is called on every wake of the parent task's emitter
-        (Task.notifyPartialData() and each updateInterval), whether or not this device acquired
-        anything, so it must cost no more than handling the data settled since the previous call.
-        An exception is logged and ends partial results for the rest of the run.
+        configure() or getResult(). It is called whenever the parent task polls for partial
+        results (after Task.notifyPartialData() and each updateInterval), whether or not this
+        device acquired anything, so it must cost no more than handling the data settled since the
+        previous call. An exception is logged and ends partial results for the rest of the run.
+
+        Returns
+        -------
+        object or None
+            An object shaped like getResult()'s, plus a ``settlement`` attribute (an
+            acq4.util.partial_results.Settlement) saying how much of it is settled. Its settled
+            values never change and may be read from any thread at any time; values past them are
+            undefined. It may share memory with later partial results and with the final result.
         """
         return None
 
@@ -454,10 +456,16 @@ class TaskGui(Qt.QWidget):
     def handlePartialResult(self, result, params):
         """Display a partial result while the task runs. Default: no-op.
 
-        Called on the GUI thread with a partial result; taskStarted() for the run is called first.
-        *result* is this device's partialResult() (see DeviceTask.partialResult): only its settled
-        part (see its ``settlement``) may be read. A run may end without handleResult(), e.g. when
-        it is stopped, so reset per-run display state in taskStarted().
+        Called on the GUI thread; taskStarted() for the run is called first. A run may end without
+        handleResult(), e.g. when it is stopped, so reset per-run display state in taskStarted().
+
+        Parameters
+        ----------
+        result : object
+            This device's partialResult() (see DeviceTask.partialResult): only its settled part
+            (see its ``settlement``) may be read.
+        params : dict
+            The run's sequence parameters, as passed to handleResult().
         """
         pass
 

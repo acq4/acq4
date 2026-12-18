@@ -6,7 +6,7 @@ from scipy import stats
 from MetaArray import MetaArray
 from acq4.Manager import getManager
 from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
-from acq4.devices.NiDAQ.accumulator import meanDownsample
+from acq4.devices.NiDAQ.accumulator import binMeans
 from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
 from acq4.util.HelpfulException import HelpfulException
@@ -906,7 +906,8 @@ class LaserTask(DAQGenericTask):
         DAQGenericTask.configure(self) ## DAQGenericTask will use self.cmd['daqProtocol']
         
     def partialResult(self):
-        return None  # getResult() appends the power or switch waveform to the DAQ result
+        """Return None: no partial results, because getResult() appends the power or switch waveform to the DAQ result."""
+        return None
 
     def getResult(self):
         ## getResult from DAQGeneric, then add in command waveform
@@ -927,7 +928,7 @@ class LaserTask(DAQGenericTask):
             ## downsample power waveform to match other channels
             power = self.cmd['powerWaveform']
             if ds > 1:
-                power = meanDownsample(power, int(ds))
+                power = binMeans(power, int(ds))
             arr = np.append(arr, power[np.newaxis, :], axis=0)
             
             #result = np.append(result, self.cmd['powerWaveform'][np.newaxis, :], axis=0)
@@ -935,7 +936,7 @@ class LaserTask(DAQGenericTask):
         elif 'switchWaveform' in self.cmd:
             switch = self.cmd['switchWaveform']
             if ds > 1:
-                switch = meanDownsample(switch, int(ds))
+                switch = binMeans(switch, int(ds))
             arr = np.append(arr, switch[np.newaxis, :], axis=0)
             #result = np.append(result, self.cmd['switchWaveform'][np.newaxis, :], axis=0)
             result._info[0]['cols'].append({'name': 'switch'})

@@ -182,6 +182,7 @@ class MultiClampTaskGui(TaskGui):
         self.resetInpPlots = True
 
     def clearInpPlots(self):
+        """Clear the input plot, including the running task's curve."""
         self.traces = {}
         self.ui.topPlotWidget.clear()
         self.runCurve.discard()
@@ -332,6 +333,7 @@ class MultiClampTaskGui(TaskGui):
             c.setCurrentIndex(ind)
         
     def handlePartialResult(self, result, params):
+        """Show the settled samples of the partial *result*'s primary signal (see TaskGui.handlePartialResult)."""
         self._clearIfSequenceStarted()
         nSettled = result.settlement.counts.get('primary', 0)
         self.runCurve.showSettled(result.xvals('Time'), channelRow(result, 'primary'), nSettled, params)
@@ -343,6 +345,7 @@ class MultiClampTaskGui(TaskGui):
             self.clearInpPlots()
 
     def handleResult(self, result, params):
+        """Plot the final *result*'s primary signal in place of the running curve."""
         self._clearIfSequenceStarted()
         self.runCurve.showFinal(result.xvals('Time'), result['primary'].view(numpy.ndarray), params)
         

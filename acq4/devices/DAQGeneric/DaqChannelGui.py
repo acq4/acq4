@@ -214,9 +214,11 @@ class OutputChannelGui(DaqChannelGui):
         pass
 
     def showLiveData(self, time, data, nSettled, params):
+        """Do nothing: output channels show no data while a task runs (see InputChannelGui.showLiveData)."""
         pass
 
     def discardLiveData(self):
+        """Do nothing: output channels show no data while a task runs."""
         pass
 
     def updateWaves(self):
@@ -337,6 +339,7 @@ class InputChannelGui(DaqChannelGui):
         self.clearBeforeNextPlot = True
 
     def clearPlots(self):
+        """Clear the plot, including the running task's curve."""
         DaqChannelGui.clearPlots(self)
         self.runCurve.discard()
 
@@ -366,6 +369,7 @@ class InputChannelGui(DaqChannelGui):
         self.runCurve.discard()
 
     def handleResult(self, result, params):
+        """Plot this channel's final *result* (a MetaArray with a Time axis) in place of its running curve, if display is enabled."""
         if self.stateGroup.state()['displayCheck']:
             self._clearIfSequenceStarted()
             self.runCurve.showFinal(result.xvals('Time'), result.view(numpy.ndarray), params)

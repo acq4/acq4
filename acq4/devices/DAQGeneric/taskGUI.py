@@ -102,6 +102,7 @@ class DAQGenericTaskGui(TaskGui):
         self.sigSequenceChanged.emit(self.dev.name())
         
     def taskStarted(self, params):  ## automatically invoked from TaskGui
+        """Remove the previous run's live curves, then pass this device's *params* to the channels."""
         for chGui in self.channels.values():
             chGui.discardLiveData()  # left over if the last run ended without a result
         ## Pull out parameters for this device
@@ -136,6 +137,7 @@ class DAQGenericTaskGui(TaskGui):
         return p
         
     def handlePartialResult(self, result, params):
+        """Show each displayed channel's settled samples of the partial *result* (see TaskGui.handlePartialResult)."""
         settled = result.settlement.counts
         time = result.xvals('Time')
         for ch in result.listColumns('Channel'):
@@ -143,6 +145,7 @@ class DAQGenericTaskGui(TaskGui):
                 self.channels[ch].showLiveData(time, channelRow(result, ch), settled.get(ch, 0), params)
 
     def handleResult(self, result, params):
+        """Pass each channel its column of the final *result*; a channel without one discards its live curve."""
         for ch, chGui in self.channels.items():
             if result is not None and result.hasColumn(0, ch):
                 chGui.handleResult(result[ch], params)

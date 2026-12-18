@@ -181,6 +181,11 @@ class Task(DeviceTask):
         return self.cmd['rate']  ## currently, all channels use the same rate
 
     def configure(self):
+        """Have the parent task's devices add their channels, configure clock and trigger, and start the run's accumulators.
+
+        Output channels are settled here, from their waveforms. With partial results on, also sets
+        up chunked reads (see _chunkSize).
+        """
         # defaultAIMode = self.dev.config.get('defaultAIMode', None)
 
         ## Request to all devices that they create the channels they use on this task
@@ -225,20 +230,42 @@ class Task(DeviceTask):
         return chunkSize if chunkSize < self.cmd['numPts'] else None
 
     def _onChunk(self, nRead):
-        """SuperTask chunk handler (reader thread): update input accumulators, then notify the parent task."""
+        """Settle the input accumulators up to sample *nRead*, then notify the parent task (a SuperTask chunk handler)."""
         for acc in self._accumulators.values():
             if acc.isInput:
                 acc.update(self.st.rawChannelData(acc.channel), nRead)
         self.parentTask().notifyPartialData()
 
     def channelLayout(self, channel):
-        """Return *channel*'s ChannelLayout (numOutput, rate, dtype). Valid after configure()."""
+        """Return the length, rate and dtype of *channel*'s getData() output. Valid after configure().
+
+        Parameters
+        ----------
+        channel : str
+            The channel name, as passed to addChannel().
+
+        Returns
+        -------
+        ChannelLayout
+            (numOutput, rate, dtype).
+        """
         return self._accumulators[self.st.absChanName(channel)].layout()
 
     def settledData(self, channel):
         """Return a view of *channel*'s getData() values settled so far; they are final.
 
         Valid after configure(); may be called from any thread.
+
+        Parameters
+        ----------
+        channel : str
+            The channel name, as passed to addChannel().
+
+        Returns
+        -------
+        ndarray
+            The leading values of getData()'s 'data' that are settled; values settled later are
+            not in it.
         """
         acc = self._accumulators[self.st.absChanName(channel)]
         return acc.output[: acc.nSettled]
@@ -251,6 +278,10 @@ class Task(DeviceTask):
         return before, after
 
     def addChannel(self, channel, type, mode=None, **kwargs):
+        """Add *channel* of *type* ('ai', 'ao', 'di', 'do') to the task, with this device's default mode and range.
+
+        Also creates the channel's accumulator, which getData() and settledData() read.
+        """
         ## set default channel mode before adding
         if type == 'ai':
             if mode is None:
@@ -295,7 +326,7 @@ class Task(DeviceTask):
         Completes the channel: values already settled are returned unchanged.
         """
         res = self.st.getResult(channel)
-        return self._accumulators[self.st.absChanName(channel)].finalize(res)
+        return self._accumulators[self.st.absChanName(channel)].settleAndFill(res)
 
     def devName(self):
         return self.dev.name()

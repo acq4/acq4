@@ -25,13 +25,18 @@ class ResultAccumulator:
     units; they are never rewritten. partialResult() and getResult() wrap the buffer without
     copying it, so a partial result's settled values never change.
 
-    *columns* is fn() -> [ResultColumn, ...] in result row order; it is called once per run, when
-    the buffer is first needed (partialResult() or getResult()), and may raise if the task cannot
-    produce a result. *buildInfo* is fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
-    {name: daqTask.getData() result's 'info'}, in column order. Each info carries 'validSamples':
-    the number of samples at the start of the record that hold recorded data.
-
     Calls must not overlap; any thread may make them.
+
+    Parameters
+    ----------
+    columns : callable
+        fn() -> [ResultColumn, ...] in result row order; called once per run, when the buffer is
+        first needed (partialResult() or getResult()). It may raise if the task cannot produce a
+        result.
+    buildInfo : callable
+        fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
+        {name: daqTask.getData() result's 'info'}, in column order. Each info carries
+        'validSamples': the number of samples at the start of the record that hold recorded data.
     """
 
     def __init__(self, columns, buildInfo):
@@ -46,7 +51,7 @@ class ResultAccumulator:
         self._filled = []  # per row: number of leading values copied in
         self._timeValues = None
 
-    def _allocate(self):
+    def _runColumns(self):
         """Return this run's columns, allocating the buffer at the first call."""
         if self._cols is None:
             cols = list(self._columns())
@@ -85,12 +90,16 @@ class ResultAccumulator:
                 self._filled[row] = n
 
     def partialResult(self):
-        """Return a MetaArray over the buffer, settled as far as the DAQ tasks are, or None without columns.
+        """Return the result settled as far as the DAQ tasks are, without waiting for them.
 
-        Its ``settlement`` attribute is a Settlement of each column's settled samples. Its info holds
-        only the Channel and Time axes; values past each column's settlement are undefined.
+        Returns
+        -------
+        MetaArray or None
+            A MetaArray over the buffer, or None if there are no columns. Its ``settlement``
+            attribute is a Settlement of each column's settled samples. Its info holds only the
+            Channel and Time axes; values past each column's settlement are undefined.
         """
-        cols = self._allocate()
+        cols = self._runColumns()
         if not cols:
             return None
         self._fill()
@@ -99,14 +108,23 @@ class ResultAccumulator:
         return result
 
     def getResult(self):
-        """Return the completed result, or None if there are no columns.
+        """Return the completed result; call once the DAQ tasks are stopped.
 
-        Call once the DAQ tasks are stopped. daqTask.getData() settles each column to its full
-        length; the buffer is then filled from settledData() with only the values not yet in it.
-        Raises RuntimeError if a column is still not fully settled. Each call returns a new
-        MetaArray over the same buffer, whose ``settlement`` attribute is a complete Settlement.
+        daqTask.getData() settles each column to its full length; the buffer is then filled from
+        settledData() with only the values not yet in it.
+
+        Returns
+        -------
+        MetaArray or None
+            A new MetaArray over the buffer at each call, or None if there are no columns. Its
+            ``settlement`` attribute is a complete Settlement.
+
+        Raises
+        ------
+        RuntimeError
+            If a column is still not fully settled after getData().
         """
-        cols = self._allocate()
+        cols = self._runColumns()
         if not cols:
             return None
         infos = {}

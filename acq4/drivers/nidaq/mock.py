@@ -11,8 +11,8 @@ from .base import DAQReadTimeout
 READ_LATENCY = 0.02
 
 
-def _expandChannelList(chan):
-    """Expand a DAQmx physical channel string: '/Dev1/ai0:2, /Dev1/ai5' -> ['/Dev1/ai0', ..., '/Dev1/ai5']."""
+def _physicalChannelNames(chan):
+    """Return the channel names in a DAQmx physical channel string: '/Dev1/ai0:2, /Dev1/ai5' -> ['/Dev1/ai0', ..., '/Dev1/ai5']."""
     names = []
     for part in chan.split(','):
         part = part.strip()
@@ -204,17 +204,18 @@ class Task:
     #     return lambda *args: self
 
     def _addChan(self, chan, kargs, nChans):
+        """Record a Create*Chan call: physical channel string *chan*, its options, and its *nChans* virtual channels."""
         first = self.GetTaskNumChans()
         self.chans.append(chan)
         self.chRows.append((first, first + nChans))
         self.chOpts.append(kargs)
 
     def _numLines(self, chan, mode):
-        """Number of virtual channels DAQmx creates for digital lines/ports *chan* in *mode*."""
+        """Return the number of virtual channels DAQmx creates for digital lines/ports *chan* in *mode*."""
         if mode == self.nd.Val_ChanForAllLines:
             return 1
         n = 0
-        for name in _expandChannelList(chan):
+        for name in _physicalChannelNames(chan):
             if '/line' in name:
                 n += 1
             else:  # a whole port: one channel per line
@@ -224,18 +225,22 @@ class Task:
         return n
 
     def CreateAIVoltageChan(self, *args, **kargs):
-        self._addChan(args[0], kargs, len(_expandChannelList(args[0])))
+        """Mock DAQmxCreateAIVoltageChan: add a virtual channel per physical channel in args[0]."""
+        self._addChan(args[0], kargs, len(_physicalChannelNames(args[0])))
         self.mode = 'ai'
 
     def CreateAOVoltageChan(self, *args, **kargs):
-        self._addChan(args[0], kargs, len(_expandChannelList(args[0])))
+        """Mock DAQmxCreateAOVoltageChan: add a virtual channel per physical channel in args[0]."""
+        self._addChan(args[0], kargs, len(_physicalChannelNames(args[0])))
         self.mode = 'ao'
 
     def CreateDIChan(self, *args, **kargs):
+        """Mock DAQmxCreateDIChan: add the virtual channels for lines args[0] in line grouping args[2]."""
         self._addChan(args[0], kargs, self._numLines(args[0], args[2]))
         self.mode = 'di'
 
     def CreateDOChan(self, *args, **kargs):
+        """Mock DAQmxCreateDOChan: add the virtual channels for lines args[0] in line grouping args[2]."""
         self._addChan(args[0], kargs, self._numLines(args[0], args[2]))
         self.mode = 'do'
 
@@ -270,6 +275,10 @@ class Task:
         return len(data)
 
     def read(self, timeout=10.0):
+        """Return (record, nPts), this run's whole (nChans, nPts) record, once the mock clock has produced it.
+
+        Raises DAQReadTimeout if it would not be readable within *timeout* seconds.
+        """
         if not self._waitForSamples(self.nPts, timeout):
             raise DAQReadTimeout(f"samples 0-{self.nPts} not acquired within {timeout} s")
         return (self._record(), self.nPts)
@@ -317,6 +326,7 @@ class Task:
         return data
 
     def _clockName(self):
+        """Return the name of the clock this task runs on: its configured clock, else its native one."""
         return self.nativeClock if self.clock is None else self.clock
 
     def start(self):
@@ -338,6 +348,7 @@ class Task:
             return self.nd.checkClock(self.clock)
 
     def GetTaskNumChans(self):
+        """Return the number of virtual channels, counting each channel of a ranged or port channel string."""
         return self.chRows[-1][1] if self.chRows else 0
 
     def isOutputTask(self):

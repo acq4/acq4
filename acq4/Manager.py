@@ -996,7 +996,7 @@ EMITTER_THREAD_PREFIX = "Task partial results"  # PartialRun emitter thread name
 class PartialRun:
     """One run of a Task's partial results: its emitter thread, and the devices and handlers it calls.
 
-    *tasks* is {devName: DeviceTask}; *handlers* are called with each emission (see
+    *tasks* is {devName: DeviceTask}; *handlers* are called with each delivery (see
     Task.addPartialResultHandler). An exception from a device or handler is logged and ends partial
     results for the run; its final result is unaffected.
     """
@@ -1004,44 +1004,51 @@ class PartialRun:
     def __init__(self, tasks, handlers):
         self._tasks = tasks
         self._handlers = list(handlers)
-        self.startTime = None  # the task's start time, for each emission's 'protocol' entry
+        self.startTime = None  # the task's start time, for each delivery's 'protocol' entry
         self._lastSettlement = {}  # {devName: Settlement} of the devices' last partial results
-        self._changedOnce = set()  # names of the devices some emission passed on as changed
+        self._changedOnce = set()  # names of the devices some delivery passed on as changed
         self._wake = threading.Event()  # set by notify() and stop()
         self._stopRequested = threading.Event()
         self._thread = None  # the emitter thread, once start()ed
 
     def start(self, startTime, interval, name):
-        """Start the emitter thread, which calls emit() when notified and *interval* s after its previous wake.
+        """Start the emitter thread, which calls pollAndDeliver() when notified and *interval* s after its previous wake.
 
-        Waking on the interval delivers components that do not notify (e.g. camera frames). Wakes
-        during an emission merge into one more.
+        *startTime* is the task's start time, passed in each delivery's 'protocol' entry; *name*
+        names the thread. Waking on the interval delivers components that do not notify (e.g.
+        camera frames). Wakes during a delivery merge into one more.
         """
         self.startTime = startTime
         self._thread = threading.Thread(target=self._run, args=(interval,), name=name, daemon=True)
         self._thread.start()
 
     def _run(self, interval):
+        """Emitter thread body: call pollAndDeliver() on each wake (or every *interval* s) until stop().
+
+        An exception is logged and ends the thread, and with it partial results for this run.
+        """
         try:
             while True:
                 self._wake.wait(interval)
                 if self._stopRequested.is_set():
                     return
                 self._wake.clear()
-                self.emit()
+                self.pollAndDeliver()
         except Exception:
             logger.exception("Partial results stopped for this run")
 
     def notify(self):
-        """Wake the emitter thread: a device acquired data. Any thread."""
+        """Wake the emitter thread because a device acquired data. May be called from any thread."""
         self._wake.set()
 
-    def emit(self):
-        """Collect the devices' partial results and pass them, with the names of the changed devices, to the handlers.
+    def pollAndDeliver(self):
+        """Ask each device for its partial result now, and call the handlers with them if any device changed.
 
-        A device has changed if its partial result settled more values than at the previous call;
-        a device's first partial result has changed if it settled any. Skipped unless some device
-        changed. Calls no handler once stop() was called.
+        Blocks while the devices and handlers are called, on the calling thread. Handlers get
+        (result, changed): result is {'protocol': {'startTime': ...}, devName: partial, ...};
+        changed is a frozenset of the names of the devices whose partial result settled more values
+        than at the previous call; a device's first partial result has changed if it settled any.
+        Calls no handler once stop() was called.
         """
         result = {'protocol': {'startTime': self.startTime}}
         changed = set()
@@ -1441,26 +1448,40 @@ class Task:
                 gc.collect()  ## it is often the case that now is a good time to garbage-collect.
 
     def getResult(self):
+        """Stop the task if it is not yet stopped, and return its result: {devName: device result, ...}.
+
+        Raises RuntimeError if the task is still running. Must not be called with taskLock held
+        (see stop()).
+        """
         self.stop()
         return self.result
 
     def addPartialResultHandler(self, fn):
-        """Register fn(result, changed) to receive partial results while this task runs; register before execute().
+        """Register a handler to receive partial results while this task runs.
 
-        *result* has getResult()'s shape, {'protocol': {'startTime': ...}, devName: partial, ...},
-        with every device whose partialResult() returned one (see DeviceTask.partialResult).
-        *changed* is a non-empty frozenset of the names of the devices whose partial results settled
-        more values since the previous call; a device's first partial result counts if it settled
-        any. Handlers are called one at a time on a non-GUI thread, and only when the task has an
-        updateInterval. A handler may keep the partial results and read their settled parts from
-        any thread at any time, and may call any method of this task, including isDone(),
-        getResult() and stop(). stop() waits for a handler call in progress. An exception from a
-        handler is logged and ends partial results for the rest of the run.
+        Register before execute(). Handlers are called only when the task's protocol has an
+        updateInterval, one at a time, on a non-GUI thread. A handler may keep the partial results
+        and read their settled parts from any thread at any time, and may call any method of this
+        task, including isDone(), getResult() and stop(); stop() waits for a handler call in
+        progress. An exception from a handler is logged and ends partial results for the rest of
+        the run.
+
+        Parameters
+        ----------
+        fn : callable
+            Called as ``fn(result, changed)``. *result* has getResult()'s shape,
+            ``{'protocol': {'startTime': ...}, devName: partial, ...}``, with every device whose
+            partialResult() returned one (see DeviceTask.partialResult). *changed* is a non-empty
+            frozenset of the names of the devices whose partial results settled more values since
+            the previous call; a device's first partial result counts if it settled any.
         """
         self._partialHandlers.append(fn)
 
     def notifyPartialData(self):
-        """Wake the emitter: a device acquired data that may settle more of its partial result. Any thread."""
+        """Prompt a partial-result delivery soon, because a device acquired data that may settle more of its partial result.
+
+        May be called from any thread; does nothing visible when partial results are off.
+        """
         self._partialRun.notify()
 
     def _resetPartialResults(self):

@@ -14,10 +14,18 @@ class RepaintThrottle(Qt.QObject):
     A submission at least 1/maxRate s after the previous call is passed on at the next event-loop
     pass; submissions arriving sooner are merged into one call when that interval ends. It limits
     how often fn is called, not how long fn takes. Errors raised by fn propagate to Qt's event loop.
+
+    Parameters
+    ----------
+    fn : callable
+        Called with each passed-on submission's args.
+    maxRate : float
+        The most calls of *fn* per second.
+    parent : QObject or None
+        The QObject parent.
     """
 
     def __init__(self, fn, maxRate=MAX_REPAINT_RATE, parent=None):
-        """*fn* is called with each passed-on submission's args; *parent* is the QObject parent."""
         Qt.QObject.__init__(self, parent)
         self._fn = fn
         self._minInterval = 1.0 / maxRate
@@ -29,7 +37,13 @@ class RepaintThrottle(Qt.QObject):
         self._timer.timeout.connect(self._callFn)
 
     def submit(self, *args):
-        """Replace any pending call with fn(*args) and schedule it."""
+        """Replace any pending call with fn(*args) and schedule it.
+
+        Parameters
+        ----------
+        *args
+            The arguments to call fn with.
+        """
         self._pending = args
         if not self._timer.isActive():
             wait = max(0.0, self._lastCall + self._minInterval - time.perf_counter())

@@ -66,6 +66,7 @@ class NiDAQTask(TaskGui):
             self.stateChanged()
         
     def generateTask(self, params=None):
+        """Return the DAQ task command: the dock's current state."""
         return self.currentState()
         
     def currentState(self):

@@ -12,13 +12,24 @@ class TraceEnvelope:
     """Min/max envelope of a trace that settles from its first sample on, in a fixed number of bins
     spanning the whole record.
 
-    update() folds in only the samples settled since its previous call. x and y are the curve to
-    plot: two points per bin whatever the record length, the bin's max at its first sample's time
-    and its min at its last sample's time; y is NaN for bins with no settled samples.
+    update() folds in only the samples settled since its previous call.
+
+    Parameters
+    ----------
+    time : ndarray
+        The whole record's sample times.
+    nBins : int
+        The number of bins; a record shorter than this gets a bin per sample.
+
+    Attributes
+    ----------
+    x, y : ndarray
+        The curve to plot: two points per bin whatever the record length, the bin's max at its
+        first sample's time and its min at its last sample's time; y is NaN for bins with no
+        settled samples.
     """
 
     def __init__(self, time, nBins=ENVELOPE_BINS):
-        """*time* holds the whole record's sample times; a record shorter than *nBins* gets a bin per sample."""
         n = len(time)
         nBins = min(nBins, n)
         self._starts = (np.arange(nBins) * n) // nBins  # each bin's first sample
@@ -31,8 +42,13 @@ class TraceEnvelope:
     def update(self, data, nSettled):
         """Fold the samples of *data* settled since the previous call into the envelope.
 
-        *data* is the whole record, of which the first *nSettled* samples are settled; only those
-        not yet folded in are read.
+        Parameters
+        ----------
+        data : ndarray
+            The whole record; only its settled samples not yet folded in are read.
+        nSettled : int
+            The number of settled samples at the start of *data*; never less than at the previous
+            call.
         """
         start = self._nFolded
         if nSettled <= start:
@@ -53,19 +69,31 @@ class RunCurve:
     the run is live, then its final data at full resolution.
 
     Each run gets a new curve; curves with final data stay in the plot until it is cleared.
+
+    Parameters
+    ----------
+    plot : PlotWidget or PlotItem
+        The plot to draw in.
     """
 
     def __init__(self, plot):
-        """*plot* is the PlotWidget or PlotItem to draw in."""
         self._plot = plot
         self._curve = None  # the current run's curve, until its final data arrive
         self._envelope = None  # the current run's TraceEnvelope
 
     def showSettled(self, time, data, nSettled, params):
-        """Plot the envelope of the first *nSettled* samples of *data*, sampled at *time*.
+        """Plot the envelope of the first *nSettled* samples of *data* on the current run's curve.
 
-        *time* and *data* span the whole record; samples past *nSettled* are not read. *params*
-        are the run's sequence parameters, passed to the plot with a new curve.
+        Parameters
+        ----------
+        time : ndarray
+            The whole record's sample times.
+        data : ndarray
+            The whole record; samples past *nSettled* are not read.
+        nSettled : int
+            The number of settled samples at the start of *data*.
+        params : dict
+            The run's sequence parameters, passed to the plot with a new curve.
         """
         if self._envelope is None:
             self._envelope = TraceEnvelope(time)
@@ -73,7 +101,17 @@ class RunCurve:
         self._setData(self._envelope.x, self._envelope.y, params)
 
     def showFinal(self, time, data, params):
-        """Plot the run's final *data*, sampled at *time*, on its curve; the next run gets a new curve."""
+        """Plot the run's final data on its curve; the next run gets a new curve.
+
+        Parameters
+        ----------
+        time : ndarray
+            The sample times.
+        data : ndarray
+            The final data.
+        params : dict
+            The run's sequence parameters, passed to the plot with a new curve.
+        """
         self._setData(time, data, params)
         self._curve = None
         self._envelope = None
