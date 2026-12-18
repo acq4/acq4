@@ -23,10 +23,12 @@ class FakeFrame:
         self.dataReads = 0
 
     def data(self):
+        """Return the image data, counting the call."""
         self.dataReads += 1
         return self._data
 
     def info(self):
+        """Return the frame's info: its time, id and exposure."""
         return self._info
 
 
@@ -48,15 +50,15 @@ class FakeFuture:
         self._frames.extend(frames)
 
     def peekAtResult(self):
+        """Return a copy of the list of frames arrived so far, as FrameAcquisitionFuture does."""
         return self._frames[:]
 
-    def framesSoFar(self):
-        return self._frames
-
     def stop(self):
+        """Mark the acquisition done."""
         self.is_done = True
 
     def wait(self, timeout=None):
+        """Return the frames arrived so far."""
         return self._frames
 
 
@@ -68,9 +70,11 @@ class FakeFixedFuture:
         self.is_done = False
 
     def stop(self):
+        """Mark the acquisition done."""
         self.is_done = True
 
     def wait(self, timeout=None):
+        """Return every frame."""
         return self._frames
 
 
@@ -89,7 +93,8 @@ class SyntheticDaq:
     in *channels* ('exposure' holds *exposure*, any other row zeros), whose settled prefix the test
     advances with settle().
 
-    *data* is the accumulator's result buffer. Its unsettled samples hold an alternating 0/1
+    *data* is the accumulator's result buffer, writable (results are read-only views of it), so
+    tests can plant garbage in samples already examined. Its unsettled samples hold an alternating 0/1
     pattern, so a task that read them would find exposure edges there. getResult() settles every
     sample; *final* is the result it returned, None before.
     """
@@ -98,7 +103,7 @@ class SyntheticDaq:
         self.channels = tuple(channels)
         self.full = np.vstack([exposure if ch == 'exposure' else np.zeros_like(exposure) for ch in self.channels])
         self._run = FakeDaqRun(dict(zip(self.channels, self.full)), RATE, units=None)
-        self.data = self._run.partial().asarray()  # nothing settled yet
+        self.data = self._run.accumulator._buffer  # nothing settled yet
         self.data[:] = np.arange(self.full.shape[1]) % 2
         self.nSettled = 0
         self.final = None
@@ -111,8 +116,8 @@ class SyntheticDaq:
         """Return the accumulator's partial result at the current settled count."""
         return self._run.partial(**dict.fromkeys(self.channels, self.nSettled))
 
-    def getResult(self):
-        """Return the accumulator's final result, every sample settled, and keep it in *final*."""
+    def getResult(self, buildInfo):
+        """Return the accumulator's final result, every sample settled, and keep it in *final*; *buildInfo* is ignored."""
         self.final = self._run.final()
         return self.final
 
@@ -121,9 +126,11 @@ class NoDaq:
     """The accumulator of a camera task that records no DAQ channels."""
 
     def partialResult(self):
+        """Return None: no DAQ channels."""
         return None
 
-    def getResult(self):
+    def getResult(self, buildInfo):
+        """Return None: no DAQ channels."""
         return None
 
 
@@ -136,9 +143,11 @@ class FakeCameraDev:
         self.calls = []
 
     def stop(self, block=False):
+        """Record the call."""
         self.calls.append('stop')
 
     def start(self, block=False):
+        """Record the call."""
         self.calls.append('start')
 
 

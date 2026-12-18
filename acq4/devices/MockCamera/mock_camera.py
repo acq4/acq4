@@ -601,6 +601,7 @@ class MockCameraTask(CameraTask):
             self._DAQCmd["exposure"]["lowLevelConf"] = {"mockFunc": self.makeExpWave}
         self.frameTimes = []
         self._exposures = []  # (time, exposure) per frame generated from start() to stop()
+        self._firstPulse = 0  # index in _exposures of the first pulse a later makeExpWave() call can overlap
 
     def getStartOrder(self):
         """Return CameraTask's start order, with the exposure channel's DAQ started after this task.
@@ -621,6 +622,7 @@ class MockCameraTask(CameraTask):
         which clears it. A task reserves its camera, so no other task's log is set meanwhile.
         """
         self._exposures = []
+        self._firstPulse = 0
         self.dev._exposureLog = self._exposures
         try:
             CameraTask.start(self)
@@ -639,21 +641,34 @@ class MockCameraTask(CameraTask):
         """Return samples [start, stop) of a simulated exposure signal: 1 while a frame is exposed.
 
         A mock DAQ mockFunc: the signal has *numPts* samples at *sampleRate*, sample 0 acquired at
-        time *clockStart*. The mock DAQ asks for samples once they are acquired; frames are logged
-        as they are generated, with times no earlier than that, so each call sees every frame
-        exposed in the samples it covers.
+        time *clockStart*. The mock DAQ asks for samples in increasing order, once they are
+        acquired plus its READ_LATENCY; frames are logged as they are generated, with times no
+        earlier than their generation. So each call sees every frame exposed in the samples it
+        covers, provided the camera thread logs each frame within READ_LATENCY of its time.
+
+        Pulses that ended before a call's samples are skipped by later calls, so each logged frame
+        is visited about once per run.
         """
+        data = np.zeros(stop - start, dtype=np.uint8)
         if self.fixedFrameCount is None:
-            # (first sample, length) of each frame's pulse
-            pulses = [(int((t - clockStart) * sampleRate), int((exp - 0.1e-3) * sampleRate)) for t, exp in list(self._exposures)]
+            log = self._exposures
+            i = self._firstPulse
+            while i < len(log):
+                t, exp = log[i]
+                i0 = int((t - clockStart) * sampleRate)  # the pulse's first sample
+                if i0 >= stop:
+                    break  # this and later pulses start after the requested samples
+                i1 = i0 + int((exp - 0.1e-3) * sampleRate)
+                if i1 <= start and i == self._firstPulse:
+                    self._firstPulse += 1  # ended before these samples, so before any later call's
+                data[max(i0 - start, 0) : max(i1 - start, 0)] = 1
+                i += 1
         else:
             n = self.fixedFrameCount
             length = int((self.dev.getParam("exposure") - 0.1e-3) * sampleRate)
             minLength = max(numPts - length, length * n)
-            pulses = [(i0, length) for i0 in np.linspace(1, minLength - 2, n, dtype=int)]
-        data = np.zeros(stop - start, dtype=np.uint8)
-        for i0, length in pulses:
-            data[max(i0 - start, 0) : max(i0 + length - start, 0)] = 1
+            for i0 in np.linspace(1, minLength - 2, n, dtype=int):
+                data[max(i0 - start, 0) : max(i0 + length - start, 0)] = 1
         return data
 
 

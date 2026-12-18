@@ -181,7 +181,7 @@ def test_fixed_frame_count_has_no_partial_frames():
     daq.settle(NPTS // 2)
     res = task.partialResult()
     assert res.settlement.counts == {**fullySettled(daq.channels, NPTS // 2), 'frames': 0} and res.frames() == []
-    assert res.daqResult().asarray() is daq.data
+    assert np.shares_memory(res.daqResult().asarray(), daq.data)
     final = task.getResult()
     assert final.frames() == frames and res.frames() == []
 

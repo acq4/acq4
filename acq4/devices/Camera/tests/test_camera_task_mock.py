@@ -156,7 +156,9 @@ def test_exposure_trace_has_every_frame_pulse(rig, interval, monkeypatch):
     assert len(expected) >= 4
     np.testing.assert_array_equal(onEdges(exposureTrace(final)), expected)
     # computed again in one piece now that the run is over: reading in pieces changed nothing
-    wave = makeExpWave(task.tasks['Camera'], NPTS, RATE, 0, NPTS, clockStart)
+    camTask = task.tasks['Camera']
+    camTask._firstPulse = 0  # makeExpWave() skips pulses before earlier calls' samples; start over
+    wave = makeExpWave(camTask, NPTS, RATE, 0, NPTS, clockStart)
     np.testing.assert_array_equal(exposureTrace(final), wave)
 
 

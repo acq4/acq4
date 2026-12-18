@@ -5,7 +5,8 @@ from . import SuperTask
 from .base import DAQReadTimeout, checkReadIntoBuffer
 
 # s; input samples become readable this long after they are acquired, like a device's transfer
-# latency. It gives mockFuncs that depend on events (e.g. camera frames) time to see them.
+# latency. It is the margin that mockFuncs depending on events (e.g. camera frames) rely on: an
+# event logged later than READ_LATENCY after its time can be missed by the read covering it.
 READ_LATENCY = 0.02
 
 
@@ -274,17 +275,13 @@ class Task:
     def _waitUntilReadable(self, nSamples, timeout):
         """Sleep until the first *nSamples* are readable; return the clock's start time.
 
-        Raises DAQReadTimeout after *timeout* seconds if they would not be readable by then.
+        Raises DAQReadTimeout after *timeout* seconds if they are not readable by then.
         """
         deadline = time.time() + timeout
         while self._readableAt(time.time()) < nSamples:
-            clock = self.nd.clocks.get(self._clockName())
-            readyAt = np.inf if clock is None else clock[0] + READ_LATENCY + nSamples / self.rate
-            now = time.time()
-            if readyAt > deadline:
-                time.sleep(max(0.0, deadline - now))
+            if time.time() >= deadline:
                 raise DAQReadTimeout(f"samples 0-{nSamples} not acquired within {timeout} s")
-            time.sleep(max(readyAt - now, 1e-4))  # at least a little: float rounding may leave one sample short
+            time.sleep(1e-3)
         return self.nd.clocks[self._clockName()][0]
 
     def _clockName(self):
