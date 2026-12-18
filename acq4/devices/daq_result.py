@@ -19,7 +19,7 @@ class ResultColumn(NamedTuple):
 
 
 class ResultAccumulator:
-    """A DAQ device task's result: one buffer per run, rows = columns in device units.
+    """One run's result of a DAQ device task: one buffer, rows = columns in device units.
 
     Values are copied in once, as the DAQ tasks settle them (settledData()), mapped to device
     units; they are never rewritten. partialResult() and getResult() wrap the buffer without
@@ -29,49 +29,41 @@ class ResultAccumulator:
 
     Parameters
     ----------
-    columns : callable
-        fn() -> [ResultColumn, ...] in result row order; called once per run, when the buffer is
-        first needed (partialResult() or getResult()). It may raise if the task cannot produce a
-        result.
+    columns : list of ResultColumn
+        The result's rows, in order. Their DAQ tasks must be configured, so that their channel
+        layouts are known; the buffer is allocated here.
     buildInfo : callable
         fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
         {name: daqTask.getData() result's 'info'}, in column order. Each info carries
         'validSamples': the number of samples at the start of the record that hold recorded data.
+
+    Raises
+    ------
+    ValueError
+        If the columns' DAQ channels have different lengths.
     """
 
     def __init__(self, columns, buildInfo):
-        self._columns = columns
+        self._cols = list(columns)
         self._buildInfo = buildInfo
-        self.reset()
-
-    def reset(self):
-        """Forget the previous run's result; the next call allocates a new buffer."""
-        self._cols = None  # [ResultColumn] for this run, once allocated
-        self._buffer = None  # (len(_cols), nSamples) array
-        self._filled = []  # per row: number of leading values copied in
+        self._filled = [0] * len(self._cols)  # per row: number of leading values copied in
+        self._buffer = None  # (len(_cols), nSamples) array, if there are columns
         self._timeValues = None
-
-    def _runColumns(self):
-        """Return this run's columns, allocating the buffer at the first call."""
-        if self._cols is None:
-            cols = list(self._columns())
-            if cols:
-                layouts = [col.daqTask.channelLayout(col.channel) for col in cols]
-                lengths = {layout.numOutput for layout in layouts}
-                if len(lengths) != 1:
-                    raise ValueError(f"channels have different lengths {sorted(lengths)}")
-                n = lengths.pop()
-                dtype = np.result_type(
-                    *[
-                        np.asarray(col.mapping(np.zeros(1, dtype=layout.dtype))).dtype
-                        for col, layout in zip(cols, layouts)
-                    ]
-                )
-                self._buffer = np.empty((len(cols), n), dtype=dtype)
-                self._filled = [0] * len(cols)
-                self._timeValues = np.linspace(0, float(n - 1) / float(layouts[0].rate), n)
-            self._cols = cols
-        return self._cols
+        if not self._cols:
+            return
+        layouts = [col.daqTask.channelLayout(col.channel) for col in self._cols]
+        lengths = {layout.numOutput for layout in layouts}
+        if len(lengths) != 1:
+            raise ValueError(f"channels have different lengths {sorted(lengths)}")
+        n = lengths.pop()
+        dtype = np.result_type(
+            *[
+                np.asarray(col.mapping(np.zeros(1, dtype=layout.dtype))).dtype
+                for col, layout in zip(self._cols, layouts)
+            ]
+        )
+        self._buffer = np.empty((len(self._cols), n), dtype=dtype)
+        self._timeValues = np.linspace(0, float(n - 1) / float(layouts[0].rate), n)
 
     def _axes(self):
         """Return new Channel and Time axes for a result wrapping the buffer."""
@@ -99,12 +91,11 @@ class ResultAccumulator:
             attribute is a Settlement of each column's settled samples. Its info holds only the
             Channel and Time axes; values past each column's settlement are undefined.
         """
-        cols = self._runColumns()
-        if not cols:
+        if not self._cols:
             return None
         self._fill()
         result = MetaArray(self._buffer, info=self._axes() + [{}])
-        result.settlement = Settlement({col.name: n for col, n in zip(cols, self._filled)})
+        result.settlement = Settlement({col.name: n for col, n in zip(self._cols, self._filled)})
         return result
 
     def getResult(self):
@@ -124,28 +115,31 @@ class ResultAccumulator:
         RuntimeError
             If a column is still not fully settled after getData().
         """
-        cols = self._runColumns()
-        if not cols:
+        if not self._cols:
             return None
         infos = {}
-        for col in cols:
+        for col in self._cols:
             res = col.daqTask.getData(col.channel)
             res['info']['validSamples'] = int(len(res['data']))
             infos[col.name] = res['info']
         self._fill()
         n = self._buffer.shape[1]
-        for col, filled in zip(cols, self._filled):
+        for col, filled in zip(self._cols, self._filled):
             if filled != n:
                 raise RuntimeError(
                     f"DAQ column {col.name!r} is settled to {filled} of {n} samples after getData()"
                 )
         result = MetaArray(self._buffer, info=self._axes() + [self._buildInfo(infos)])
-        result.settlement = Settlement(dict.fromkeys([col.name for col in cols], n), complete=True)
+        result.settlement = Settlement(dict.fromkeys([col.name for col in self._cols], n), complete=True)
         return result
 
 
 def channelRow(result, name):
     """Return channel *name*'s samples in a DAQ device task's *result* as a plain ndarray view, not a copy.
+
+    Use it on paths that run per partial result or per repaint: result[name] and
+    result['Channel': name] build a MetaArray whose info copies the Time axis values, a full-length
+    copy each call.
 
     Parameters
     ----------
@@ -158,8 +152,5 @@ def channelRow(result, name):
     -------
     ndarray
         Row *name* of ``result.asarray()``.
-
-    For paths that run per partial result or per repaint: result[name] and result['Channel': name]
-    build a MetaArray whose info copies the Time axis values, a full-length copy each call.
     """
     return result.asarray()[result.listColumns('Channel').index(name)]

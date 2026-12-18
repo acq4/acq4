@@ -280,7 +280,7 @@ class DAQGenericTask(DeviceTask):
         self._DAQCmd = cmd
         ## Stores the list of channels that will generate or acquire buffered samples
         self.bufferedChannels = []
-        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo)
+        self._resultAcc = None  # this run's ResultAccumulator, once _accumulator() built it
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
@@ -296,7 +296,7 @@ class DAQGenericTask(DeviceTask):
 
         prof = Profiler('DAQGenericTask.configure', disabled=True)
         ## per-run state; createChannels() fills it once per DAQ task
-        self._resultAcc.reset()
+        self._resultAcc = None
         self.daqTasks = {}
         self.bufferedChannels = []
         self.mapping = self.dev.getMapping(chans=list(
@@ -430,11 +430,21 @@ class DAQGenericTask(DeviceTask):
         Each call returns a new MetaArray over the run's result buffer, with a complete
         ``settlement`` (see ResultAccumulator.getResult).
         """
-        return self._resultAcc.getResult()
+        return self._accumulator().getResult()
 
     def partialResult(self):
         """Return the recorded channels settled so far as a MetaArray with a ``settlement``, or None if none are buffered."""
-        return self._resultAcc.partialResult()
+        return self._accumulator().partialResult()
+
+    def _accumulator(self):
+        """Return this run's ResultAccumulator, building it at the run's first result call.
+
+        Not built in configure(), which runs before the DAQ tasks are configured (see
+        getConfigOrder), nor in start(), which subclasses may override without calling it.
+        """
+        if self._resultAcc is None:
+            self._resultAcc = ResultAccumulator(self._resultColumns(), self._resultInfo)
+        return self._resultAcc
 
     def _resultColumns(self):
         """Return a ResultColumn per buffered channel, in result order."""

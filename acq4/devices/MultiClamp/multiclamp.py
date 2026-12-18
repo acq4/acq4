@@ -2,6 +2,8 @@ import functools
 import logging
 import time
 
+import numpy as np
+
 from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.PatchClamp import PatchClamp
 from pyqtgraph import multiprocess
@@ -414,15 +416,6 @@ class MultiClamp(PatchClamp):
         return self.config[f'{channel}Channel']['device']
 
 
-def _scaled(scale, data):
-    """Return *data* times *scale*: a column's mapping to device units.
-
-    Bound per column with functools.partial(_scaled, scale) in MultiClampTask._resultColumns; a
-    lambda there would see the loop's last scale instead of its own column's.
-    """
-    return data * scale
-
-
 class MultiClampTask(DeviceTask):
     recordParams = [
         'BridgeBalEnable',
@@ -456,7 +449,7 @@ class MultiClampTask(DeviceTask):
 
         self.usedChannels = None
         self.daqTasks = {}
-        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo)
+        self._resultAcc = None  # this run's ResultAccumulator, once _accumulator() built it
 
         ## Sanity checks and default values for command:
         
@@ -474,7 +467,7 @@ class MultiClampTask(DeviceTask):
 
     def configure(self):
         """Sets the state of a remote multiclamp to prepare for a program run."""
-        self._resultAcc.reset()
+        self._resultAcc = None
         #from debug import Profiler
         #prof = Profiler()
         ## Set state of clamp
@@ -580,11 +573,21 @@ class MultiClampTask(DeviceTask):
         Each call returns a new MetaArray over the run's result buffer, with a complete
         ``settlement`` (see ResultAccumulator.getResult).
         """
-        return self._resultAcc.getResult()
+        return self._accumulator().getResult()
 
     def partialResult(self):
         """Return the recorded channels settled so far as a MetaArray with a ``settlement``."""
-        return self._resultAcc.partialResult()
+        return self._accumulator().partialResult()
+
+    def _accumulator(self):
+        """Return this run's ResultAccumulator, building it at the run's first result call.
+
+        Not built in configure(), which runs before the DAQ tasks are configured (see
+        getConfigOrder).
+        """
+        if self._resultAcc is None:
+            self._resultAcc = ResultAccumulator(self._resultColumns(), self._resultInfo)
+        return self._resultAcc
 
     def _resultColumns(self):
         """Return a ResultColumn per used channel, in result order."""
@@ -604,7 +607,7 @@ class MultiClampTask(DeviceTask):
                 units=units,
                 daqTask=self.daqTasks[ch],
                 channel=chConf['channel'],
-                mapping=functools.partial(_scaled, scale),
+                mapping=functools.partial(np.multiply, scale),
             ))
         return columns
 

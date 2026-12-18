@@ -404,7 +404,7 @@ class _FakeDaqTask:
 
 
 def _accumulator(daqTask, names=('a', 'b')):
-    columns = lambda: [ResultColumn(name, 'V', daqTask, name, lambda x: x * 2) for name in names]
+    columns = [ResultColumn(name, 'V', daqTask, name, lambda x: x * 2) for name in names]
     return ResultAccumulator(columns, lambda infos: {})
 
 
