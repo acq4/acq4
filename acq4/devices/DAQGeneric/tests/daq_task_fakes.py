@@ -10,7 +10,10 @@ from acq4.tests.task_fakes import readerThreads, waitUntil
 
 
 class _WaveTask(NiDAQTask):
+    """NiDAQ task whose channels in its device's *waves* get those functions as mock data."""
+
     def addChannel(self, channel, type, mode=None, **kwargs):
+        """Add *channel* as NiDAQTask does, with its wave as mockFunc unless the caller gave one."""
         if channel in self.dev.waves and 'mockFunc' not in kwargs:
             kwargs['mockFunc'] = self.dev.waves[channel]
         return NiDAQTask.addChannel(self, channel, type, mode, **kwargs)

@@ -4,15 +4,19 @@ import logging
 
 import numpy as np
 
-from MetaArray import MetaArray, axis
 from acq4.devices.Camera.Camera import CameraTask
-from acq4.util.partial_results import Settlement
+from acq4.devices.tests.daq_result_fakes import FakeDaqRun
 
 RATE = 10_000.0
 NPTS = 2000
 
 
 class FakeFrame:
+    """A camera Frame stand-in: data filled with its *index*, and info with its *time*.
+
+    dataReads counts the calls of data(), so tests can tell whether a result read the image data.
+    """
+
     def __init__(self, index, time, shape=(4, 3)):
         self._data = np.full(shape, index, dtype=np.uint16)
         self._info = {'time': time, 'id': index, 'exposure': 1e-3}
@@ -81,55 +85,41 @@ def pulseTrace(pulses, npts=NPTS, startHigh=False):
 
 
 class SyntheticDaq:
-    """Stands in for a DAQ device task's ResultAccumulator: a row per channel in *channels* ('exposure'
-    holds *exposure*, any other row zeros) whose settled prefix the test advances.
+    """A camera task's DAQ results: a real ResultAccumulator (see FakeDaqRun) with a row per channel
+    in *channels* ('exposure' holds *exposure*, any other row zeros), whose settled prefix the test
+    advances with settle().
 
-    partialResult() wraps the one buffer, *data*, with the current settlement; unsettled samples are
-    undefined (here an alternating 0/1 pattern). getResult() settles everything and returns *final*, a
-    complete result over the same buffer.
+    *data* is the accumulator's result buffer. Its unsettled samples hold an alternating 0/1
+    pattern, so a task that read them would find exposure edges there. getResult() settles every
+    sample; *final* is the result it returned, None before.
     """
 
     def __init__(self, exposure, channels=('trigger', 'exposure')):
         self.channels = tuple(channels)
         self.full = np.vstack([exposure if ch == 'exposure' else np.zeros_like(exposure) for ch in self.channels])
-        self.data = np.empty_like(self.full)
+        self._run = FakeDaqRun(dict(zip(self.channels, self.full)), RATE, units=None)
+        self.data = self._run.partial().asarray()  # nothing settled yet
         self.data[:] = np.arange(self.full.shape[1]) % 2
         self.nSettled = 0
-        self.final = self.complete(self.data)
-
-    def complete(self, data):
-        """A complete result over *data*, laid out as this DAQ's results."""
-        return self._result(data, data.shape[1], complete=True)
-
-    def _result(self, data, nSettled, complete=False):
-        result = MetaArray(data, info=self._info())
-        result.settlement = Settlement({ch: nSettled for ch in self.channels}, complete)
-        return result
-
-    def _info(self):
-        n = self.full.shape[1]
-        return [
-            axis(name='Channel', cols=[(ch, None) for ch in self.channels]),
-            axis(name='Time', units='s', values=np.linspace(0, float(n - 1) / RATE, n)),
-            {'DAQ': {ch: {} for ch in self.channels}},
-        ]
+        self.final = None
 
     def settle(self, n):
-        n = min(n, self.full.shape[1])
-        if n > self.nSettled:
-            self.data[:, self.nSettled:n] = self.full[:, self.nSettled:n]
-            self.nSettled = n
+        """Settle every channel's first *n* samples (no fewer than already settled)."""
+        self.nSettled = max(self.nSettled, min(n, self.full.shape[1]))
 
-    # ResultAccumulator interface used by DAQGenericTask
     def partialResult(self):
-        return self._result(self.data, self.nSettled)
+        """Return the accumulator's partial result at the current settled count."""
+        return self._run.partial(**dict.fromkeys(self.channels, self.nSettled))
 
     def getResult(self):
-        self.settle(self.full.shape[1])
+        """Return the accumulator's final result, every sample settled, and keep it in *final*."""
+        self.final = self._run.final()
         return self.final
 
 
 class NoDaq:
+    """The accumulator of a camera task that records no DAQ channels."""
+
     def partialResult(self):
         return None
 
@@ -138,6 +128,8 @@ class NoDaq:
 
 
 class FakeCameraDev:
+    """The parts of a Camera that CameraTask.getResult() uses; *calls* records stop() and start()."""
+
     logger = logging.getLogger('acq4.tests.fakeCamera')
 
     def __init__(self):

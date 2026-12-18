@@ -34,6 +34,8 @@ HOLDING = {'VC': -0.065, 'IC': 0.0, 'I=0': 0.0}  # FakeMultiClamp's holding leve
 
 
 def wave(phase):
+    """Return fn(n, rate): a 25 Hz sine at *phase* plus fixed pseudo-random noise, a mock input's data."""
+
     def fn(n, rate):
         t = np.arange(n) / rate
         return 0.3 + 0.4 * np.sin(2 * np.pi * 25 * t + phase) + 0.01 * np.random.default_rng(n).standard_normal(n)
@@ -41,6 +43,8 @@ def wave(phase):
 
 
 class _FakeMC:
+    """The MultiClamp commander connection: keeps set parameters; getParams() returns 0, 1, 2, ... in order."""
+
     def __init__(self):
         self.params = {}
 
@@ -101,6 +105,7 @@ class FakeMultiClamp:
 
 @pytest.fixture
 def rig():
+    """Return (FakeManager, FakeMultiClamp 'Clamp1') over a mock-driver DAQ with waves on AI0 and AI1."""
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: wave(0.0), AI1: wave(2.0)})
     clamp = FakeMultiClamp(dm)
@@ -108,6 +113,8 @@ def rig():
 
 
 def command(mode='VC', daqCmd=None, interval=INTERVAL, **clampCmd):
+    """Return a Manager.Task command running Clamp1 in *mode* with *clampCmd*, with partial results
+    every *interval* s if it is not None; *daqCmd* adds to the DAQ's command."""
     protocol = {'duration': NPTS / RATE}
     if interval is not None:
         protocol['updateInterval'] = interval
@@ -116,10 +123,12 @@ def command(mode='VC', daqCmd=None, interval=INTERVAL, **clampCmd):
 
 
 def vcCommand():
+    """Return a VC command: -65 mV with 10 mV steps every 3000 samples."""
     return -0.065 + 0.01 * ((np.arange(NPTS) // 3000) % 2)
 
 
 def icCommand():
+    """Return an IC command: 0 with 100 pA steps every 3000 samples."""
     return 100e-12 * ((np.arange(NPTS) // 3000) % 2)
 
 
@@ -134,6 +143,7 @@ CASES = {
 
 
 def expectedColumns(case):
+    """Return the result's column names for *case*, in order."""
     cols = ['primary']
     if case.get('recordSecondary', True):
         cols.append('secondary')

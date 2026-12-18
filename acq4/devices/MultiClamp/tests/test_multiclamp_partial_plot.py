@@ -1,11 +1,12 @@
-"""The primary signal's run curve in the MultiClamp task dock, driven by hand-built partial results."""
+"""The primary signal's run curve in the MultiClamp task dock, driven by partial results of a fake DAQ run."""
 
 import numpy as np
 import pyqtgraph as pg
 import pytest
 
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
-from acq4.tests.task_gui_fakes import FakeTaskRunner, assertShowsSettled, disposeDock, dockResult
+from acq4.devices.tests.daq_result_fakes import FakeDaqRun
+from acq4.tests.task_gui_fakes import FakeDaqDock, FakeTaskRunner, assertShowsSettled, disposeDock
 from acq4.util import Qt
 from acq4.util.run_curve import PEN
 
@@ -13,14 +14,9 @@ N = 1000
 RATE = 10e3
 
 
-class _FakeDaqGui(Qt.QObject):
-    sigChanged = Qt.Signal(object)
-
-    def currentState(self):
-        return {'rate': RATE, 'numPts': N}
-
-
 class _FakeClamp(Qt.QObject):
+    """The parts of a MultiClamp device its task dock uses, with a fixed state."""
+
     sigStateChanged = Qt.Signal(object)
     sigHoldingChanged = Qt.Signal(object, object)
 
@@ -47,12 +43,14 @@ def _makeResult(seed=0, complete=False, **settled):
     """A partial result with *settled* counts (others 0), or the final one; equal *seed* gives equal data."""
     data = np.random.default_rng(seed).normal(size=(3, N))
     channels = ['primary', 'secondary', 'command']
-    return dockResult(data, channels, RATE, settled, complete, info={'ClampState': {}, 'DAQ': {}})
+    run = FakeDaqRun(dict(zip(channels, data)), RATE, info={'ClampState': {}, 'DAQ': {}})
+    return run.final() if complete else run.partial(**settled)
 
 
 @pytest.fixture
 def dock(qtbot):
-    runner = FakeTaskRunner(devices={'DAQ': _FakeDaqGui()})
+    """A MultiClamp task dock over a fake clamp and DAQ dock."""
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, N)})
     dev = _FakeClamp()
     gui = MultiClampTaskGui(dev, runner)
     gui._fakes = (runner, dev)

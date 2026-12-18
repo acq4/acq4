@@ -21,8 +21,8 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
     runTask,
 )
 from acq4.tests.task_fakes import FakeManager, emitterThreads, readerThreads, waitUntil
-from acq4.devices.NiDAQ.accumulator import ChannelLayout
 from acq4.devices.daq_result import ResultAccumulator, ResultColumn
+from acq4.devices.tests.daq_result_fakes import FakeDaqTask
 
 RATE = 100_000.0
 NPTS = 18_000  # 0.18 s; divisible by every downsampling factor used here
@@ -43,6 +43,8 @@ DAQ_VARIANTS = {
 
 
 def aiWave(phase):
+    """Return fn(n, rate): a 40 Hz sine at *phase* plus fixed pseudo-random noise, a mock analog input's data."""
+
     def fn(n, rate):
         t = np.arange(n) / rate
         return -0.81 + 0.5 * np.sin(2 * np.pi * 40 * t + phase) + 0.02 * np.random.default_rng(n).standard_normal(n)
@@ -50,6 +52,7 @@ def aiWave(phase):
 
 
 def diWave(n, rate):
+    """Return *n* digital input samples with line 1 toggling every 17 samples."""
     return ((np.arange(n) // 17) % 2) * 2
 
 
@@ -64,6 +67,7 @@ CHANNELS = {
 
 @pytest.fixture
 def rig():
+    """Return (FakeManager, the DAQGeneric 'Gen' with CHANNELS) over a mock-driver DAQ with waves on the inputs."""
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: aiWave(0.0), AI1: aiWave(1.0), DI: diWave})
     gen = DAQGeneric(dm, {'channels': {k: dict(v) for k, v in CHANNELS.items()}}, 'Gen')
@@ -71,6 +75,7 @@ def rig():
 
 
 def genCommand(channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS):
+    """Return Gen's command: record each input of *channels*, and give each output an *npts* command waveform."""
     cmd = {}
     for ch in channels:
         if CHANNELS[ch]['type'] in ('ai', 'di'):
@@ -83,6 +88,8 @@ def genCommand(channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS):
 
 
 def taskCommand(daqCmd=None, interval=None, channels=('In0', 'In1', 'Dig', 'Out', 'DOut'), npts=NPTS):
+    """Return a Manager.Task command running Gen's *channels* for *npts* samples, with partial results
+    every *interval* s if it is not None; *daqCmd* adds to the DAQ's command."""
     protocol = {'duration': npts / RATE}
     if interval is not None:
         protocol['updateInterval'] = interval
@@ -382,35 +389,9 @@ def test_device_units_are_only_read_on_the_task_thread():
 # ---- ResultAccumulator over a fake DAQ task ----------------------------------------------------
 
 
-class _FakeDaqTask:
-    """Columns of *n* samples settled as far as *settled* says; getData() settles them all unless *finalizes* is False."""
-
-    def __init__(self, n, finalizes=True):
-        self.data = np.arange(float(n))
-        self.n = n
-        self.settled = 0
-        self.finalizes = finalizes
-
-    def channelLayout(self, channel):
-        return ChannelLayout(self.n, RATE, np.dtype(np.float64))
-
-    def settledData(self, channel):
-        return self.data[: self.settled]
-
-    def getData(self, channel):
-        if self.finalizes:
-            self.settled = self.n
-        return {'data': self.data, 'info': {}}
-
-
-def _accumulator(daqTask, names=('a', 'b')):
-    columns = [ResultColumn(name, 'V', daqTask, name, lambda x: x * 2) for name in names]
-    return ResultAccumulator(columns, lambda infos: {})
-
-
 def test_get_result_raises_if_get_data_does_not_settle_every_column():
-    daqTask = _FakeDaqTask(100, finalizes=False)
-    daqTask.settled = 60
-    acc = _accumulator(daqTask, names=('a',))
+    daqTask = FakeDaqTask({'a': np.arange(100.0)}, RATE, finalizes=False)
+    daqTask.settled['a'] = 60
+    acc = ResultAccumulator([ResultColumn('a', 'V', daqTask, 'a', np.asarray)], lambda infos: {})
     with pytest.raises(RuntimeError, match="column 'a'.*60 of 100"):
         acc.getResult()

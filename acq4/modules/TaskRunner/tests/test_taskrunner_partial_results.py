@@ -38,6 +38,7 @@ class _StreamingDeviceTask(DeviceTask):
         self._reader = None
 
     def partialResult(self):
+        """Return a Snapshot of the chunks acquired so far, or raise if *failPartial*."""
         n = self.acquired
         if n == self.nPartials or self.failPartial:  # a failing device is asked only once
             self._collected.set()
@@ -46,10 +47,12 @@ class _StreamingDeviceTask(DeviceTask):
         return Snapshot({'ch': n})
 
     def start(self):
+        """Start the reader thread."""
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
 
     def _read(self):
+        """Reader thread body: acquire the chunks, then wait until a partial with all of them was collected."""
         parent = self.parentTask()
         for i in range(self.nPartials):
             self.acquired = i + 1
@@ -79,6 +82,7 @@ class _FakeManager(FakeManager):
         self.tasks = []
 
     def createTask(self, cmd):
+        """Return a real Manager.Task for *cmd*, kept in *tasks*."""
         task = ManagerTask(self, cmd)
         self.tasks.append(task)
         return task
@@ -120,6 +124,7 @@ class _RecordingTaskGui(TaskGui):
 
 
 def _addDock(runner, name, gui):
+    """Add *gui* to *runner* as device *name*'s dock and to the current task; return *gui*."""
     dock = Qt.QDockWidget(name)
     dock.setWidget(gui)
     runner.docks[name] = dock
@@ -129,6 +134,7 @@ def _addDock(runner, name, gui):
 
 @pytest.fixture
 def runner(qtbot, tmp_path, monkeypatch):
+    """A TaskRunner over a _FakeManager with one streaming device, 'Dev'."""
     manager = _FakeManager(str(tmp_path), devNames=['Dev'])
     monkeypatch.setattr("acq4.Manager.Manager.single", manager, raising=False)
     # the window's Log button would otherwise create the process-wide log window, whose handler
@@ -148,6 +154,7 @@ def runner(qtbot, tmp_path, monkeypatch):
 # ---- TaskThread ------------------------------------------------------------------------------
 
 def _runThread(qtbot, manager, cmd):
+    """Run *cmd* on a TaskThread over *manager*; return what it emitted: partial frames, their threads, and frames."""
     thread = TaskThread(SimpleNamespace(manager=manager, _reduceMemoryUsage=False))
     rec = SimpleNamespace(partials=[], partialThreads=set(), frames=[])
 
@@ -164,6 +171,7 @@ def _runThread(qtbot, manager, cmd):
 
 
 def _cmd(protocol=None, **devCmd):
+    """Return a task command for 'Dev' with *devCmd*, its protocol defaults updated by *protocol*."""
     return {'protocol': {'duration': 0.0, 'cycleTime': 0.0, 'timeout': None, **(protocol or {})}, 'Dev': devCmd}
 
 
@@ -433,6 +441,8 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
 # ---- AnalysisModule --------------------------------------------------------------------------
 
 class _RecordingAnalysis(AnalysisModule):
+    """An analysis module that records the partial frames it gets."""
+
     def __init__(self, taskRunner):
         AnalysisModule.__init__(self, taskRunner)
         self.partials = []

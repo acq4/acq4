@@ -28,6 +28,7 @@ AI0, AI1, AO, SHUTTER = '/Dev1/ai0', '/Dev1/ai1', '/Dev1/ao0', '/Dev1/port0/line
 
 
 def wave(n, rate):
+    """Return *n* samples at *rate* of a 30 Hz sine plus fixed pseudo-random noise: a mock input channel's data."""
     t = np.arange(n) / rate
     return 0.2 + 0.3 * np.sin(2 * np.pi * 30 * t) + 0.01 * np.random.default_rng(n).standard_normal(n)
 
@@ -55,12 +56,14 @@ class FakeLaser(DAQGeneric):
         return self.params[name]
 
     def getChannelCmds(self, cmd, rate):
+        """Return the shutter command: open wherever the switch or power waveform is above 0."""
         waveform = cmd.get('switchWaveform', cmd.get('powerWaveform'))
         return {'shutter': (waveform > 0).astype(float)}
 
 
 @pytest.fixture
 def dm():
+    """A FakeManager with a mock-driver DAQ (wave() on AI0 and AI1) and a DAQGeneric 'Probe' recording AI1."""
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: wave, AI1: wave})
     DAQGeneric(dm, {'channels': {'P': {'device': 'DAQ', 'channel': AI1, 'type': 'ai', 'units': 'V'}}}, 'Probe')
@@ -68,6 +71,7 @@ def dm():
 
 
 def pulses():
+    """Return an NPTS waveform alternating between 0 and 0.8 every 1000 samples."""
     return 0.8 * ((np.arange(NPTS) // 1000) % 2)
 
 
@@ -135,6 +139,8 @@ def assertLaserResult(result, laserTask, waveform, ds, column):
 
 
 class _FakeSimJob:
+    """A simulator job over *params*; result() returns a response to its command data and records the calling threads."""
+
     def __init__(self, params):
         self.params = params
         self.resultThreads = []
@@ -146,10 +152,13 @@ class _FakeSimJob:
 
 
 class _FakeSimulator:
+    """The MockClamp simulator: run() starts a _FakeSimJob, kept in *jobs*."""
+
     def __init__(self):
         self.jobs = []
 
     def run(self, params, _sync='sync'):
+        """Return a new _FakeSimJob for *params*; MockClampTask must ask for an asynchronous run."""
         assert _sync == 'async'
         self.jobs.append(_FakeSimJob(params))
         return self.jobs[-1]

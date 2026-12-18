@@ -17,6 +17,8 @@ from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, assertShows
 
 
 class _FakeCameraDev(FakeDaqDevice):
+    """The parts of a Camera its task dock uses: a recorded exposure channel and two trigger modes."""
+
     def __init__(self):
         FakeDaqDevice.__init__(
             self,
@@ -30,6 +32,7 @@ class _FakeCameraDev(FakeDaqDevice):
 
 @pytest.fixture
 def dock(qtbot):
+    """A camera task dock with display on."""
     runner = FakeTaskRunner()
     gui = CameraTaskGui(_FakeCameraDev(), runner)
     gui._runner = runner  # keep alive; the channels hold weak references
@@ -39,6 +42,8 @@ def dock(qtbot):
 
 
 def _partial(nFrames, nSettledSamples=NPTS // 2):
+    """Return (task, its partial result) for a free-running camera task with *nFrames* frames and
+    *nSettledSamples* settled DAQ samples."""
     daq = SyntheticDaq(np.zeros(NPTS))
     future = FakeFuture(makeFrames(nFrames))
     task = makeTask(NORMAL, daq, future)
@@ -88,6 +93,7 @@ def test_run_that_ended_without_a_result_does_not_hold_back_the_next(dock, monke
 
 
 def _recordSetImage(monkeypatch, gui):
+    """Replace the dock's ImageView.setImage with a recorder; return the list of (image, kwargs) calls."""
     # MetaArray lacks .size, which this pyqtgraph's ImageView.setImage requires; record the calls instead
     calls = []
     monkeypatch.setattr(gui.ui.imageView, 'setImage', lambda img, **kw: calls.append((img, kw)))

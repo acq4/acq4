@@ -4,11 +4,8 @@ import gc
 
 import numpy as np
 
-from MetaArray import MetaArray
-
 from acq4.devices.daq_result import channelRow
 from acq4.util import Qt
-from acq4.util.partial_results import Settlement
 
 
 class FakeTaskRunner(Qt.QObject):
@@ -36,10 +33,29 @@ class FakeTaskRunner(Qt.QObject):
         return self.params[name]
 
 
-class FakeDaqDevice:
-    """The parts of a DAQGeneric device its task dock uses; *config* is its channel config."""
+class FakeDaqDock(Qt.QObject):
+    """The parts of the NiDAQ task dock that output channel docks use: the record's rate and length."""
+
+    sigChanged = Qt.Signal(object)
+
+    def __init__(self, rate, numPts):
+        Qt.QObject.__init__(self)
+        self._state = {'rate': rate, 'numPts': numPts}
+
+    def currentState(self):
+        return dict(self._state)
+
+
+class FakeDaqDevice(Qt.QObject):
+    """The parts of a DAQGeneric device its task dock uses; *config* is its channel config.
+
+    Every channel's DAQ is 'DAQ' and every holding value is 0.
+    """
+
+    sigHoldingChanged = Qt.Signal(object, object)
 
     def __init__(self, name, config):
+        Qt.QObject.__init__(self)
         self._name = name
         self._DGConfig = config
 
@@ -49,23 +65,8 @@ class FakeDaqDevice:
     def getDAQName(self, ch):
         return 'DAQ'
 
-
-def dockResult(data, channels, rate, settled=None, complete=False, info=None):
-    """A partial (or, if *complete*, final) DAQ result over *data*, one row per channel.
-
-    *settled* maps channels to settled sample counts (others 0; all for a final result); *info*
-    is the result's extra info dict.
-    """
-    n = data.shape[1]
-    counts = {ch: n if complete else (settled or {}).get(ch, 0) for ch in channels}
-    axes = [
-        {'name': 'Channel', 'cols': [{'name': ch, 'units': 'V'} for ch in channels]},
-        {'name': 'Time', 'units': 's', 'values': np.arange(n) / rate},
-        {'DAQ': {}} if info is None else info,
-    ]
-    result = MetaArray(data, info=axes)
-    result.settlement = Settlement(counts, complete)
-    return result
+    def getChanHolding(self, ch):
+        return 0.0
 
 
 def assertShowsSettled(curve, result, ch, n):

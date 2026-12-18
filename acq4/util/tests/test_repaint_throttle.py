@@ -6,6 +6,8 @@ from acq4.util.repaint_throttle import RepaintThrottle
 
 
 class _Recorder:
+    """A throttled function that records each call's args and time.perf_counter()."""
+
     def __init__(self):
         self.calls = []
         self.times = []
@@ -48,9 +50,10 @@ def test_paint_rate_is_bounded_and_newest_is_painted(qtbot):
 
 def test_first_submission_after_idle_paints_promptly(qtbot):
     rec = _Recorder()
-    throttle = RepaintThrottle(rec, maxRate=1.0)
+    throttle = RepaintThrottle(rec, maxRate=0.1)
     throttle.submit(1)
-    qtbot.waitUntil(lambda: len(rec.calls) > 0, timeout=200)
+    # well under the 10 s interval a throttle that waited out a full interval would take
+    qtbot.waitUntil(lambda: len(rec.calls) > 0, timeout=3000)
     assert rec.calls == [(1,)]
 
 
