@@ -52,9 +52,9 @@ def test_live_image_is_the_newest_settled_frame(dock):
     np.testing.assert_array_equal(dock.ui.imageView.image, res.frames()[-1].data())
 
     # DAQ channels get their live curves from the DAQ part of the result
-    chGui = dock.channels['exposure']
-    x, y = chGui.liveCurve.curve.getOriginalDataset()
-    assert len(x) == NPTS // 2
+    (curve,) = dock.channels['exposure'].plot.getPlotItem().listDataItems()
+    x, y = curve.getOriginalDataset()
+    assert np.isfinite(y).sum() == 2 * (NPTS // 2)  # each settled sample is a bin of its own
 
     task._future.arrive(makeFrames(5)[3:])
     newer = task.partialResult()
@@ -109,6 +109,4 @@ def test_none_final_drops_live_image_and_curves(dock):
 
     dock.handleResult(None, {})
     assert dock.ui.imageView.image is None
-    chGui = dock.channels['exposure']
-    assert chGui.liveCurve.curve is None
-    assert chGui.plot.getPlotItem().listDataItems() == []
+    assert dock.channels['exposure'].plot.getPlotItem().listDataItems() == []

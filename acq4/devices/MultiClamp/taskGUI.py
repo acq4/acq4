@@ -6,7 +6,7 @@ from acq4.devices.Device import TaskGui
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
 from acq4.util.SequenceRunner import runSequence
-from acq4.util.live_curve import LiveCurve
+from acq4.util.run_curve import RunCurve
 
 
 Ui_Form = Qt.importTemplate('.TaskTemplate')
@@ -28,7 +28,7 @@ class MultiClampTaskGui(TaskGui):
         
         self.ui = Ui_Form()
         self.ui.setupUi(self)
-        self.liveCurve = LiveCurve(self.ui.topPlotWidget)  # the running task's settled primary signal
+        self.runCurve = RunCurve(self.ui.topPlotWidget)  # the running task's primary signal
         
         self.ui.splitter_2.setStretchFactor(0, 0)
         self.ui.splitter_2.setStretchFactor(1, 1)
@@ -183,10 +183,10 @@ class MultiClampTaskGui(TaskGui):
     def clearInpPlots(self):
         self.traces = {}
         self.ui.topPlotWidget.clear()
-        self.liveCurve.forget()
+        self.runCurve.discard()
         
     def taskStarted(self, params):
-        self.liveCurve.remove()  # left over if the last run ended without a result
+        self.runCurve.discard()  # left over if the last run ended without a result
         ## Draw green trace for current command waveform
         if self.currentCmdPlot is not None:
             self.ui.bottomPlotWidget.removeItem(self.currentCmdPlot)
@@ -333,7 +333,7 @@ class MultiClampTaskGui(TaskGui):
     def handlePartialResult(self, result, params):
         self._clearIfSequenceStarted()
         nSettled = result.settlement().get('primary', 0)
-        self.liveCurve.show(result.xvals('Time'), result.row('primary'), nSettled, params)
+        self.runCurve.showSettled(result.xvals('Time'), result.row('primary'), nSettled, params)
 
     def _clearIfSequenceStarted(self):
         """Clear the input plot before the first trace of a new sequence."""
@@ -342,12 +342,8 @@ class MultiClampTaskGui(TaskGui):
             self.clearInpPlots()
 
     def handleResult(self, result, params):
-        self.liveCurve.remove()
         self._clearIfSequenceStarted()
-
-        ## Plot the results
-        #plot = self.ui.topPlotWidget.plot(result['primary'].view(numpy.ndarray) / self.inpScale, x=result.xvals('Time'), params=params)
-        plot = self.ui.topPlotWidget.plot(result['primary'].view(numpy.ndarray), x=result.xvals('Time'), params=params)
+        self.runCurve.showFinal(result.xvals('Time'), result['primary'].view(numpy.ndarray), params)
         
     def quit(self):
         TaskGui.quit(self)

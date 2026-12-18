@@ -24,9 +24,11 @@ class AnalysisModule(Qt.QWidget):
     def newPartialFrame(self, frame):
         """Handle a partial frame while a task runs. Default: no-op.
 
-        *frame* is {'params', 'cmd', 'result'} like newFrame's, but each device result is a partial
-        result (see DeviceTask.partialResult): only its settled part (see its settlement()) may be
-        read, and it may be kept and read later. A frame may omit devices.
+        *frame* is {'params', 'cmd', 'result', 'changed'}. 'params', 'cmd' and 'result' are like
+        newFrame's, but each device result is a partial result (see DeviceTask.partialResult): only
+        its settled part (see its settlement()) may be read, and it may be kept and read later. A
+        frame may omit devices. 'changed' is a frozenset of the names of the devices whose partial
+        results settled more since the previous frame (see Manager.Task.addPartialResultHandler).
         """
         pass
 

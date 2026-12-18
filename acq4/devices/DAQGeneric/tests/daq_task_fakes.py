@@ -34,7 +34,7 @@ class PartialRecorder:
         self.devName = devName
         self.calls = []
 
-    def __call__(self, payload):
+    def __call__(self, payload, changed):
         res = payload[self.devName]
         data = res.asarray()
         settled = res.settlement()

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import pyqtgraph as pg
 import pyqtgraph.configfile as configfile
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.Device import DeviceTask, TaskGui
@@ -168,8 +167,10 @@ def _cmd(protocol=None, **devCmd):
     return {'protocol': {'duration': 0.0, 'cycleTime': 0.0, 'timeout': None, **(protocol or {})}, 'Dev': devCmd}
 
 
-def _sigFrame(i=0, **results):
-    return {'params': {'i': i}, 'cmd': {}, 'result': {'protocol': {}, **results}}
+def _sigFrame(i=0, changed=None, **results):
+    """A partial frame with *results*; *changed* (default: every device in it) names those that changed."""
+    changed = frozenset(results if changed is None else changed)
+    return {'params': {'i': i}, 'cmd': {}, 'result': {'protocol': {}, **results}, 'changed': changed}
 
 
 def test_task_thread_emits_partial_frames(qtbot, tmp_path):
@@ -183,10 +184,11 @@ def test_task_thread_emits_partial_frames(qtbot, tmp_path):
     counts = [frame['result']['Dev'].settlement()['ch'] for frame in rec.partials]
     assert counts == sorted(set(counts)) and counts[-1] == 5
     for frame in rec.partials:
-        assert set(frame) == {'params', 'cmd', 'result'}
+        assert set(frame) == {'params', 'cmd', 'result', 'changed'}
         assert frame['params'] == {}
         assert frame['cmd'] is cmd
         assert set(frame['result']) == {'protocol', 'Dev'}
+        assert frame['changed'] == {'Dev'}
     assert rec.frames[0]['result']['Dev'] is devTask.result
 
 
@@ -285,6 +287,19 @@ def test_failing_dock_is_logged_and_disabled_for_the_run(qtbot, runner, caplog):
     assert [r.getMessage() for r in caplog.records] == [msg, msg]
 
 
+def test_only_the_docks_of_changed_devices_are_repainted(qtbot, runner):
+    a = _addDock(runner, 'A', _RecordingTaskGui(runner))
+    b = _addDock(runner, 'B', _RecordingTaskGui(runner))
+    runner.taskStarted({})
+    runner.handlePartialFrame(_sigFrame(0, changed={'A'}, A=0, B=0))
+    qtbot.waitUntil(lambda: len(a.partials) == 1, timeout=1000)
+    runner.handlePartialFrame(_sigFrame(1, changed={'B'}, A=0, B=1))
+    qtbot.waitUntil(lambda: len(b.partials) == 1, timeout=1000)
+    qtbot.wait(150)
+    assert a.partials == [(0, {'i': 0})]
+    assert b.partials == [(1, {'i': 1})]
+
+
 def test_dock_gets_the_newest_of_a_burst_of_partials(qtbot, runner):
     gui = _addDock(runner, 'Dev', _RecordingTaskGui(runner))
     runner.taskStarted({})
@@ -346,67 +361,13 @@ def test_loading_a_task_drops_the_running_tasks_queued_partial_frames(qtbot, run
     assert emitted == [_sigFrame(2)]
 
 
-class _PlotTaskGui(_RecordingTaskGui):
-    """A live plot, and a control panel's list, which partial results do not repaint."""
-
-    def __init__(self, taskRunner):
-        _RecordingTaskGui.__init__(self, taskRunner)
-        self.plot = pg.PlotWidget(self)
-        self.list = Qt.QListWidget(self)
-        layout = Qt.QVBoxLayout(self)
-        layout.addWidget(self.plot)
-        layout.addWidget(self.list)
-
-
-class _NamedViewTaskGui(_RecordingTaskGui):
-    """A live view that is not a pyqtgraph GraphicsView, named by the dock."""
-
-    def __init__(self, taskRunner):
-        _RecordingTaskGui.__init__(self, taskRunner)
-        self.view = Qt.QLabel('live', self)
-        Qt.QVBoxLayout(self).addWidget(self.view)
-
-    def liveDisplayWidgets(self):
-        return [self.view]
-
-
-def _chargedSpans(qtbot, runner, monkeypatch, gui):
-    """Show *gui*'s dock, hand it a partial; return the list the budget's charged spans go to."""
-    _addDock(runner, 'Dev', gui)
-    dock = runner.docks['Dev']
-    dock.show()
-    qtbot.waitExposed(dock)
-    runner.taskStarted({})
-    runner.handlePartialFrame(_sigFrame(0, Dev=0))
-    qtbot.waitUntil(lambda: len(gui.partials) == 1, timeout=1000)
-    spans = []
-    monkeypatch.setattr(runner._repaintBudget, 'spent', lambda *span: spans.append(span))
-    return spans
-
-
-def test_repaints_of_dock_plots_are_charged_to_the_live_display_budget(qtbot, runner, monkeypatch):
-    gui = _PlotTaskGui(runner)
-    spans = _chargedSpans(qtbot, runner, monkeypatch, gui)
-    gui.plot.viewport().repaint()
-    assert len(spans) == 1
-    gui.list.viewport().repaint()
-    assert len(spans) == 1
-
-
-def test_repaints_of_the_views_a_dock_names_are_charged(qtbot, runner, monkeypatch):
-    gui = _NamedViewTaskGui(runner)
-    spans = _chargedSpans(qtbot, runner, monkeypatch, gui)
-    gui.view.repaint()
-    assert len(spans) == 1
-
-
 def test_partial_path_never_collects_garbage(runner, monkeypatch):
     calls = []
     monkeypatch.setattr(taskRunnerModule.gc, 'collect', lambda *a: calls.append(a))
     runner._reduceMemoryUsage = True
     _addDock(runner, 'Dev', _RecordingTaskGui(runner))
     runner.taskStarted({})
-    frame = {'params': {}, 'cmd': {}, 'result': {'protocol': {}, 'Dev': 1}}
+    frame = _sigFrame(Dev=1)
     for _ in range(10):
         runner.handlePartialFrame(frame)
     assert calls == []
@@ -421,7 +382,7 @@ def test_partial_frames_queued_to_gui_thread(qtbot, runner):
     gui.handlePartialResult = lambda result, params: threads.append(threading.get_ident())
     emitted = []
     runner.sigPartialFrame.connect(lambda frame: emitted.append(threading.get_ident()))
-    frame = {'params': {}, 'cmd': {}, 'result': {'protocol': {}, 'Dev': 1}}
+    frame = _sigFrame(Dev=1)
     t = threading.Thread(target=lambda: [runner.taskThread.sigPartialFrame.emit(frame) for _ in range(3)])
     t.start()
     t.join()
@@ -481,15 +442,15 @@ class _RecordingAnalysis(AnalysisModule):
 def test_analysis_module_default_is_noop(qtbot, runner):
     module = AnalysisModule(runner)
     qtbot.addWidget(module)
-    assert module.newPartialFrame({'params': {}, 'cmd': {}, 'result': {}}) is None
-    runner.sigPartialFrame.emit({'params': {}, 'cmd': {}, 'result': {}})
+    assert module.newPartialFrame(_sigFrame()) is None
+    runner.sigPartialFrame.emit(_sigFrame())
     module.quit()
 
 
 def test_analysis_module_receives_partial_frames_until_quit(qtbot, runner):
     module = _RecordingAnalysis(runner)
     qtbot.addWidget(module)
-    frame = {'params': {}, 'cmd': {}, 'result': {'protocol': {}}}
+    frame = _sigFrame()
     runner.taskStarted({})
     runner.handlePartialFrame(frame)
     runner.handlePartialFrame(frame)

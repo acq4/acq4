@@ -102,7 +102,7 @@ class DAQGenericTaskGui(TaskGui):
         
     def taskStarted(self, params):  ## automatically invoked from TaskGui
         for chGui in self.channels.values():
-            chGui.removeLiveCurve()  # left over if the last run ended without a result
+            chGui.discardLiveData()  # left over if the last run ended without a result
         ## Pull out parameters for this device
         params = dict([(p[1], params[p]) for p in params if p[0] == self.dev.name()])
         
@@ -142,13 +142,11 @@ class DAQGenericTaskGui(TaskGui):
                 self.channels[ch].showLiveData(time, result.row(ch), settled.get(ch, 0), params)
 
     def handleResult(self, result, params):
-        for chGui in self.channels.values():
-            chGui.removeLiveCurve()
-        if result is None:
-            return
-        for ch in self.channels:
-            if result.hasColumn(0, ch):
-                self.channels[ch].handleResult(result[ch], params)
+        for ch, chGui in self.channels.items():
+            if result is not None and result.hasColumn(0, ch):
+                chGui.handleResult(result[ch], params)
+            else:
+                chGui.discardLiveData()
             
     def getChanHolding(self, chan):
         """Return the holding value that this channel will use when the task is run."""

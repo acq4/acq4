@@ -316,7 +316,7 @@ def test_manager_task_delivers_partials_and_final(daq):
     }
     task = ManagerTask(dm, command)
     payloads = []
-    task.addPartialResultHandler(lambda result: payloads.append(dict(result)))
+    task.addPartialResultHandler(lambda result, changed: payloads.append(dict(result)))
     task.execute(block=False)
     waitUntil(task.isDone)
     result = task.getResult()

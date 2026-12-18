@@ -84,7 +84,7 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
     dm, cam = rig
     snaps = []
 
-    def handler(payload):
+    def handler(payload, changed):
         res = payload['Camera']
         snaps.append((res, res.settlement()['frames'], res.frames(), res.isComplete()))
 
@@ -114,7 +114,7 @@ def test_camera_only_task_gets_partials_on_the_timer(rig):
     dm, cam = rig
     settled, threads = [], []
 
-    def handler(payload):
+    def handler(payload, changed):
         settled.append(payload['Camera'].settlement()['frames'])
         threads.append(threading.current_thread().name)
 
@@ -176,7 +176,7 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
         return res
 
     monkeypatch.setattr(MockCameraTask, 'partialResult', observedPartialResult)
-    _, chunked = runTask(dm, cameraCommand(interval=0.05, triggerMode='TriggerStart'), lambda payload: None)
+    _, chunked = runTask(dm, cameraCommand(interval=0.05, triggerMode='TriggerStart'), lambda payload, changed: None)
     settled = [res.settlement()['frames'] for _, _, res in observed]
     plain, chunked = plain['Camera'], chunked['Camera']
 

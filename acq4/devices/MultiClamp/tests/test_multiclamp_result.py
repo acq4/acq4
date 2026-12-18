@@ -245,7 +245,7 @@ def test_partial_result_shows_the_primary_column_for_the_dock(rig):
     dm, clamp = rig
     seen = []
 
-    def handler(payload):
+    def handler(payload, changed):
         res = payload['Clamp1']
         n = res.settlement()['primary']
         seen.append((n, res['primary'].view(np.ndarray)[:n].copy(), len(res.xvals('Time'))))

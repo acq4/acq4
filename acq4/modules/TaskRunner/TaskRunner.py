@@ -20,7 +20,7 @@ from acq4.util.StatusBar import StatusBar
 from acq4.util.Thread import Thread
 from pyqtgraph.debug import Profiler
 from pyqtgraph.util.mutex import Mutex
-from acq4.util.repaint_throttle import MAX_REPAINT_RATE, RepaintBudget, RepaintThrottle
+from acq4.util.repaint_throttle import MAX_REPAINT_RATE, RepaintThrottle
 from acq4.util.task import ManualQtFriendlyTask
 from acq4.util.ui_state import UiState
 from . import analysisModules
@@ -118,7 +118,6 @@ class TaskRunner(Module):
         ])
 
         self._failedPartialDocks = set()  # docks whose handlePartialResult() raised this run
-        self._repaintBudget = RepaintBudget()  # GUI-thread time for the docks' live displays
         self._partialRepaints = {}  # {dock name: RepaintThrottle passing it the newest partial}
         self._acceptPartialFrames = False  # False from clearDocks() until the next run starts
 
@@ -882,32 +881,31 @@ class TaskRunner(Module):
     def handlePartialFrame(self, frame):
         """Pass a partial frame's results to the device docks, then emit sigPartialFrame.
 
-        *frame* is {'params', 'cmd', 'result'}, where result holds the running task's partial
-        results. Each dock gets the newest of them, though not necessarily every one. A dock whose
-        handlePartialResult() raises is logged and gets no more partials this run. Frames arriving
-        after clearDocks() and before the next run starts (from a run stopped by loading another
-        task) are dropped.
+        *frame* is {'params', 'cmd', 'result', 'changed'}, where result holds the running task's
+        partial results and changed names the devices whose partial results settled more (see
+        Manager.Task.addPartialResultHandler). Each changed device's dock gets the newest of its
+        partial results, though not necessarily every one. A dock whose handlePartialResult()
+        raises is logged and gets no more partials this run. Frames arriving after clearDocks() and
+        before the next run starts (from a run stopped by loading another task) are dropped.
         """
         if not self._acceptPartialFrames:
             return
         params = frame['params']
-        for d, result in frame['result'].items():
-            if d == 'protocol' or d in self._failedPartialDocks:
-                continue
-            self._partialRepaint(d).submit(result, params)
+        for d in frame['changed']:
+            if d not in self._failedPartialDocks:
+                self._partialRepaint(d).submit(frame['result'][d], params)
         self.sigPartialFrame.emit(frame)
 
     def _partialRepaint(self, d):
+        """Return the RepaintThrottle that passes dock *d* its partial results, creating it on first use."""
         throttle = self._partialRepaints.get(d)
         if throttle is None:
-            show = functools.partial(self._showPartialResult, d)
-            throttle = RepaintThrottle(show, self._repaintBudget, parent=self)
-            for widget in self.docks[d].widget().liveDisplayWidgets():
-                self._repaintBudget.chargePaintsOf(widget)
+            throttle = RepaintThrottle(functools.partial(self._showPartialResult, d), parent=self)
             self._partialRepaints[d] = throttle
         return throttle
 
     def _showPartialResult(self, d, result, params):
+        """Pass dock *d* a partial result; if it raises, log it and pass it no more this run."""
         try:
             self.docks[d].widget().handlePartialResult(result, params)
         except Exception:
@@ -1226,9 +1224,9 @@ class TaskThread(Thread):
         prof.mark('yield')
         prof.finish()
 
-    def _emitPartialFrame(self, params, cmd, result):
-        """Partial-result handler; runs on a non-GUI thread."""
-        self.sigPartialFrame.emit({'params': params, 'cmd': cmd, 'result': result})
+    def _emitPartialFrame(self, params, cmd, result, changed):
+        """Partial-result handler (see Manager.Task.addPartialResultHandler); runs on a non-GUI thread."""
+        self.sigPartialFrame.emit({'params': params, 'cmd': cmd, 'result': result, 'changed': changed})
 
     def checkStop(self):
         with self.lock:

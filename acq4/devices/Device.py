@@ -8,8 +8,6 @@ from contextlib import contextmanager
 from types import FrameType
 from typing import Optional
 
-import pyqtgraph as pg
-
 import acq4
 from acq4.Interfaces import InterfaceMixin
 from acq4.logging_config import get_logger
@@ -330,8 +328,10 @@ class DeviceTask(object):
 
         Called one at a time on a non-GUI thread, only after every device task of the parent task
         was started and never once the parent task begins stopping them, so never during
-        configure() or getResult(). An exception is logged and ends partial results for the rest
-        of the run.
+        configure() or getResult(). It is called on every wake of the parent task's emitter
+        (Task.notifyPartialData() and each updateInterval), whether or not this device acquired
+        anything, so it must cost no more than handling the data settled since the previous call.
+        An exception is logged and ends partial results for the rest of the run.
         """
         return None
 
@@ -460,18 +460,6 @@ class TaskGui(Qt.QWidget):
         it is stopped, so reset per-run display state in taskStarted().
         """
         pass
-
-    def liveDisplayWidgets(self):
-        """Return the widgets that handlePartialResult() repaints.
-
-        TaskRunner charges the time these widgets spend painting to the budget that paces partial
-        results across the docks, so costly live displays get fewer, not slower, repaints. It
-        asks once, when the dock gets its first partial result; widgets created later are not
-        charged. Default: the viewport of every pyqtgraph GraphicsView in this dock (PlotWidget,
-        ImageView, ...). Override to name other live views, or to leave out views that partial
-        results do not repaint.
-        """
-        return [view.viewport() for view in self.findChildren(pg.GraphicsView)]
 
     def taskSequenceStarted(self):
         """Automatically invoked before a task or sequence is started.

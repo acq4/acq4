@@ -69,11 +69,13 @@ class _Counter:
 class _Recorder:
     def __init__(self, fail=0):
         self.calls = []
+        self.changed = []
         self.threads = []
         self.fail = fail  # number of upcoming calls that raise
 
-    def __call__(self, result):
+    def __call__(self, result, changed):
         self.calls.append(result)
+        self.changed.append(changed)
         self.threads.append(threading.current_thread().name)
         if self.fail > 0:
             self.fail -= 1
@@ -101,12 +103,13 @@ def test_payload_shape():
 
     assert handler.calls == [{'protocol': {'startTime': 12.5}, 'A': objA}]
     assert handler.calls[0]['A'] is objA
+    assert handler.changed == [frozenset({'A'})]
 
 
 def test_every_handler_called_in_order():
     order = []
     task = _makeTask({'A': {'partial': _partial(1)}})
-    _run(task, [lambda r: order.append('first'), lambda r: order.append('second')]).emit()
+    _run(task, [lambda r, c: order.append('first'), lambda r, c: order.append('second')]).emit()
     assert order == ['first', 'second']
 
 
@@ -118,7 +121,19 @@ def test_emission_skipped_until_some_settlement_changes():
     for n in (0, 0, 1, 1, 1, 5):
         counter.n = n
         run.emit()
-    assert [call['A'].settlement() for call in handler.calls] == [{'x': 0}, {'x': 1}, {'x': 5}]
+    assert [call['A'].settlement() for call in handler.calls] == [{'x': 1}, {'x': 5}]
+
+
+def test_each_emission_names_the_devices_that_settled_more():
+    a, b = _Counter(), _Counter()
+    task = _makeTask({'A': {'partial': a}, 'B': {'partial': b}})
+    handler = _Recorder()
+    run = _run(task, [handler])
+    for na, nb in ((1, 0), (2, 0), (2, 3), (4, 5), (4, 5), (4, 6)):
+        a.n, b.n = na, nb
+        run.emit()
+    assert handler.changed == [{'A'}, {'A'}, {'B'}, {'A', 'B'}, {'B'}]
+    assert all(set(call) == {'protocol', 'A', 'B'} for call in handler.calls)  # changed or not
 
 
 def test_no_emission_without_device_partials():
@@ -226,7 +241,7 @@ class _CountingDeviceTask:
 def test_partial_run_stopped_by_its_own_handler_ends_its_thread():
     calls = []
 
-    def handler(result):
+    def handler(result, changed):
         calls.append(threading.current_thread().name)
         run.stop()  # e.g. a handler stopping its task: returns without joining itself
 
@@ -241,7 +256,7 @@ def test_partial_run_stopped_by_its_own_handler_ends_its_thread():
 
 def test_partial_run_emits_on_its_timer():
     calls = []
-    run = PartialRun({'A': _CountingDeviceTask()}, [calls.append])
+    run = PartialRun({'A': _CountingDeviceTask()}, [lambda result, changed: calls.append(result)])
     run.start(0.0, 0.01, EMITTER_THREAD_PREFIX)
     try:
         waitUntil(lambda: len(calls) >= 3)
@@ -271,7 +286,7 @@ def test_timeout_aborts_promptly_while_a_handler_calls_isDone(caplog):
     )
     seen = []
 
-    def handler(result):
+    def handler(result, changed):
         try:
             seen.append(task.isDone())
         except RuntimeError as exc:
@@ -295,7 +310,7 @@ def test_timeout_aborts_promptly_while_a_handler_calls_isDone(caplog):
     with pytest.raises(RuntimeError, match="timed out"):
         task.isDone()  # repeats its outcome
     assert task.tasks['A'].stops == [True]
-    assert caplog.records == []
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert emitterThreads() == []
 
 
@@ -342,7 +357,7 @@ def test_notifications_during_an_emission_merge_into_one_wake():
     entered, release = threading.Event(), threading.Event()
     seen = []
 
-    def handler(result):
+    def handler(result, changed):
         seen.append(result['A'].settlement()['x'])
         entered.set()
         assert release.wait(TIMEOUT)
@@ -381,7 +396,7 @@ def _runningTask(handler):
 def test_handler_may_stop_its_task():
     calls = []
 
-    def handler(result):
+    def handler(result, changed):
         calls.append(result)
         task.stop()
 
@@ -399,7 +414,7 @@ def test_handler_calling_isDone_and_getResult_does_not_stall_stop():
     entered, release = threading.Event(), threading.Event()
     got = []
 
-    def handler(result):
+    def handler(result, changed):
         entered.set()
         assert release.wait(TIMEOUT)
         got.append(task.isDone())
@@ -433,3 +448,40 @@ def test_no_emission_after_stop_returns():
     task.notifyPartialData()
     time.sleep(0.05)
     assert len(handler.calls) == 1
+
+
+# ---- warnings when requested partial results do not arrive -----------------------------------
+
+
+@pytest.mark.parametrize('interval, warned', [(0.5, True), (1.0, True), (0.05, False)])
+def test_an_update_interval_not_shorter_than_the_task_is_warned_at_start(caplog, interval, warned):
+    task = _makeTask({'A': {}}, protocol={'duration': 0.5, 'updateInterval': interval})
+    with caplog.at_level(logging.WARNING, logger='acq4'):
+        task.execute(block=False)
+        task.stop(abort=True)
+    expected = (
+        f"Task[{task.id}]: the partial-result update interval ({interval:g} s) is not shorter than"
+        " the task (0.5 s); no partial results will arrive before it ends."
+    )
+    assert [r.getMessage() for r in caplog.records] == ([expected] if warned else [])
+
+
+@pytest.mark.parametrize('abort', [False, True])
+def test_devices_whose_partial_results_settled_nothing_are_warned_at_the_end(caplog, abort):
+    counter = _Counter()
+    task = _makeTask(
+        {'A': {'partial': counter}, 'B': {'partial': _partial(0)}, 'C': {}, 'D': {}},
+        protocol={'duration': 60.0, 'updateInterval': 30.0},
+        devClasses={'C': _PlainDeviceTask},
+    )
+    handler = _Recorder()
+    task.addPartialResultHandler(handler)
+    with caplog.at_level(logging.WARNING, logger='acq4'):
+        task.execute(block=False)
+        counter.n = 1
+        task.notifyPartialData()
+        waitUntil(lambda: handler.calls)
+        task.stop(abort=abort)
+    # C and D return no partial results at all; an aborted run is not reported
+    expected = [] if abort else [f"Task[{task.id}]: no partial results with data during the run from B."]
+    assert [r.getMessage() for r in caplog.records] == expected
