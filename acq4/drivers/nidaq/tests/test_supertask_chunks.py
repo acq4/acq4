@@ -1,12 +1,10 @@
 """SuperTask chunked reads, driven through the mock NI-DAQ driver."""
-import logging
 import threading
 import time
 
 import numpy as np
 import pytest
 
-from acq4.drivers.nidaq import SuperTask as superTaskModule
 from acq4.drivers.nidaq.mock import MockNIDAQ
 from acq4.tests.task_fakes import readerThreads, waitUntil
 
@@ -66,17 +64,6 @@ def recordTaskStops(st, reader=None):
     return events
 
 
-@pytest.fixture
-def superTaskLog():
-    records = []
-    handler = logging.Handler(logging.ERROR)
-    handler.emit = records.append
-    logger = logging.getLogger("acq4.drivers.nidaq.SuperTask")
-    logger.addHandler(handler)
-    yield records
-    logger.removeHandler(handler)
-
-
 def assertMatchesMockData(result, nPts):
     ai = result[AI_KEY]["data"]
     assert ai.shape == (2, nPts) and ai.dtype == np.float64
@@ -127,7 +114,6 @@ def test_chunked_run_matches_unchunked_run():
 
     counts = [n for n, _ in calls]
     assert counts == sorted(set(counts)), "nRead must strictly increase"
-    assert counts[-1] == nPts
     assert all(n % chunk == 0 or n == nPts for n in counts)
     assert all(n == acquired for n, acquired in calls)
     assert st.samplesRead() == nPts
@@ -180,34 +166,6 @@ def test_failing_handler_ends_the_reader_and_is_raised_by_every_read():
     assert calls == [chunk]
 
 
-def test_reader_outliving_the_join_timeout_is_logged_and_exits_at_its_next_check(superTaskLog, monkeypatch):
-    monkeypatch.setattr(superTaskModule, "_READER_JOIN_TIMEOUT", 0.05)
-    st = makeSuperTask(60_000)  # 0.6 s
-    entered, release = threading.Event(), threading.Event()
-    calls = []
-
-    def onChunk(nRead):
-        calls.append(nRead)
-        entered.set()
-        release.wait(5)
-
-    st.setChunkHandler(1000, onChunk)
-    st.start()
-    (reader,) = readerThreads()
-    try:
-        assert entered.wait(2)
-        st.stop(abort=True)  # returns although the reader is still in its handler
-        assert reader.is_alive()
-        assert [r.getMessage() for r in superTaskLog] == [
-            "NI-DAQ chunk reader did not exit within 0.05 s; continuing without it"
-        ]
-    finally:
-        release.set()
-    reader.join(2)
-    assert not reader.is_alive()
-    assert calls == [1000]  # stopped at its next check, without reading on
-
-
 def test_slow_handler_loses_no_data():
     nPts, chunk = 5000, 500
     st = makeSuperTask(nPts)
@@ -218,8 +176,34 @@ def test_slow_handler_loses_no_data():
         time.sleep(0.02)
 
     result = runToCompletion(st, chunk, onChunk)
-    assert calls == sorted(set(calls)) and calls[-1] == nPts
+    assert calls == sorted(set(calls))
     assertMatchesMockData(result, nPts)
+
+
+def test_stop_waits_for_a_handler_call_in_progress_before_stopping_tasks():
+    st = makeSuperTask(60_000)  # 0.6 s
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def onChunk(nRead):
+        calls.append(nRead)
+        entered.set()
+        assert release.wait(5)
+
+    st.setChunkHandler(1000, onChunk)
+    st.start()
+    (reader,) = readerThreads()
+    stops = recordTaskStops(st, reader)
+    assert entered.wait(2)
+    stopper = threading.Thread(target=st.stop, kwargs={"abort": True}, daemon=True)
+    stopper.start()
+    stopper.join(0.3)
+    assert stopper.is_alive() and stops == []  # still waiting for the handler
+    release.set()
+    stopper.join(5)
+    assert not stopper.is_alive() and not reader.is_alive()
+    assert len(stops) == len(st.tasks) and not any(alive for _, alive in stops)
+    assert calls == [1000]
 
 
 def test_abort_mid_run_joins_reader_before_stopping_tasks():
@@ -357,44 +341,6 @@ def test_chunk_size_validation():
     st = makeSuperTask(100)
     with pytest.raises(ValueError):
         st.setChunkHandler(0, lambda n: None)
-
-
-def test_reader_outliving_its_run_touches_nothing_of_the_next_run(superTaskLog, monkeypatch):
-    """A reader abandoned inside a read returns into its own run's buffers and calls no handler."""
-    monkeypatch.setattr(superTaskModule, "_READER_JOIN_TIMEOUT", 0.05)
-    nPts = 5000
-    st = makeSuperTask(nPts)
-    diTask = st.tasks[DI_KEY]
-    entered, release = threading.Event(), threading.Event()
-    hang = [True]
-
-    def readInto(out, offset, timeout, orig=diTask.readInto):
-        if hang[0]:
-            hang[0] = False
-            entered.set()
-            assert release.wait(5)
-            return  # the read completes once the run is long gone
-        orig(out, offset, timeout)
-
-    diTask.readInto = readInto
-    calls = []
-    st.setChunkHandler(500, lambda n: calls.append((threading.current_thread(), n)))
-    st.start()
-    (oldReader,) = readerThreads()
-    try:
-        assert entered.wait(2)
-        st.stop(abort=True)
-        assert len(superTaskLog) == 1 and oldReader.is_alive()
-        st.start()  # the next run, while the old reader is still in its read
-        waitUntil(st.isDone)
-    finally:
-        release.set()
-    oldReader.join(2)
-    assert not oldReader.is_alive()
-    st.stop()
-    assert [n for thread, n in calls if thread is oldReader] == []
-    assert st.samplesRead() == nPts
-    assertMatchesMockData(st.getResult(), nPts)
 
 
 @pytest.mark.parametrize("chunkSize", [None, 300])

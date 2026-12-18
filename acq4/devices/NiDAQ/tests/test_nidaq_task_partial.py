@@ -182,7 +182,6 @@ def test_partial_run_settles_prefix_and_final_is_the_downsampled_signal(daq, cmd
             assert len(part) >= prev
             prev = len(part)
             assert part.dtype == finals[ch].dtype and np.array_equal(part, finals[ch][: len(part)])
-        assert prev == len(finals[ch])  # the last chunk settles everything
     assert len(rec.snapshots[0][AO]) == layout.numOutput
     assert 0 < len(rec.snapshots[0][AI]) < daqTask.channelLayout(AI).numOutput
 

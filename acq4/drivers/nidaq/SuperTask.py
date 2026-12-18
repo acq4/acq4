@@ -1,4 +1,3 @@
-import logging
 import threading
 from collections import OrderedDict
 
@@ -13,10 +12,7 @@ try:
 except (NotImplementedError, ImportError):
     DAQException = Exception
 
-logger = logging.getLogger(__name__)
-
 _READ_TICK = 0.1  # s; reader's read timeout, i.e. how often it checks for a stop request
-_READER_JOIN_TIMEOUT = 5.0  # s; covers one read tick plus one chunk-handler call
 _FINAL_READ_TIMEOUT = 10.0  # s; end-of-task read of samples the reader did not get to
 RAW_DTYPES = {"ai": np.float64, "di": np.uint32}  # input task type -> raw buffer dtype
 READER_THREAD_PREFIX = "NI-DAQ chunk reader"  # chunk reader thread names start with this
@@ -40,9 +36,8 @@ class SuperTask:
         self._chunkSize = None
         self._chunkHandler = None
         self._readerThread = None
-        self._readerError = []  # this run's reader exception, once it raised; per run
+        self._readerError = None  # the exception that stopped this run's reader, if any
         self._stopReader = threading.Event()
-        self._finishReader = threading.Event()
 
     def absChanName(self, chan):
         parts = chan.lstrip("/").split("/")
@@ -260,9 +255,10 @@ class SuperTask:
         """Have a reader thread call ``handler(nRead)`` each time *chunkSize* more samples are read.
 
         *nRead* is the number of samples now valid in every input channel's raw buffer.
-        The handler runs on the reader thread. If a read (other than a read timeout) or the
-        handler raises, the reader stops and every read() of the run raises an error caused by it.
-        Call after configureClocks() and before start().
+        The handler runs on a non-GUI thread and must return: read() and stop() stop the reader and
+        wait for a call in progress, so it may not be called for the last samples. If a read (other
+        than a read timeout) or the handler raises, the reader stops and every read() of the run
+        raises an error caused by it. Call after configureClocks() and before start().
         """
         if int(chunkSize) < 1:
             raise ValueError(f"chunkSize must be at least 1 (got {chunkSize})")
@@ -315,7 +311,7 @@ class SuperTask:
 
         self.result = None
         self._allocateRaw()
-        self._readerError = []
+        self._readerError = None
         # TODO: Reserve all hardware needed before starting tasks
 
         keys = list(self.tasks.keys())
@@ -342,67 +338,48 @@ class SuperTask:
             pass
 
         if self._chunkHandler is not None and self.raw:
-            self._stopReader = threading.Event()
-            self._finishReader = threading.Event()
+            self._stopReader.clear()
             devs = ", ".join(sorted({k[0] for k in self.raw}))
             self._readerThread = threading.Thread(
-                target=self._readChunks,
-                args=(self.raw, self._samplesRead, self._stopReader, self._finishReader, self._readerError),
-                name=f"{READER_THREAD_PREFIX} ({devs})",
-                daemon=True,
+                target=self._readChunks, name=f"{READER_THREAD_PREFIX} ({devs})", daemon=True
             )
             self._readerThread.start()
 
-    def _readChunks(self, raw, samplesRead, stop, finish, error):
+    def _readChunks(self):
         """Reader thread: read all input tasks in lockstep, a chunk at a time, calling the chunk handler after each.
 
-        *raw*, *samplesRead* and *error* are its run's buffers, read counts and exception list.
-        Exits when every sample is read, when *stop* is set, or on an error (appended to *error*
-        for read() to raise). Once *finish* is set, reads all remaining samples as one chunk.
-        Once *stop* is set it starts no further handler call, which keeps a reader that outlives
-        its run (see _joinReader) from acting on the next run, whose state the handlers read. A
-        handler call already in progress when the join times out is not covered.
+        Exits when every sample is read, on an error (kept for read() to raise), or at its next
+        stop check once _stopReader is set: each DAQmx read waits at most _READ_TICK, so it exits
+        within one read and one handler call.
         """
-        handler = self._chunkHandler
-        nPts = self.numPts
         try:
-            while not stop.is_set():
-                nRead = min(samplesRead.values())
-                if nRead >= nPts:
+            while not self._stopReader.is_set():
+                nRead = min(self._samplesRead.values())
+                if nRead >= self.numPts:
                     return
-                target = nPts if finish.is_set() else min(nRead + self._chunkSize, nPts)
-                for key in raw:
-                    while samplesRead[key] < target:
-                        if stop.is_set():
+                target = min(nRead + self._chunkSize, self.numPts)
+                for key, raw in self.raw.items():
+                    while self._samplesRead[key] < target:
+                        if self._stopReader.is_set():
                             return
-                        i0 = samplesRead[key]
+                        i0 = self._samplesRead[key]
                         try:
-                            self.tasks[key].readInto(raw[key][i0:target], i0, _READ_TICK)
+                            self.tasks[key].readInto(raw[i0:target], i0, _READ_TICK)
                         except DAQReadTimeout:
                             continue  # not acquired yet, or still awaiting a trigger
-                        samplesRead[key] = target
-                if stop.is_set():
-                    return
-                handler(target)
+                        self._samplesRead[key] = target
+                self._chunkHandler(target)
         except Exception as exc:
-            error.append(exc)
+            self._readerError = exc
 
-    def _joinReader(self, finish=False):
-        """End the reader thread, waiting at most _READER_JOIN_TIMEOUT; no-op if there is none.
-
-        With *finish*, the reader first reads all remaining samples; otherwise it stops at its next check.
-        If the reader has not exited by the timeout, this logs an error and returns with it still
-        running; it exits at its next stop check, and may be inside a DAQmx read until then.
-        """
+    def _joinReader(self):
+        """Stop the reader thread and wait for it to exit; no-op if there is none."""
         thread = self._readerThread
         if thread is None:
             return
         self._readerThread = None
-        (self._finishReader if finish else self._stopReader).set()
-        thread.join(_READER_JOIN_TIMEOUT)
-        if thread.is_alive():
-            self._stopReader.set()
-            logger.error("NI-DAQ chunk reader did not exit within %g s; continuing without it", _READER_JOIN_TIMEOUT)
+        self._stopReader.set()
+        thread.join()
 
     def isDone(self):
         for t in self.tasks:
@@ -414,12 +391,12 @@ class SuperTask:
     def read(self):
         """Read every input sample not yet read; return ``{taskKey: (data, nPts)}``, data (nChans, nPts).
 
-        Lets a running chunk reader finish first. Raises RuntimeError, caused by the reader's
+        Stops a running chunk reader first. Raises RuntimeError, caused by the reader's
         exception, if one stopped it. The data arrays are views of the raw buffers.
         """
-        self._joinReader(finish=True)
-        if self._readerError:
-            raise RuntimeError("NI-DAQ chunk reader failed") from self._readerError[0]
+        self._joinReader()
+        if self._readerError is not None:
+            raise RuntimeError("NI-DAQ chunk reader failed") from self._readerError
         for key, raw in self.raw.items():
             i0 = self._samplesRead[key]
             if i0 >= self.numPts:
@@ -444,9 +421,7 @@ class SuperTask:
 
         finally:
             try:
-                # Stops the reader before any NI task is stopped or unreserved, unless it outlives
-                # the join timeout; then the tasks are stopped while it may still be in a read.
-                self._joinReader()
+                self._joinReader()  # before any NI task is stopped or unreserved
             finally:
                 for t in self.tasks:
                     try:
