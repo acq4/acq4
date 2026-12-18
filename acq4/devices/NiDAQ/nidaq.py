@@ -163,6 +163,13 @@ class NiDAQ(Device):
     # return [x for x in p if 'PFI' in x]
 
 class Task(DeviceTask):
+    """An NI-DAQ device task, running one SuperTask.
+
+    channelLayout(), readAvailable(), settledData() and getData() implement
+    acq4.devices.daq_result.DaqTask, which documents their contract; their docstrings here say
+    only what is specific to NI-DAQ.
+    """
+
     def __init__(self, dev, cmd, parentTask):
         checkCommand(cmd)
         DeviceTask.__init__(self, dev, cmd, parentTask)
@@ -214,30 +221,11 @@ class Task(DeviceTask):
                 acc.setOutputWaveform(self.st.outputChannelData(acc.channel))
 
     def channelLayout(self, channel):
-        """Return the length, rate and dtype of *channel*'s getData() output. Valid after configure().
-
-        This and readAvailable(), settledData() and getData() implement
-        acq4.devices.daq_result.DaqTask, which DAQ-backed device tasks read their results through.
-
-        Parameters
-        ----------
-        channel : str
-            The channel name, as passed to addChannel().
-
-        Returns
-        -------
-        ChannelLayout
-            (numOutput, rate, dtype).
-        """
+        """Return *channel*'s layout (DaqTask.channelLayout), from its accumulator."""
         return self._accumulators[self.st.absChanName(channel)].layout()
 
     def readAvailable(self):
-        """Read the input samples acquired since the last read, without waiting for more, and settle the input channels' values they complete.
-
-        Reads the DAQ (SuperTask.readAvailable()), so calls must not overlap each other, getData()
-        or stop(); the parent task's partial-result poll makes them while the run goes on. Does
-        nothing before start() or after getData().
-        """
+        """Read new samples (DaqTask.readAvailable) via SuperTask.readAvailable(); settle input channels."""
         nRead = self.st.readAvailable()
         if nRead == 0:
             return
@@ -246,21 +234,10 @@ class Task(DeviceTask):
                 acc.update(self.st.rawChannelData(acc.channel), nRead)
 
     def settledData(self, channel):
-        """Return a view of *channel*'s getData() values settled so far; reads nothing from the DAQ.
+        """Return a view of *channel*'s settled values (DaqTask.settledData).
 
-        Settled values are final. Output channels are settled after configure(); input channels
-        by readAvailable() and getData().
-
-        Parameters
-        ----------
-        channel : str
-            The channel name, as passed to addChannel().
-
-        Returns
-        -------
-        ndarray
-            The leading values of getData()'s 'data' that are settled; values settled later are
-            not in it.
+        Output channels are settled after configure(); input channels by readAvailable() and
+        getData().
         """
         acc = self._accumulators[self.st.absChanName(channel)]
         return acc.output[: acc.nSettled]
@@ -316,9 +293,9 @@ class Task(DeviceTask):
         pass
 
     def getData(self, channel):
-        """Return {'data': ndarray, 'info': {'rate': ..., 'numPts': ..., ...}} for *channel*.
+        """Return *channel*'s data (DaqTask.getData); 'info' holds 'rate', 'numPts', ...
 
-        Completes the channel: values already settled are returned unchanged.
+        Values already settled are returned unchanged.
         """
         res = self.st.getResult(channel)
         return self._accumulators[self.st.absChanName(channel)].settleAndFill(res)

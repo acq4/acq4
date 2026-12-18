@@ -12,7 +12,8 @@ class DaqTask(Protocol):
     """The DAQ device task interface that ResultAccumulator reads; acq4.devices.NiDAQ's Task
     implements it.
 
-    *channel* is a channel name as passed to the task's addChannel(). Calls must not overlap.
+    *channel* is a channel name as passed to the task's addChannel(). Calls must not overlap each
+    other or the task's stop().
     """
 
     def channelLayout(self, channel):

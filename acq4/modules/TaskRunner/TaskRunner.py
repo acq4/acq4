@@ -21,10 +21,6 @@ from acq4.util.Thread import Thread
 from pyqtgraph.debug import Profiler
 from pyqtgraph.util.mutex import Mutex
 from acq4.util.repaint_throttle import MAX_REPAINT_RATE, RepaintThrottle
-
-# shortest live update interval: partial results arriving faster than the docks repaint would only
-# load the GUI thread
-MIN_UPDATE_INTERVAL = 1 / MAX_REPAINT_RATE
 from acq4.util.task import ManualQtFriendlyTask
 from acq4.util.ui_state import UiState
 from . import analysisModules
@@ -32,6 +28,16 @@ from ..Module import Module
 from ...logging_config import get_logger
 
 logger = get_logger(__name__)
+
+# shortest live update interval: partial results arriving faster than the docks repaint would only
+# load the GUI thread
+MIN_UPDATE_INTERVAL = 1 / MAX_REPAINT_RATE
+
+
+def _updateInterval(protocolState):
+    """Return the update interval in seconds the protocol GUI state *protocolState* asks for, or None when live updates are off."""
+    return protocolState['liveUpdateInterval'] if protocolState['liveUpdate'] else None
+
 Ui_MainWindow = Qt.importTemplate('.TaskRunnerTemplate')
 
 
@@ -574,10 +580,18 @@ class TaskRunner(Module):
         self.currentTask.write(fileHandle.name())
 
     def testSingleClicked(self):
+        """Test button handler: warn about a slow update interval, then run once without storing.
+
+        The warning is here, not in runSingle(), so a loop is warned about once per click.
+        """
         self._warnIfUpdateIntervalTooLong()
         self.testSingle()
 
     def runSingleClicked(self):
+        """Record button handler: warn about a slow update interval, then run once and store.
+
+        The warning is here, not in runSingle(), so a loop is warned about once per click.
+        """
         self._warnIfUpdateIntervalTooLong()
         self.runSingle(store=True)
 
@@ -587,8 +601,8 @@ class TaskRunner(Module):
         Called once per Start click, so a loop or sequence is warned about once.
         """
         state = self.protoStateGroup.state()
-        interval, duration = state['liveUpdateInterval'], state['duration']
-        if state['liveUpdate'] and interval >= duration:
+        interval, duration = _updateInterval(state), state['duration']
+        if interval is not None and interval >= duration:
             logger.warning(
                 f"The live update interval ({interval:g} s) is not shorter than the task"
                 f" ({duration:g} s); partial results may not arrive before it ends."
@@ -649,10 +663,18 @@ class TaskRunner(Module):
         return future
 
     def runSequenceClicked(self):
+        """Record-sequence button handler: warn about a slow update interval, then run and store a sequence.
+
+        The warning is here, not in runSequence(), so a sequence is warned about once per click.
+        """
         self._warnIfUpdateIntervalTooLong()
         self.runSequence(store=True)
 
     def testSequenceClicked(self):
+        """Test-sequence button handler: warn about a slow update interval, then run a sequence without storing.
+
+        The warning is here, not in runSequence(), so a sequence is warned about once per click.
+        """
         self._warnIfUpdateIntervalTooLong()
         self.testSequence()
 
@@ -745,9 +767,9 @@ class TaskRunner(Module):
         prot['protocol']['timeout'] = None
 
         # the Manager reads only updateInterval; the two widget keys stay in the saved GUI state
-        liveUpdate = prot['protocol'].pop('liveUpdate')
-        interval = prot['protocol'].pop('liveUpdateInterval')
-        prot['protocol']['updateInterval'] = interval if liveUpdate else None
+        interval = _updateInterval(prot['protocol'])
+        del prot['protocol']['liveUpdate'], prot['protocol']['liveUpdateInterval']
+        prot['protocol']['updateInterval'] = interval
 
         # prof.mark('protocol state')
         store = (dh is not None)
@@ -1076,7 +1098,10 @@ class Task:
 class TaskThread(Thread):
     sigPaused = Qt.Signal()
     sigNewFrame = Qt.Signal(object)
-    sigPartialFrame = Qt.Signal(object)  # see AnalysisModule.newPartialFrame; emitted on a non-GUI thread
+    # every partial frame, emitted on the emitter thread; 'changed' as
+    # Manager.Task.addPartialResultHandler defines it; TaskRunner throttles these for docks and
+    # analysis modules
+    sigPartialFrame = Qt.Signal(object)
     sigExitFromError = Qt.Signal()
     sigTaskStarted = Qt.Signal(object)  # (params); see runOnce
 
