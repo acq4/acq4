@@ -105,6 +105,8 @@ def checkPartials(recorder, final, outputs=()):
             assert np.array_equal(call['prefix'][name], data[i, :s]), name
             assert np.array_equal(call['obj'].asarray()[i, :s], data[i, :s]), name
         assert np.shares_memory(call['obj'].asarray(), data)
+        # the Time axis is shared too: a copy per poll would cost the whole record (Q3)
+        assert np.shares_memory(call['obj'].xvals('Time'), final.xvals('Time'))
     assert final.settlement.isComplete()
     assert final.settlement.counts == dict.fromkeys(names, n)
 

@@ -285,6 +285,18 @@ def test_final_result(mode, order, usePartialCaches):
     assert final.settlement.counts == {**fullySettled(channels), 'frames': len(frames)} and final.settlement.isComplete()
 
 
+def test_frames_after_a_single_exposure_edge_follow_at_the_camera_period():
+    daq = SyntheticDaq(pulseTrace([(60, 100)]))
+    frames = makeFrames(3)
+    task = makeTask(PRECISE, daq, FakeFuture(frames))
+    daq.settle(NPTS)
+    times, precise = task.getResult().frameTimes()
+    camTimes = cameraTimes(frames)
+    period = camTimes[-1] / (len(frames) - 1)  # mean period of the camera timestamps
+    assert precise
+    np.testing.assert_allclose(times, 60 / RATE + period * np.arange(3))
+
+
 def test_partials_are_snapshots():
     daq = SyntheticDaq(pulseTrace(PULSES))
     future = FakeFuture(makeFrames(2))

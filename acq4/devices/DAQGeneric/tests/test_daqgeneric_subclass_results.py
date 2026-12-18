@@ -34,11 +34,16 @@ def wave(n, rate):
 
 
 class FakeLaser(DAQGeneric):
-    """DAQGeneric with the Laser methods LaserTask uses, and one DAQ-driven shutter."""
+    """DAQGeneric with the Laser methods LaserTask uses, and one DAQ-driven control channel.
 
-    def __init__(self, dm, name='Laser1'):
-        config = {'shutter': {'device': 'DAQ', 'channel': SHUTTER, 'type': 'do'}}
-        DAQGeneric.__init__(self, dm, {'shutter': dict(config['shutter']), 'power': {'type': 'ao', 'units': 'W'}},
+    The control is a digital 'shutter' by default, or an analog 'pCell' with *control* = 'pCell'.
+    """
+
+    def __init__(self, dm, name='Laser1', control='shutter'):
+        chan = {'shutter': (SHUTTER, 'do'), 'pCell': (AO, 'ao')}[control]
+        self.control = control
+        config = {control: {'device': 'DAQ', 'channel': chan[0], 'type': chan[1]}}
+        DAQGeneric.__init__(self, dm, {control: dict(config[control]), 'power': {'type': 'ao', 'units': 'W'}},
                             name)
         self.config = config
         self.params = {'currentPower': 0.5, 'expectedPower': 0.55}
@@ -49,15 +54,17 @@ class FakeLaser(DAQGeneric):
 
     def getDAQName(self, channel=None):
         if channel is None:
-            return DAQGeneric.getDAQName(self, 'shutter'), 'shutter'
+            return DAQGeneric.getDAQName(self, self.control), self.control
         return DAQGeneric.getDAQName(self, channel)
 
     def getParam(self, name):
         return self.params[name]
 
     def getChannelCmds(self, cmd, rate):
-        """Return the shutter command: open wherever the switch or power waveform is above 0."""
+        """Return the control command: the shutter open wherever the switch or power waveform is above 0, or the pCell following it."""
         waveform = cmd.get('switchWaveform', cmd.get('powerWaveform'))
+        if self.control == 'pCell':
+            return {'pCell': waveform * 1e3}
         return {'shutter': (waveform > 0).astype(float)}
 
 
@@ -113,6 +120,24 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column, npts):
     np.testing.assert_array_equal(written[0].asarray(), final.asarray())
     waveform = laserCmd.get('switchWaveform', laserCmd.get('powerWaveform'))
     assertLaserResult(final, laserTask, waveform, ds, column)
+
+
+@pytest.mark.parametrize('npts', [NPTS, NPTS + 1])  # NPTS + 1: not a multiple of ds
+def test_laser_power_row_is_downsampled_like_an_analog_pcell(dm, npts):
+    FakeLaser(dm, control='pCell')
+    ds = 3
+    waveform = pulses(npts) * 1e-3
+    command = {
+        'protocol': {'duration': npts / RATE},
+        'DAQ': {'rate': RATE, 'numPts': npts, 'downsample': ds},
+        'Laser1': {'powerWaveform': waveform},
+    }
+    _, result = runTask(dm, command)
+    final = result['Laser1']
+    assert [c['name'] for c in final._info[0]['cols']] == ['pCell', 'power']
+    pCellRow, powerRow = final.asarray()
+    assert len(powerRow) == len(pCellRow)
+    np.testing.assert_allclose(powerRow, downsampled('ao', waveform, ds))
 
 
 def assertLaserResult(result, laserTask, waveform, ds, column):

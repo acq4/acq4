@@ -84,12 +84,21 @@ def test_run_that_ended_without_a_result_does_not_hold_back_the_next(dock, monke
     dock.handlePartialResult(res, {})  # then the run is stopped
     calls = _recordSetImage(monkeypatch, dock)
     dock.taskStarted({})
-    _, nextRes = _partial(3)
+    task, nextRes = _partial(3)
     dock.handlePartialResult(nextRes, {})
     assert len(calls) == 1
     img, kw = calls[0]
     np.testing.assert_array_equal(img, nextRes.frames()[-1].data())
     assert kw == {'autoRange': True}
+
+    # later live images of the run keep the user's zoom and pan
+    task._future.arrive(makeFrames(5)[3:])
+    newer = task.partialResult()
+    dock.handlePartialResult(newer, {})
+    assert len(calls) == 2
+    img, kw = calls[1]
+    np.testing.assert_array_equal(img, newer.frames()[-1].data())
+    assert kw == {'autoRange': False}
 
 
 def _recordSetImage(monkeypatch, gui):
