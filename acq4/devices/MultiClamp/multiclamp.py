@@ -449,7 +449,7 @@ class MultiClampTask(DeviceTask):
 
         self.usedChannels = None
         self.daqTasks = {}
-        self._resultAcc = None  # this run's ResultAccumulator, once _accumulator() built it
+        self._resultAcc = None  # the task's ResultAccumulator, once _accumulator() built it
 
         ## Sanity checks and default values for command:
         
@@ -579,7 +579,7 @@ class MultiClampTask(DeviceTask):
         return self._accumulator().partialResult()
 
     def _accumulator(self):
-        """Return this run's ResultAccumulator, building it at the run's first result call.
+        """Return the task's ResultAccumulator, building it at the first result call.
 
         Not built in configure(), which runs before the DAQ tasks are configured (see
         getConfigOrder).

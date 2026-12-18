@@ -203,7 +203,8 @@ class DeviceTask(object):
         5. Controller calls start() on each DeviceTask in an order that satisfies the dependencies
            declared by getStartOrder().
            While the task runs, if its protocol has an updateInterval, the controller may call
-           partialResult() on each DeviceTask, on another thread (see partialResult()).
+           partialResult() on each DeviceTask, on another thread, possibly while isDone() runs
+           (see partialResult()).
         6. If requested, controller calls abort() (which calls stop()) on each DeviceTask.
         7. Controller periodically calls isDone() on each DeviceTask until all return True.
         8. Controller calls stop() on each DeviceTask.
@@ -324,7 +325,9 @@ class DeviceTask(object):
 
         Called one at a time on a non-GUI thread, only after every device task of the parent task
         was started and never once the parent task begins stopping them, so never during
-        configure() or getResult(). It is called whenever the parent task polls for partial
+        configure() or getResult(). It may run at the same time as isDone(), which the thread
+        watching the task calls, so state shared with isDone() must be safe to use from both
+        threads. It is called whenever the parent task polls for partial
         results (every updateInterval), whether or not this device acquired anything, so its cost
         in sample data must be no more than handling the samples settled since the previous call;
         copying a list of per-item references, such as a camera's frames, is fine. An exception
@@ -337,10 +340,10 @@ class DeviceTask(object):
             An object shaped like getResult()'s, plus a ``settlement`` attribute (an
             acq4.util.partial_results.Settlement) saying how much of it is settled. The returned
             object itself must carry it: slices, views and copies of it (e.g. a MetaArray's) do
-            not. Its settled values never change and may be read from any thread at any time;
-            values past them are undefined. Callers must not change it; its array data should be
-            read-only views. It may share memory with later partial results and with the final
-            result.
+            not. Its settled values never change and may be read from any thread at any time, and
+            callers may keep it; values past them are undefined. Callers must not change it; its
+            array data should be read-only views. It may share memory with later partial results
+            and with the final result.
         """
         return None
 

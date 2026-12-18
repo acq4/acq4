@@ -23,8 +23,7 @@ class ResultAccumulator:
 
     Values are copied in once, as the DAQ tasks settle them, mapped to device units; they are
     never rewritten. partialResult() and getResult() wrap the buffer without copying it: partial
-    results are read-only views, so their settled values never change; the final result is
-    writable, and writing to it changes the partial results that share its memory.
+    results are read-only views (see DeviceTask.partialResult); the final result is writable.
 
     Calls must not overlap; any thread may make them.
 

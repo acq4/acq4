@@ -625,7 +625,10 @@ class CameraTask(DAQGenericTask):
         self.recordHandle = None
         self.stopRecording = False
         self._stopTime = 0
-        self._resetRunState()
+        self.resultObj = None  # the completed CameraTaskResult; set by getResult()
+        self._future = None  # the run's frame acquisition; created by configure() or start()
+        # rising edges of the exposure trace; partialResult() and getResult() share them
+        self._exposureEdges = _ExposureEdges(bool(self.camCmd.get("triggerProtocol", False)))
 
         # acq is running, task needs camera to restart:
         #   stop acq in configure, start acq in start, stop acq in stop, start acq in getResults
@@ -638,17 +641,8 @@ class CameraTask(DAQGenericTask):
         self._dev_needs_restart = False
         self._dev_was_running = False
 
-    def _resetRunState(self):
-        """Start a run's result state; a task may be executed more than once."""
-        self.resultObj = None  # the completed CameraTaskResult; set by getResult()
-        self._future = None  # the run's frame acquisition; created by configure() or start()
-        # rising edges of this run's exposure trace; partialResult() and getResult() share them
-        self._exposureEdges = _ExposureEdges(bool(self.camCmd.get("triggerProtocol", False)))
-
     def configure(self):
-        """Start a run: reset its result state (frames, exposure edges), set camera parameters, and configure the DAQ channels."""
-        self._resetRunState()
-
+        """Set camera parameters and configure the DAQ channels."""
         # Merge command into default values:
         prof = Profiler("Camera.CameraTask.configure", disabled=True)
 

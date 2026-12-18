@@ -275,9 +275,9 @@ class DAQGeneric(Device):
 class DAQGenericTask(DeviceTask):
     """A task that records and drives a DAQGeneric device's channels through its DAQ tasks.
 
-    Subclasses add to the result by extending _resultColumns(), the rows of both getResult() and
-    partialResult(), and _resultInfo(), the final result's info. A subclass that overrides
-    getResult() gets no partial results unless it also overrides partialResult() to match.
+    Subclasses add to the final result's info by extending _resultInfo(). A subclass that
+    overrides getResult() gets no partial results unless it also overrides partialResult() to
+    match.
     """
 
     def __init__(self, dev, cmd, parentTask):
@@ -287,7 +287,7 @@ class DAQGenericTask(DeviceTask):
         self._DAQCmd = cmd
         ## Stores the list of channels that will generate or acquire buffered samples
         self.bufferedChannels = []
-        self._resultAcc = None  # this run's ResultAccumulator, once _accumulator() built it
+        self._resultAcc = None  # the task's ResultAccumulator, once _accumulator() built it
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
@@ -447,7 +447,7 @@ class DAQGenericTask(DeviceTask):
         return self._accumulator().partialResult()
 
     def _accumulator(self):
-        """Return this run's ResultAccumulator, building it at the run's first result call.
+        """Return the task's ResultAccumulator, building it at the first result call.
 
         Not built in configure(), which runs before the DAQ tasks are configured (see
         getConfigOrder), nor in start(), which subclasses may override without calling it.
@@ -459,9 +459,8 @@ class DAQGenericTask(DeviceTask):
     def _resultColumns(self):
         """Return a ResultColumn per buffered channel, in result order.
 
-        Runs once per run, at its first result call: with partial results on, on the emitter thread
-        while the devices run. Overrides must therefore use only state recorded in configure() or
-        createChannels(), not query hardware.
+        Runs once, at the first result call: with partial results on, on the emitter thread while
+        the devices run, which is why the units are read in configure() rather than here.
         """
         return [
             ResultColumn(

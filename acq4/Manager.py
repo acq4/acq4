@@ -992,37 +992,33 @@ def getManager() -> Manager:
 
 EMITTER_THREAD_PREFIX = "Task partial results"  # PartialResultEmitter thread names start with this
 
-# (updateInterval, duration) pairs already warned about: a loop or sequence runs a new Task each
-# time, and the warning says all there is to say the first time
-_warnedSlowUpdateIntervals = set()
-
 
 class PartialResultEmitter:
-    """One run's partial-result emitter: a thread that polls the devices and calls the handlers.
+    """A task's partial-result emitter: a thread that polls the devices and calls the handlers.
 
-    *tasks* is {devName: DeviceTask}; *handlers* are called with each delivery, under the rules of
-    Task.addPartialResultHandler (and DeviceTask.partialResult for the devices). An exception ends
-    partial results for the run; its final result is unaffected.
+    *tasks* is {devName: DeviceTask}; *handlers* is the list of handlers, called with each delivery
+    under the rules of Task.addPartialResultHandler (and DeviceTask.partialResult for the
+    devices); handlers appended to it before start() are called too. *protocolResult* returns a new
+    dict for each delivery's 'protocol' entry. An exception ends partial results for the run; its
+    final result is unaffected.
     """
 
-    def __init__(self, tasks, handlers):
+    def __init__(self, tasks, handlers, protocolResult):
         self._tasks = tasks
-        self._handlers = list(handlers)
-        self.startTime = None  # the task's start time, for each delivery's 'protocol' entry
+        self._handlers = handlers
+        self._protocolResult = protocolResult
         self._interval = None  # seconds between polls, set by start()
         self._lastSettlement = {}  # {devName: Settlement} of the devices' last partial results
         self._stopRequested = threading.Event()
-        # created here rather than in start(), so stop() never sees a thread object that start()
-        # has not started yet; a thread started after stop() exits at its first wait
+        # created here rather than in start(), so stop() always has a thread to check; one not yet
+        # started is not alive, and if start() starts it after stop(), it exits at its first wait
         self._thread = threading.Thread(target=self._run, daemon=True)
 
-    def start(self, startTime, interval, label):
+    def start(self, interval, label):
         """Start the emitter thread, which calls pollAndDeliver() every *interval* seconds until stop().
 
-        Call at most once. *startTime* is the task's start time, passed in each delivery's
-        'protocol' entry; the thread is named EMITTER_THREAD_PREFIX followed by *label*.
+        Call at most once. The thread is named EMITTER_THREAD_PREFIX followed by *label*.
         """
-        self.startTime = startTime
         self._interval = interval
         self._thread.name = f"{EMITTER_THREAD_PREFIX} ({label})"
         self._thread.start()
@@ -1041,7 +1037,7 @@ class PartialResultEmitter:
         Blocks while the devices and handlers are called, on the calling thread. 'changed' is as
         Task.addPartialResultHandler defines it. Calls no handler once stop() was called.
         """
-        result = {'protocol': {'startTime': self.startTime}}
+        result = {'protocol': self._protocolResult()}
         changed = set()
         for devName, task in self._tasks.items():
             devResult = task.partialResult()
@@ -1095,8 +1091,9 @@ class Task:
         self.abortRequested = False
         self._done = False
 
-        # Partial results: the handlers, and the current run's emitter (_partialEmitter), which
-        # _resetPartialResults() sets at the end of __init__ and at each execute(), so stop()
+        self._executed = False  # a Task runs once; execute() raises if called again
+
+        # Partial results: the handlers, and the emitter, built at the end of __init__ so stop()
         # always has one. They never involve taskLock; stop() stops the emitter before taking it.
         self._partialHandlers = []
 
@@ -1130,7 +1127,7 @@ class Task:
                 logger.warning(f"Device '{devName}' does not have a task interface; ignoring.")
                 continue
             self.tasks[devName] = task
-        self._resetPartialResults()
+        self._partialEmitter = PartialResultEmitter(self.tasks, self._partialHandlers, self._protocolResult)
 
     @staticmethod
     def getDevName(obj):
@@ -1187,27 +1184,21 @@ class Task:
         return order
 
     def execute(self, block=True, processEvents=True):
-        """Start the task.
+        """Start the task; a Task runs once, so a second call raises RuntimeError.
 
         If block is true, then the function blocks until the task is complete.
         if processEvents is true, then Qt events are processed while waiting for the task to complete.
         """
         # Panic Lock guard, before taskLock: abortAllTasks() needs that lock to halt this task.
         self.dm.globalHalt.check()
-        # A previous run's emitter must not call into the devices while they are configured again.
-        # Not under taskLock: a handler call in progress may take it.
-        self._partialEmitter.stop()
         # taskLock covers setup and start only; it is dropped again before the
         # wait loop below (see there).
         self.taskLock.lock()
         holdingTaskLock = True
         try:
-            self.startedDevs = []
-            self.stopped = False  # whether sub-tasks have been stopped yet
-            self.abortRequested = False
-            self._done = False  # cached output of isDone()
-            self.startTime = None
-            self._resetPartialResults()
+            if self._executed:
+                raise RuntimeError(f"Task[{self.id}] was already executed; create a new Task to run again.")
+            self._executed = True
 
             # Make this task reachable from Manager.abortAllTasks(). Removed
             # again in stop(), which every exit path from here goes through
@@ -1255,8 +1246,7 @@ class Task:
                 self.startTime = ptime.time()
 
                 if self.updateInterval is not None:
-                    self._partialEmitter.start(self.startTime, self.updateInterval, f"Task[{self.id}]")
-                    self._warnIfUpdateIntervalTooLong()
+                    self._partialEmitter.start(self.updateInterval, f"Task[{self.id}]")
 
                 if not block:
                     prof.finish()
@@ -1317,14 +1307,14 @@ class Task:
             elif self._done is not False:
                 raise self._done
 
-            timeout = self._exceededTimeout()
+            timeout = self._timeoutIfExceeded()
             if timeout is None:
-                return self._checkDone()
+                return self._updateDone()
             self._done = RuntimeError("Task timed out (>%0.2fs)." % timeout)
         self.stop(abort=True)  # not under taskLock: stop() joins the emitter thread first
         raise self._done
 
-    def _exceededTimeout(self):
+    def _timeoutIfExceeded(self):
         """Return the task's timeout in seconds if the running task has exceeded it, else None.
 
         By default, timeout occurs 10 sec after the requested duration has elapsed; the protocol's
@@ -1337,10 +1327,11 @@ class Task:
             return timeout
         return None
 
-    def _checkDone(self):
-        """Return True, and remember it for isDone(), once the duration has elapsed (or abort was requested) and every device task is done.
+    def _updateDone(self):
+        """Return whether the task is done, remembering True for isDone().
 
-        Call with taskLock held.
+        Done means the duration has elapsed (or abort was requested) and every device task is
+        done. Call with taskLock held.
         """
         # For testing tasks that fail to complete
         if getattr(self, 'test_endless', False):
@@ -1350,23 +1341,6 @@ class Task:
                 return False
         self._done = self._tasksDone()
         return self._done
-
-    def _warnIfUpdateIntervalTooLong(self):
-        """Log a warning if no partial result can arrive before the task ends, once per (interval, duration).
-
-        A loop or sequence creates a new Task for every run; warning at each would bury other
-        log messages under copies of this one.
-        """
-        duration = self.duration()
-        key = (self.updateInterval, duration)
-        if duration is None or self.updateInterval < duration or key in _warnedSlowUpdateIntervals:
-            return
-        _warnedSlowUpdateIntervals.add(key)
-        logger.warning(
-            f"Task[{self.id}]: the partial-result update interval ({self.updateInterval:g} s)"
-            f" is not shorter than the task ({duration:g} s); no partial results will"
-            " arrive before it ends."
-        )
 
     def _tasksDone(self):
         for t in self.tasks:
@@ -1419,7 +1393,7 @@ class Task:
 
                 if not abort and self.result is None:
                     ## Let each device generate its own output structure.
-                    result = {'protocol': {'startTime': self.startTime}}
+                    result = {'protocol': self._protocolResult()}
                     for devName in self.tasks:
                         try:
                             result[devName] = self.tasks[devName].getResult()
@@ -1455,13 +1429,14 @@ class Task:
     def getResult(self):
         """Stop the device tasks and return the result: {devName: device result, ...}.
 
-        Call once isDone() is True; it does not end a run early (abort() does). Must not be called
-        with taskLock held (see stop()).
+        Call once isDone() is True: it stops the device tasks first, so an earlier call ends the
+        run early and raises RuntimeError or returns a truncated result (use abort() to end a run
+        on purpose). Must not be called with taskLock held (see stop()).
 
         Raises
         ------
         RuntimeError
-            If a device task has not finished.
+            If a device task has not finished once stopped.
         """
         self.stop()
         return self.result
@@ -1476,15 +1451,13 @@ class Task:
         device's partial result changed, so at most that often, one at a time, on a non-GUI
         thread. Handlers must return quickly and must not wait on other threads: stopping or
         aborting the task, including a Panic abort, waits for a handler call in progress. A
-        handler may call isDone(), getResult(), stop() and abort() of this task, but no other
-        method. An exception from a handler, or from a device's partialResult(), is logged and
-        ends partial results for the rest of the run; the final result is unaffected.
+        handler may call isDone(), stop() and abort() of this task, but no other method. An
+        exception from a handler, or from a device's partialResult(), is logged and ends partial
+        results for the rest of the run; the final result is unaffected.
 
-        Partial results must not be changed; DAQ devices' arrays in them are read-only views (see
-        DeviceTask.partialResult). A handler may keep them and read their settled parts from any
-        thread at any time; acq4 never changes settled values. They may share memory with the
-        final result, which stays writable, so code that writes to the final result changes the
-        partial results kept from that run.
+        What a partial result is, and how it may be used, is defined by DeviceTask.partialResult.
+        The final result stays writable, so code that writes to it changes the partial results
+        kept from that run.
 
         Parameters
         ----------
@@ -1498,9 +1471,9 @@ class Task:
         """
         self._partialHandlers.append(fn)
 
-    def _resetPartialResults(self):
-        """Start a run's partial-result state with the handlers registered so far."""
-        self._partialEmitter = PartialResultEmitter(self.tasks, self._partialHandlers)
+    def _protocolResult(self):
+        """Return a new dict for the 'protocol' entry of a result, final or partial."""
+        return {'startTime': self.startTime}
 
     def reserveDevices(self, reserver: str = None):
         if reserver is None:

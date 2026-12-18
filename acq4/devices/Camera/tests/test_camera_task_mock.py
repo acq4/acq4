@@ -233,23 +233,3 @@ def test_task_failing_before_the_camera_starts_leaves_no_exposure_log(rig, monke
     task.tasks['Camera']._future.stop()
     assert cam._exposureLog is None
     assert [r.levelname for r in caplog.records if 'Error in task execution' in r.getMessage()] == ['ERROR']
-
-
-def test_reexecuted_task_returns_the_new_run(rig):
-    # camera only: a re-executed NiDAQ task would create its DAQmx channels a second time
-    dm, cam = rig
-    command = {'protocol': {'duration': NPTS / RATE}, 'Camera': {'record': True, 'params': {}}}
-    task, result = runTask(dm, command)
-    first = result['Camera']
-    firstFrames = first.frames()
-    assert len(firstFrames) > 0
-
-    task.execute(block=False)
-    waitUntil(task.isDone)
-    second = task.getResult()['Camera']
-
-    assert second is not first and second.settlement.isComplete()
-    assert first.frames() == firstFrames
-    assert len(second.frames()) > 0
-    firstEnd = max(f.info()['time'] for f in firstFrames)
-    assert min(f.info()['time'] for f in second.frames()) > firstEnd
