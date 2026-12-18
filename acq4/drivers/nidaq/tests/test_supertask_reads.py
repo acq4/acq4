@@ -64,6 +64,7 @@ def recordReads(st):
     reads = []
     for key in (AI_KEY, DI_KEY):
         def readInto(out, offset, timeout, orig=st.tasks[key].readInto, key=key):
+            """Record the read, then read as the task does."""
             reads.append((key, offset, out.shape[0], timeout))
             return orig(out, offset, timeout)
         st.tasks[key].readInto = readInto
@@ -111,6 +112,7 @@ def test_polled_run_matches_unpolled_run():
     prefixes = []
 
     def poll(nRead):
+        """Record copies of the samples valid after a readAvailable() that returned *nRead*."""
         prefixes.append((nRead, {ch: st.rawChannelData(ch)[:nRead].copy() for ch in AI_CHANS + DI_CHANS}))
 
     result = runToCompletion(st, poll)
@@ -175,18 +177,6 @@ def test_readAvailable_before_the_clock_starts_reads_nothing():
     assert time.perf_counter() - t0 < 5.0  # well short of the 10 s final read timeout
 
 
-def test_configure_clocks_forgets_the_previous_run():
-    nPts = 1000
-    st = makeSuperTask(nPts)
-    first = runToCompletion(st)[AI_KEY]["data"]
-    firstCopy = first.copy()
-    st.configureClocks(rate=RATE, nPts=nPts)
-    assert st.readAvailable() == 0  # the previous run's samples are not this run's
-    with pytest.raises(ValueError):
-        st.rawChannelData(AI_CHANS[0])
-    np.testing.assert_array_equal(first, firstCopy)
-
-
 def test_read_error_while_polling_is_raised_again_by_the_final_read():
     nPts = 20_000
     st = makeSuperTask(nPts)
@@ -194,6 +184,7 @@ def test_read_error_while_polling_is_raised_again_by_the_final_read():
     reads = []
 
     def readInto(out, offset, timeout, orig=task.readInto):
+        """Read as the task does the first time; raise from the second read on."""
         reads.append(offset)
         if len(reads) > 1:
             raise RuntimeError("boom")
@@ -276,14 +267,3 @@ def test_output_channel_data_matches_the_result_for_mixed_dtypes():
         row = st.getResult(ch)["data"]
         assert data.dtype == row.dtype == np.float32
         assert np.shares_memory(data, row)
-
-
-def test_rerun_keeps_previous_result():
-    nPts = 1000
-    st = makeSuperTask(nPts)
-    first = runToCompletion(st)[AI_KEY]["data"]
-    firstCopy = first.copy()
-    second = runToCompletion(st)[AI_KEY]["data"]
-    assert not np.shares_memory(first, second)
-    np.testing.assert_array_equal(first, firstCopy)
-    np.testing.assert_array_equal(second, firstCopy)

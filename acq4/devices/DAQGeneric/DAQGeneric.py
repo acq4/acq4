@@ -276,8 +276,8 @@ class DAQGenericTask(DeviceTask):
     """A task that records and drives a DAQGeneric device's channels through its DAQ tasks.
 
     Subclasses add to the result by extending _resultColumns(), the rows of both getResult() and
-    partialResult(), and _resultInfo(), the final result's info. A subclass that changes
-    getResult()'s output instead must override partialResult() to match it, or to return None.
+    partialResult(), and _resultInfo(), the final result's info. A subclass that overrides
+    getResult() gets no partial results unless it also overrides partialResult() to match.
     """
 
     def __init__(self, dev, cmd, parentTask):
@@ -295,17 +295,13 @@ class DAQGenericTask(DeviceTask):
         return [], list(daqs)  ## this device should be configured before its DAQs
 
     def configure(self):
-        """Start a run: reset per-run result state, read the mapping and units, and preset or record channel values."""
+        """Start a run: read the mapping and units, and preset or record channel values."""
         ## Record initial state or set initial value
         ## NOTE:
         ## Subclasses should call this function only _after_ making any changes that will affect the mapping between
         ## physical values and channel voltages.
 
         prof = Profiler('DAQGenericTask.configure', disabled=True)
-        ## per-run state; createChannels() fills it once per DAQ task
-        self._resultAcc = None
-        self.daqTasks = {}
-        self.bufferedChannels = []
         self.mapping = self.dev.getMapping(chans=list(
             self._DAQCmd.keys()))  ## remember the mapping so we can properly translate data after it has been returned
         ## units of every result column, read here because device overrides of getChanUnits() may access hardware
@@ -437,10 +433,17 @@ class DAQGenericTask(DeviceTask):
         Each call returns a new MetaArray over the run's result buffer, with a complete
         ``settlement`` (see ResultAccumulator.getResult).
         """
-        return self._accumulator().getResult()
+        return self._accumulator().getResult(self._resultInfo)
 
     def partialResult(self):
-        """Return the recorded channels settled so far as a MetaArray with a ``settlement``, or None if none are buffered."""
+        """Return the recorded channels settled so far as a read-only MetaArray with a ``settlement``.
+
+        Returns None if no channels are buffered, or if the task's class overrides getResult() but
+        not partialResult(), as its partial results would not match its final result.
+        """
+        cls = type(self)
+        if cls.getResult is not DAQGenericTask.getResult and cls.partialResult is DAQGenericTask.partialResult:
+            return None
         return self._accumulator().partialResult()
 
     def _accumulator(self):
@@ -450,11 +453,16 @@ class DAQGenericTask(DeviceTask):
         getConfigOrder), nor in start(), which subclasses may override without calling it.
         """
         if self._resultAcc is None:
-            self._resultAcc = ResultAccumulator(self._resultColumns(), self._resultInfo)
+            self._resultAcc = ResultAccumulator(self._resultColumns())
         return self._resultAcc
 
     def _resultColumns(self):
-        """Return a ResultColumn per buffered channel, in result order."""
+        """Return a ResultColumn per buffered channel, in result order.
+
+        Runs once per run, at its first result call: with partial results on, on the emitter thread
+        while the devices run. Overrides must therefore use only state recorded in configure() or
+        createChannels(), not query hardware.
+        """
         return [
             ResultColumn(
                 name=ch,
@@ -467,7 +475,11 @@ class DAQGenericTask(DeviceTask):
         ]
 
     def _resultInfo(self, infos):
-        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*.
+
+        Runs in getResult(), on whichever thread stops the task, after the devices have stopped;
+        overrides should use state recorded in configure() rather than query hardware.
+        """
         daqState = OrderedDict()
         for ch in self.dev._DGConfig:
             if ch in infos:

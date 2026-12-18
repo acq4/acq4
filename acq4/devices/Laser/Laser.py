@@ -1,5 +1,4 @@
 import numpy as np
-import pyqtgraph as pg
 import time
 from scipy import stats
 
@@ -7,6 +6,7 @@ from scipy import stats
 from MetaArray import MetaArray
 from acq4.Manager import getManager
 from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
+from acq4.devices.NiDAQ.accumulator import downsampleWaveform
 from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
 from acq4.util.HelpfulException import HelpfulException
@@ -905,11 +905,11 @@ class LaserTask(DAQGenericTask):
         
         DAQGenericTask.configure(self) ## DAQGenericTask will use self.cmd['daqProtocol']
         
-    def partialResult(self):
-        """Return None: no partial results, because getResult() appends the power or switch waveform to the DAQ result."""
-        return None
-
     def getResult(self):
+        """Return the DAQ result with the power or switch command waveform appended as a row, and the laser's info.
+
+        DAQGenericTask gives no partial results to a subclass that changes getResult() like this.
+        """
         ## getResult from DAQGeneric, then add in command waveform
         result = DAQGenericTask.getResult(self)
         if result is None:
@@ -922,13 +922,14 @@ class LaserTask(DAQGenericTask):
         for ch in ['shutter', 'qSwitch', 'pCell']:
             if ch in daqInfo:
                 ds = daqInfo[ch].get('downsampling', 1)
+                chanType = self.dev._DGConfig[ch]['type']  # the appended row is downsampled like this channel
                 break
         
         if 'powerWaveform' in self.cmd:
             ## downsample power waveform to match other channels
             power = self.cmd['powerWaveform']
             if ds > 1:
-                power = pg.downsample(power, int(ds))
+                power = downsampleWaveform(power, chanType, int(ds))
             arr = np.append(arr, power[np.newaxis, :], axis=0)
             
             #result = np.append(result, self.cmd['powerWaveform'][np.newaxis, :], axis=0)
@@ -936,7 +937,7 @@ class LaserTask(DAQGenericTask):
         elif 'switchWaveform' in self.cmd:
             switch = self.cmd['switchWaveform']
             if ds > 1:
-                switch = pg.downsample(switch, int(ds))
+                switch = downsampleWaveform(switch, chanType, int(ds))
             arr = np.append(arr, switch[np.newaxis, :], axis=0)
             #result = np.append(result, self.cmd['switchWaveform'][np.newaxis, :], axis=0)
             result._info[0]['cols'].append({'name': 'switch'})

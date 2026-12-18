@@ -70,21 +70,23 @@ def dm():
     return dm
 
 
-def pulses():
-    """Return an NPTS waveform alternating between 0 and 0.8 every 1000 samples."""
-    return 0.8 * ((np.arange(NPTS) // 1000) % 2)
+def pulses(n=NPTS):
+    """Return an *n*-sample waveform alternating between 0 and 0.8 every 1000 samples."""
+    return 0.8 * ((np.arange(n) // 1000) % 2)
 
 
-@pytest.mark.parametrize('laserCmd, ds, column', [
-    ({'switchWaveform': pulses()}, 1, {'name': 'switch'}),
-    ({'powerWaveform': pulses() * 1e-3}, 2, {'name': 'power', 'units': 'W'}),
+@pytest.mark.parametrize('laserCmd, ds, column, npts', [
+    ({'switchWaveform': pulses()}, 1, {'name': 'switch'}, NPTS),
+    ({'powerWaveform': pulses() * 1e-3}, 2, {'name': 'power', 'units': 'W'}, NPTS),
+    # not a multiple of ds: the subsampled shutter row has one sample more than whole bins
+    ({'powerWaveform': pulses(NPTS + 1) * 1e-3}, 2, {'name': 'power', 'units': 'W'}, NPTS + 1),
 ])
-def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
+def test_laser_appends_its_column_once(dm, laserCmd, ds, column, npts):
     laser = FakeLaser(dm)
     rec = PartialRecorder('Probe')
     command = {
-        'protocol': {'duration': NPTS / RATE, 'updateInterval': INTERVAL},
-        'DAQ': {'rate': RATE, 'numPts': NPTS, 'downsample': ds},
+        'protocol': {'duration': npts / RATE, 'updateInterval': INTERVAL},
+        'DAQ': {'rate': RATE, 'numPts': npts, 'downsample': ds},
         'Laser1': laserCmd,
         'Probe': {'P': {'record': True}},
     }
@@ -92,6 +94,7 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
     laserTask = task.tasks['Laser1']
     final = result['Laser1']
 
+    # LaserTask overrides getResult() but not partialResult(), so DAQGenericTask gives it no partials
     assert len(rec.calls) >= 2 and all('Laser1' not in call['keys'] for call in rec.calls)
     assert laserTask.partialResult() is None
     assert type(final) is MetaArray
@@ -106,7 +109,7 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
     laserTask.storeResult(_Dir())  # calls getResult() again: the same result, column appended once
     for res in (final, written[0]):
         assert res._info[0]['cols'] == [{'name': 'shutter', 'units': None}, column]
-        assert res.shape == (2, NPTS // ds)
+        assert res.shape == (2, -(-npts // ds))
     np.testing.assert_array_equal(written[0].asarray(), final.asarray())
     waveform = laserCmd.get('switchWaveform', laserCmd.get('powerWaveform'))
     assertLaserResult(final, laserTask, waveform, ds, column)
@@ -114,11 +117,12 @@ def test_laser_appends_its_column_once(dm, laserCmd, ds, column):
 
 def assertLaserResult(result, laserTask, waveform, ds, column):
     """The shutter opened wherever *waveform* > 0 (a digital 1 is a port sample with every line high),
-    then *waveform* itself as the appended column, both downsampled by *ds*; then DAQ and Laser info.
+    then *waveform* itself as the appended column, both downsampled by *ds* as the shutter's digital
+    channel is; then DAQ and Laser info.
     """
-    n = NPTS // ds
     shutter = downsampled('do', (waveform > 0).astype(float), ds) * 0xFFFFFFFF
-    data = np.array([shutter, downsampled('ao', waveform, ds)])
+    n = len(shutter)
+    data = np.array([shutter, downsampled('do', waveform, ds)])
     startTime = laserTask.daqTasks['shutter'].st.startTime
     daq = OrderedDict(
         [

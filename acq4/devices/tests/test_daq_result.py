@@ -36,3 +36,40 @@ def test_result_with_settlement_stores_like_a_plain_metaarray(tmp_path):
     np.testing.assert_array_equal(readBack.asarray(), result.asarray())
     assert readBack.listColumns('Channel') == ['primary', 'command']
     assert readBack.infoCopy()[-1] == result.infoCopy()[-1]
+
+
+def test_settled_values_are_copied_once_and_never_recomputed():
+    """Values already in the buffer are not read from the DAQ task again: garbage written over the
+    source's settled prefix after a partial reaches neither later partials nor the final result."""
+    records = {'a': np.arange(100.0), 'b': -np.arange(100.0)}
+    run = FakeDaqRun({ch: r.copy() for ch, r in records.items()}, 1000.0)
+    partials = [run.partial(a=30, b=10)]
+    run.daqTask.records['a'][:30] = 7.0
+    run.daqTask.records['b'][:10] = 7.0
+    partials.append(run.partial(a=60, b=50))
+    run.daqTask.records['a'][:60] = 7.0
+    run.daqTask.records['b'][:50] = 7.0
+    final = run.final()
+    for res in partials + [final]:
+        for ch, n in res.settlement.counts.items():
+            np.testing.assert_array_equal(channelRow(res, ch)[:n], records[ch][:n])
+    np.testing.assert_array_equal(channelRow(final, 'a')[60:], records['a'][60:])
+
+
+def test_partial_results_are_read_only_and_the_final_result_writable():
+    run = FakeDaqRun({'a': np.arange(10.0)}, 1000.0)
+    partial = run.partial(a=5)
+    with pytest.raises(ValueError):
+        partial['a'][:] = 0.0
+    with pytest.raises(ValueError):
+        channelRow(partial, 'a')[0] = 0.0
+    final = run.final()
+    final['a'][0] = 1.5  # the final result stays writable; it shares the partials' memory
+    assert channelRow(partial, 'a')[0] == 1.5
+
+
+def test_partial_result_reads_each_daq_task_once():
+    run = FakeDaqRun({'a': np.arange(10.0), 'b': np.arange(10.0), 'c': np.arange(10.0)}, 1000.0)
+    run.partial(a=5)
+    run.partial(a=6, b=6, c=6)
+    assert run.daqTask.readCalls == 2

@@ -42,10 +42,6 @@ class _FakeSuperTask:
         """Return the channel's raw buffer, as SuperTask does."""
         return self.raw[:, self.index]
 
-    def readAvailable(self):
-        """Report no newly acquired samples: these tests settle input channels by update()."""
-        return 0
-
     def getResult(self, channel):
         """Return the channel's whole record and info, as SuperTask.getResult(channel) does."""
         return {
@@ -268,8 +264,18 @@ def test_input_without_downsampling_settles_into_the_raw_buffer(typ):
     assert np.shares_memory(task.getData(CHAN)['data'], raw)
 
 
-def test_wrong_raw_length_raises():
-    acc = DaqChannelAccumulator(CHAN, 'ai', makeCmd(1, 100))
-    with pytest.raises(ValueError):
-        acc.update(np.zeros(99), 50)
-    assert acc.nSettled == 0
+@pytest.mark.parametrize('typ', ['ai', 'di'])
+def test_settled_values_are_never_recomputed_from_the_raw_buffer(typ):
+    """With downsampling, update() and getData() compute only bins not yet settled: garbage written
+    over the raw samples behind settled bins changes none of the settled values."""
+    nPts, ds = 1000, 4
+    signal = makeSignal(typ, nPts)
+    task = makeTask(makeCmd(ds, nPts), typ, signal)
+    acc = task._accumulators[CHAN]
+    raw = task.st.rawChannelData(CHAN)
+    expected = downsampled(typ, signal, ds)
+    for nRead in (101, 457, 802):
+        acc.update(raw, nRead)
+        raw[: acc.nSettled * ds] = raw.dtype.type(7)  # behind the settled bins only
+    result = task.getData(CHAN)['data']
+    np.testing.assert_array_equal(result, expected)

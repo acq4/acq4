@@ -179,7 +179,7 @@ class Task(DeviceTask):
         return self.cmd['rate']  ## currently, all channels use the same rate
 
     def configure(self):
-        """Have the parent task's devices add their channels, configure clock and trigger, and start the run's accumulators.
+        """Have the parent task's devices add their channels (each gets a new accumulator), and configure clock and trigger.
 
         Output channels are settled here, from their waveforms.
         """
@@ -210,7 +210,6 @@ class Task(DeviceTask):
             self.st.setTrigger(triggerChan)
 
         for acc in self._accumulators.values():
-            acc.reset()
             if not acc.isInput:  # outputs are settled before the run starts
                 acc.setOutputWaveform(self.st.outputChannelData(acc.channel))
 
@@ -229,13 +228,25 @@ class Task(DeviceTask):
         """
         return self._accumulators[self.st.absChanName(channel)].layout()
 
-    def settledData(self, channel):
-        """Read the input samples acquired so far, then return a view of *channel*'s getData() values settled by them.
+    def readAvailable(self):
+        """Read the input samples acquired since the last read, without waiting for more, and settle the input channels' values they complete.
 
-        Settled values are final. Reads without waiting for more samples (SuperTask.readAvailable()),
-        so calls must not overlap each other, getData() or stop(): the parent task's partial-result
-        poll calls this while the run goes on, and getResult() after it. Output channels are settled
-        after configure(), input channels from start() on.
+        Reads the DAQ (SuperTask.readAvailable()), so calls must not overlap each other, getData()
+        or stop(); the parent task's partial-result poll makes them while the run goes on. Does
+        nothing before start() or after getData().
+        """
+        nRead = self.st.readAvailable()
+        if nRead == 0:
+            return
+        for acc in self._accumulators.values():
+            if acc.isInput:
+                acc.update(self.st.rawChannelData(acc.channel), nRead)
+
+    def settledData(self, channel):
+        """Return a view of *channel*'s getData() values settled so far; reads nothing from the DAQ.
+
+        Settled values are final. Output channels are settled after configure(); input channels
+        by readAvailable() and getData().
 
         Parameters
         ----------
@@ -249,10 +260,6 @@ class Task(DeviceTask):
             not in it.
         """
         acc = self._accumulators[self.st.absChanName(channel)]
-        if acc.isInput:
-            nRead = self.st.readAvailable()
-            if nRead > 0:
-                acc.update(self.st.rawChannelData(acc.channel), nRead)
         return acc.output[: acc.nSettled]
 
     def getStartOrder(self):
@@ -265,7 +272,7 @@ class Task(DeviceTask):
     def addChannel(self, channel, type, mode=None, **kwargs):
         """Add *channel* of *type* ('ai', 'ao', 'di', 'do') to the task, with this device's default mode and range.
 
-        Also creates the channel's accumulator, which getData() and settledData() read.
+        Also creates the channel's accumulator for this run, which getData() and settledData() read.
         """
         ## set default channel mode before adding
         if type == 'ai':

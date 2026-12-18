@@ -13,6 +13,8 @@ from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
     WaveDAQ,
     PartialRecorder,
+    aiWave,
+    diWave,
     assertResult,
     assertSameValue,
     channelInfo,
@@ -40,20 +42,6 @@ DAQ_VARIANTS = {
     'downsample4': {'downsample': 4},
     'downsample10': {'downsample': 10},
 }
-
-
-def aiWave(phase):
-    """Return fn(n, rate): a 40 Hz sine at *phase* plus fixed pseudo-random noise, a mock analog input's data."""
-
-    def fn(n, rate):
-        t = np.arange(n) / rate
-        return -0.81 + 0.5 * np.sin(2 * np.pi * 40 * t + phase) + 0.02 * np.random.default_rng(n).standard_normal(n)
-    return fn
-
-
-def diWave(n, rate):
-    """Return *n* digital input samples with line 1 toggling every 17 samples."""
-    return ((np.arange(n) // 17) % 2) * 2
 
 
 CHANNELS = {
@@ -245,14 +233,14 @@ def test_mismatched_lengths_fail_the_result(rig, caplog, interval):
     assert result['Gen'] is None  # Manager.Task logged the error
     expected = ["Error getting result for task Gen (will set result=None for this task)"]
     if interval is not None:
-        expected.insert(0, "Partial results stopped for this run")
-    assert [r.getMessage() for r in caplog.records] == expected
+        expected.insert(0, "partial results stopped for this run")
+    assert [r.getMessage().split(': ', 1)[-1] for r in caplog.records] == expected
     with pytest.raises(ValueError, match='different lengths'):
         genTask.getResult()
 
 
 def test_channels_on_two_daqs(rig):
-    """One device's channels split over two DAQ devices, each with its own chunk reader."""
+    """One device's channels split over two DAQ devices, both read by the emitter's poll."""
     dm, gen = rig
     WaveDAQ(dm, name='DAQ2', waves={AI1: aiWave(1.0)})
     channels = {
@@ -298,17 +286,19 @@ def test_get_result_leaves_the_command_intact(rig):
 
 
 def test_accumulator_error_fails_the_daq_results(rig, caplog):
-    """An accumulator that raises on the DAQ reader thread fails every result read from that DAQ."""
+    """An accumulator that raises fails the partial results (in the emitter's poll) and, again, every final result read from that DAQ."""
     dm, gen = rig
     task = ManagerTask(dm, taskCommand({'downsample': 3}, interval=INTERVAL, channels=('In0', 'In1', 'Out')))
     daqTask = task.tasks['DAQ']
     origAddChannel = daqTask.addChannel
 
     def addChannel(channel, *args, **kwargs):
+        """Add the channel as the DAQ task does, then make AI1's accumulator fail."""
         origAddChannel(channel, *args, **kwargs)
         acc = daqTask._accumulators[daqTask.st.absChanName(channel)]
         if acc.channel == AI1:
             def failingUpdate(raw, n):
+                """Stand in for the AI1 accumulator's update(): always raise."""
                 raise RuntimeError("accumulator failure")
             acc.update = failingUpdate
 
@@ -319,8 +309,8 @@ def test_accumulator_error_fails_the_daq_results(rig, caplog):
         result = task.getResult()
 
     assert result['Gen'] is None
-    assert {r.getMessage() for r in caplog.records} == {
-        "Partial results stopped for this run",  # the emitter's poll, which settles AI1
+    assert {r.getMessage().split(': ', 1)[-1] for r in caplog.records} == {
+        "partial results stopped for this run",  # the emitter's poll, which settles AI1
         "Error getting result for task Gen (will set result=None for this task)",
     }
     assert all(str(r.exc_info[1]) == "accumulator failure" for r in caplog.records)
@@ -390,6 +380,6 @@ def test_device_units_are_only_read_on_the_task_thread():
 def test_get_result_raises_if_get_data_does_not_settle_every_column():
     daqTask = FakeDaqTask({'a': np.arange(100.0)}, RATE, finalizes=False)
     daqTask.settled['a'] = 60
-    acc = ResultAccumulator([ResultColumn('a', 'V', daqTask, 'a', np.asarray)], lambda infos: {})
+    acc = ResultAccumulator([ResultColumn('a', 'V', daqTask, 'a', np.asarray)])
     with pytest.raises(RuntimeError, match="column 'a'.*60 of 100"):
-        acc.getResult()
+        acc.getResult(lambda infos: {})

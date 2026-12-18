@@ -43,7 +43,10 @@ def wave(phase):
 
 
 class _FakeMC:
-    """The MultiClamp commander connection: keeps set parameters; getParams() returns 0, 1, 2, ... in order."""
+    """The MultiClamp commander connection: keeps set parameters; getParams() returns 0, 1, 2, ... in order.
+
+    Its methods stand in for the same-named methods of the real connection.
+    """
 
     def __init__(self):
         self.params = {}
@@ -59,7 +62,11 @@ class _FakeMC:
 
 
 class FakeMultiClamp:
-    """The parts of MultiClamp that MultiClampTask uses."""
+    """The parts of MultiClamp that MultiClampTask uses.
+
+    Its methods stand in for MultiClamp's: setters keep the value, getters return what was set or
+    the canned STATES and HOLDING, and the signal setters do nothing.
+    """
 
     def __init__(self, dm, name='Clamp1'):
         self._name = name

@@ -1,4 +1,4 @@
-"""NiDAQ.Task partial results (settledData() while the run goes on), driven through the real NiDAQ device on the mock driver."""
+"""NiDAQ.Task partial results (readAvailable() and settledData() while the run goes on), driven through the real NiDAQ device on the mock driver."""
 
 import time
 
@@ -7,12 +7,14 @@ import pytest
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    WaveDAQ,
+    aiWave,
     assertSameChannelResult,
     channelInfo,
+    diWave,
     downsampled,
 )
 from acq4.devices.Device import DeviceTask
-from acq4.devices.NiDAQ.nidaq import NiDAQ
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, waitUntil
 
 RATE = 100_000.0
@@ -23,21 +25,6 @@ DI = '/Dev1/port0/line1'
 AO = '/Dev1/ao0'
 AO2 = '/Dev1/ao1'
 DS10 = {'downsample': 10}
-
-
-def aiWave(n, rate=RATE, phase=0.0):
-    """Return an *n*-sample noisy sine at *rate*, the same for the same *n*."""
-    t = np.arange(n) / rate
-    return (
-        -0.81
-        + 0.5 * np.sin(2 * np.pi * 40 * t + phase)
-        + 0.02 * np.random.default_rng(n).standard_normal(n)
-    )
-
-
-def diWave(n, rate=RATE):
-    """Return an *n*-sample digital square wave."""
-    return ((np.arange(n) // 17) % 2) * 2
 
 
 def aoWave(n):
@@ -53,9 +40,9 @@ def expectedResult(daqTask, ch, ds=1, wave=None):
     downsampled by *ds*; *wave* is the signal, if not the recorder's default."""
     if wave is None:
         wave = {
-            AI: aiWave(NPTS),
-            AI2: aiWave(NPTS, phase=1.0),
-            DI: diWave(NPTS).astype(np.uint32),
+            AI: aiWave(0.0)(NPTS, RATE),
+            AI2: aiWave(1.0)(NPTS, RATE),
+            DI: diWave(NPTS, RATE).astype(np.uint32),
             AO: np.clip(aoWave(NPTS), -10, 10),
         }[ch]
     data = downsampled(TYPES[ch], wave, ds)
@@ -71,7 +58,7 @@ class _FakeParentTask:
 
 
 class _RecorderTask(DeviceTask):
-    """Device task that records DAQ channels and snapshots their settled data on request."""
+    """Device task that records DAQ channels and snapshots their settled data on request, reading the DAQ first as a poll does."""
 
     channels = (AI, AI2, DI, AO)
 
@@ -81,28 +68,30 @@ class _RecorderTask(DeviceTask):
         self.waves = cmd.get('waves', {AO: aoWave})
 
     def createChannels(self, daqTask):
-        """Add the input channels, with mock signals, and the output channels with their waveforms."""
-        daqTask.addChannel(AI, 'ai', mockFunc=lambda n, rate, i0, i1, t0: aiWave(n, rate)[i0:i1])
-        daqTask.addChannel(AI2, 'ai', mockFunc=lambda n, rate, i0, i1, t0: aiWave(n, rate, phase=1.0)[i0:i1])
-        daqTask.addChannel(DI, 'di', mockFunc=lambda n, rate, i0, i1, t0: diWave(n, rate)[i0:i1])
+        """Add the input channels (the DAQ's waves give their mock signals) and the output channels with their waveforms."""
+        daqTask.addChannel(AI, 'ai')
+        daqTask.addChannel(AI2, 'ai')
+        daqTask.addChannel(DI, 'di')
         for ch, wave in self.waves.items():
             daqTask.addChannel(ch, 'ao')
             daqTask.setWaveform(ch, wave(daqTask.cmd['numPts']))
         self.daqTask = daqTask
 
     def snapshot(self):
-        """Record a copy of every channel's settled data, as a partial-result poll reads it."""
+        """Read the DAQ, then record a copy of every channel's settled data, as a partial-result poll does."""
+        self.daqTask.readAvailable()
         self.snapshots.append({ch: self.daqTask.settledData(ch).copy() for ch in self.channels})
 
     def partialResult(self):
-        """Return how much of each channel is settled."""
+        """Read the DAQ, then return how much of each channel is settled."""
+        self.daqTask.readAvailable()
         return Snapshot({ch: len(self.daqTask.settledData(ch)) for ch in self.channels})
 
 
 @pytest.fixture
 def daq():
-    """A NiDAQ device on the mock driver."""
-    return NiDAQ(FakeManager(), {'mock': True}, 'DAQ')
+    """A NiDAQ device on the mock driver, giving the recorder's input channels their signals."""
+    return WaveDAQ(FakeManager(), waves={AI: aiWave(0.0), AI2: aiWave(1.0), DI: diWave})
 
 
 def makeTasks(daq, recCmd=None, **cmd):
@@ -114,6 +103,12 @@ def makeTasks(daq, recCmd=None, **cmd):
     parent.tasks = {'DAQ': daqTask, 'Recorder': rec}
     daqTask._testParent = parent  # DeviceTask keeps only a weakref
     return daqTask, rec
+
+
+def settledAfterReading(daqTask, ch):
+    """Read *daqTask*'s newly acquired samples, as a partial-result poll does; return *ch*'s settled count."""
+    daqTask.readAvailable()
+    return len(daqTask.settledData(ch))
 
 
 def run(daqTask, poll=None):
@@ -179,13 +174,14 @@ def test_unpolled_run_gives_the_downsampled_signal(daq):
     assert len(daqTask.settledData(AI)) == NPTS // 10
 
 
-def test_read_error_while_polling_is_raised_by_settledData_and_again_by_getData(daq):
+def test_read_error_while_polling_is_raised_by_readAvailable_and_again_by_getData(daq):
     daqTask, rec = makeTasks(daq)
     daqTask.configure()
     mockTask = daqTask.st.tasks[('Dev1', 'di')]
     reads = []
 
     def readInto(out, offset, timeout, orig=mockTask.readInto):
+        """Read as the mock does the first time; raise from the second read on."""
         reads.append(offset)
         if len(reads) >= 2:
             raise RuntimeError("DAQmx read failed")
@@ -193,9 +189,9 @@ def test_read_error_while_polling_is_raised_by_settledData_and_again_by_getData(
 
     mockTask.readInto = readInto
     daqTask.start()
-    waitUntil(lambda: len(daqTask.settledData(DI)) > 0)
+    waitUntil(lambda: settledAfterReading(daqTask, DI) > 0)
     with pytest.raises(RuntimeError, match="DAQmx read failed"):
-        waitUntil(lambda: len(daqTask.settledData(DI)) == NPTS)
+        waitUntil(lambda: settledAfterReading(daqTask, DI) == NPTS)
     waitUntil(daqTask.isDone)
     with pytest.raises(RuntimeError, match="DAQmx read failed"):
         daqTask.stop()
@@ -210,6 +206,7 @@ def test_accumulator_error_while_polling_leaves_the_final_result_exact(daq):
     calls = []
 
     def flakyUpdate(raw, n, orig=acc.update):
+        """Update as the accumulator does, except raise at the second call."""
         calls.append(n)
         if len(calls) == 2:
             raise RuntimeError("accumulator failure")
@@ -218,7 +215,7 @@ def test_accumulator_error_while_polling_leaves_the_final_result_exact(daq):
     acc.update = flakyUpdate
     daqTask.start()
     with pytest.raises(RuntimeError, match="accumulator failure"):
-        waitUntil(lambda: len(daqTask.settledData(AI)) == NPTS // 3)
+        waitUntil(lambda: settledAfterReading(daqTask, AI) == NPTS // 3)
     waitUntil(daqTask.isDone)
     daqTask.stop()
     assertSameChannelResult(daqTask.getData(AI), expectedResult(daqTask, AI, 3))

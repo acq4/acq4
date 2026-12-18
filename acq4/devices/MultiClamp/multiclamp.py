@@ -467,7 +467,6 @@ class MultiClampTask(DeviceTask):
 
     def configure(self):
         """Sets the state of a remote multiclamp to prepare for a program run."""
-        self._resultAcc = None
         #from debug import Profiler
         #prof = Profiler()
         ## Set state of clamp
@@ -573,10 +572,10 @@ class MultiClampTask(DeviceTask):
         Each call returns a new MetaArray over the run's result buffer, with a complete
         ``settlement`` (see ResultAccumulator.getResult).
         """
-        return self._accumulator().getResult()
+        return self._accumulator().getResult(self._resultInfo)
 
     def partialResult(self):
-        """Return the recorded channels settled so far as a MetaArray with a ``settlement``."""
+        """Return the recorded channels settled so far as a read-only MetaArray with a ``settlement``."""
         return self._accumulator().partialResult()
 
     def _accumulator(self):
@@ -586,7 +585,7 @@ class MultiClampTask(DeviceTask):
         getConfigOrder).
         """
         if self._resultAcc is None:
-            self._resultAcc = ResultAccumulator(self._resultColumns(), self._resultInfo)
+            self._resultAcc = ResultAccumulator(self._resultColumns())
         return self._resultAcc
 
     def _resultColumns(self):

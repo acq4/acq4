@@ -325,17 +325,22 @@ class DeviceTask(object):
         Called one at a time on a non-GUI thread, only after every device task of the parent task
         was started and never once the parent task begins stopping them, so never during
         configure() or getResult(). It is called whenever the parent task polls for partial
-        results (every updateInterval), whether or not this device acquired anything, so it must
-        cost no more than handling the data settled since the
-        previous call. An exception is logged and ends partial results for the rest of the run.
+        results (every updateInterval), whether or not this device acquired anything, so its cost
+        in sample data must be no more than handling the samples settled since the previous call;
+        copying a list of per-item references, such as a camera's frames, is fine. An exception
+        is logged and ends partial results for the rest of the run (see
+        Manager.Task.addPartialResultHandler).
 
         Returns
         -------
         object or None
             An object shaped like getResult()'s, plus a ``settlement`` attribute (an
-            acq4.util.partial_results.Settlement) saying how much of it is settled. Its settled
-            values never change and may be read from any thread at any time; values past them are
-            undefined. It may share memory with later partial results and with the final result.
+            acq4.util.partial_results.Settlement) saying how much of it is settled. The returned
+            object itself must carry it: slices, views and copies of it (e.g. a MetaArray's) do
+            not. Its settled values never change and may be read from any thread at any time;
+            values past them are undefined. Callers must not change it; its array data should be
+            read-only views. It may share memory with later partial results and with the final
+            result.
         """
         return None
 

@@ -9,16 +9,17 @@ from typing import Mapping, Optional
 class Settlement:
     """How much of a task result is settled (final): settled values per component, and completeness.
 
-    Device task results hold one as their ``settlement`` attribute (see
-    DeviceTask.partialResult). Components are channel names for DAQ devices, 'frames' for cameras.
-    A Settlement never changes, so it may be kept and read from any thread.
+    Every partial result holds one as its ``settlement`` attribute (see
+    DeviceTask.partialResult); a final result may hold a complete one, but need not. Components
+    are channel names for DAQ devices, 'frames' for cameras. A Settlement never changes, so it may
+    be kept and read from any thread.
 
     Parameters
     ----------
     counts : mapping of str to int, optional
         {component: number of settled values}; copied. Default: nothing settled.
     complete : bool
-        True only for a task's final result.
+        True only when the result is a task's final result; False for every partial result.
     """
 
     __slots__ = ('_counts', '_complete')
@@ -33,7 +34,7 @@ class Settlement:
         return self._counts
 
     def isComplete(self) -> bool:
-        """Return True only for a task's final result; False for every partial result."""
+        """Return whether this was made complete, which only a final result's Settlement is; False for every partial result."""
         return self._complete
 
     def __eq__(self, other):

@@ -9,6 +9,20 @@ from acq4.devices.NiDAQ.nidaq import NiDAQ, Task as NiDAQTask
 from acq4.tests.task_fakes import waitUntil
 
 
+def aiWave(phase):
+    """Return fn(n, rate): a 40 Hz sine at *phase* plus fixed pseudo-random noise, a mock analog input's data."""
+
+    def fn(n, rate):
+        t = np.arange(n) / rate
+        return -0.81 + 0.5 * np.sin(2 * np.pi * 40 * t + phase) + 0.02 * np.random.default_rng(n).standard_normal(n)
+    return fn
+
+
+def diWave(n, rate):
+    """Return *n* digital input samples with line 1 toggling every 17 samples."""
+    return ((np.arange(n) // 17) % 2) * 2
+
+
 class _WaveTask(NiDAQTask):
     """NiDAQ task whose channels in its device's *waves* get those functions as mock data."""
 
@@ -27,6 +41,7 @@ class WaveDAQ(NiDAQ):
         self.waves = dict(waves or {})
 
     def createTask(self, cmd, parentTask):
+        """Return a task whose input channels in *waves* get their wave as mock data."""
         return _WaveTask(self, cmd, parentTask)
 
 
@@ -38,6 +53,7 @@ class PartialRecorder:
         self.calls = []
 
     def __call__(self, payload, changed):
+        """Record the device's partial result in *payload*, with copies of its settled prefixes."""
         res = payload[self.devName]
         data = res.asarray()
         settled = res.settlement.counts

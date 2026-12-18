@@ -22,11 +22,15 @@ def _standInPyDAQmx():
     mod.Val_GroupByScanNumber = 1
 
     class DAQError(Exception):
+        """PyDAQmx's DAQError: a failed DAQmx call's message, error number and function name."""
+
         def __init__(self, mess, error, fname):
             Exception.__init__(self, f"{fname} failed: {mess}")
             self.mess, self.error, self.fname = mess, error, fname
 
     def errorClass(error):
+        """Return the DAQError subclass PyDAQmx raises for DAQmx *error*, which takes (mess, fname)."""
+
         def __init__(self, mess, fname):
             DAQError.__init__(self, mess, error, fname)
 
@@ -64,6 +68,7 @@ class _RecordingDriver:
             raise AttributeError(name)
 
         def fn(*args):
+            """Record the call; return the response for *name*, called with *args* if callable."""
             self.calls.append((name,) + args)
             r = self.responses.get(name)
             return r(*args) if callable(r) else r

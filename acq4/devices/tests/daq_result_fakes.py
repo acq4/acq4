@@ -25,11 +25,16 @@ class FakeDaqTask:
         self.rate = rate
         self.finalizes = finalizes
         self.settled = dict.fromkeys(self.records, 0)
+        self.readCalls = 0  # number of readAvailable() calls
 
     def channelLayout(self, channel):
         """Return the ChannelLayout of *channel*'s record."""
         record = self.records[channel]
         return ChannelLayout(len(record), self.rate, record.dtype)
+
+    def readAvailable(self):
+        """Count the call in readCalls; the test settles channels by hand instead."""
+        self.readCalls += 1
 
     def settledData(self, channel):
         """Return the settled prefix of *channel*'s record."""
@@ -61,7 +66,8 @@ class FakeDaqRun:
     def __init__(self, records, rate, units='V', info=None):
         self.daqTask = FakeDaqTask(records, rate)
         columns = [ResultColumn(ch, units, self.daqTask, ch, np.asarray) for ch in self.daqTask.records]
-        self.accumulator = ResultAccumulator(columns, lambda infos: {'DAQ': infos} if info is None else info)
+        self.accumulator = ResultAccumulator(columns)
+        self._buildInfo = lambda infos: {'DAQ': infos} if info is None else info
 
     def partial(self, **settled):
         """Return the partial result once each channel named in *settled* is settled to its count.
@@ -73,4 +79,4 @@ class FakeDaqRun:
 
     def final(self):
         """Return the final result: every channel settled."""
-        return self.accumulator.getResult()
+        return self.accumulator.getResult(self._buildInfo)
