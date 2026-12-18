@@ -5,11 +5,11 @@ import pyqtgraph as pg
 import pytest
 
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
-from acq4.tests.task_gui_fakes import FakeTaskRunner, disposeDock, dockResult
+from acq4.tests.task_gui_fakes import FakeTaskRunner, assertShowsSettled, disposeDock, dockResult
 from acq4.util import Qt
 from acq4.util.run_curve import PEN
 
-N = 1000  # fewer samples than envelope bins: the envelope holds each settled sample twice
+N = 1000
 RATE = 10e3
 
 
@@ -61,27 +61,24 @@ def dock(qtbot):
 
 
 def _curves(gui):
+    """Return the data items in the dock's input plot."""
     return gui.ui.topPlotWidget.getPlotItem().listDataItems()
 
 
-def test_curve_shows_the_envelope_of_the_settled_primary_signal(dock):
+def test_curve_shows_the_settled_primary_signal(dock):
     dock.handlePartialResult(_makeResult(primary=250, secondary=900), {})
     result = _makeResult(primary=300, secondary=900)
     dock.handlePartialResult(result, {})
 
     (curve,) = _curves(dock)
-    x, y = curve.getOriginalDataset()
-    np.testing.assert_array_equal(x, np.repeat(result.xvals('Time'), 2))
-    expected = np.full(2 * N, np.nan)
-    expected[:600] = np.repeat(result['primary'].view(np.ndarray)[:300], 2)
-    np.testing.assert_array_equal(y, expected)
+    assertShowsSettled(curve, result, 'primary', 300)
     assert curve.opts['autoDownsample'] is True
     assert curve.opts['downsampleMethod'] == 'peak'
     assert curve.opts['clipToView'] is True
     assert pg.mkPen(curve.opts['pen']) == PEN
 
 
-def test_final_data_replace_the_envelope_on_the_same_curve(dock):
+def test_final_data_replace_the_settled_data_on_the_same_curve(dock):
     dock.handlePartialResult(_makeResult(primary=100), {})
     (curve,) = _curves(dock)
     result = _makeResult(complete=True)
@@ -89,6 +86,12 @@ def test_final_data_replace_the_envelope_on_the_same_curve(dock):
 
     assert _curves(dock) == [curve]
     np.testing.assert_array_equal(curve.getOriginalDataset()[1], result['primary'].view(np.ndarray))
+
+
+def test_none_final_removes_the_live_curve(dock):
+    dock.handlePartialResult(_makeResult(primary=100), {})
+    dock.handleResult(None, {})
+    assert _curves(dock) == []
 
 
 def test_run_that_ended_without_a_result_leaves_no_live_curve_in_the_next(dock):

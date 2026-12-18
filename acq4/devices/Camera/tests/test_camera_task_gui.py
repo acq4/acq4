@@ -13,7 +13,7 @@ from acq4.devices.Camera.tests.camera_fakes import (
     makeFrames,
     makeTask,
 )
-from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, disposeDock
+from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, assertShowsSettled, disposeDock
 
 
 class _FakeCameraDev(FakeDaqDevice):
@@ -53,8 +53,7 @@ def test_live_image_is_the_newest_settled_frame(dock):
 
     # DAQ channels get their live curves from the DAQ part of the result
     (curve,) = dock.channels['exposure'].plot.getPlotItem().listDataItems()
-    x, y = curve.getOriginalDataset()
-    assert np.isfinite(y).sum() == 2 * (NPTS // 2)  # each settled sample is a bin of its own
+    assertShowsSettled(curve, res.daqResult(), 'exposure', NPTS // 2)
 
     task._future.arrive(makeFrames(5)[3:])
     newer = task.partialResult()

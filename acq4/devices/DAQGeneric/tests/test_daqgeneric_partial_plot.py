@@ -5,10 +5,16 @@ import pyqtgraph as pg
 import pytest
 
 from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
-from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, disposeDock, dockResult
+from acq4.tests.task_gui_fakes import (
+    FakeDaqDevice,
+    FakeTaskRunner,
+    assertShowsSettled,
+    disposeDock,
+    dockResult,
+)
 from acq4.util.run_curve import PEN
 
-N = 1000  # fewer samples than envelope bins: the envelope holds each settled sample twice
+N = 1000
 RATE = 10e3
 
 
@@ -27,16 +33,8 @@ class _Run:
 
 
 def _curves(chGui):
+    """Return the data items in a channel GUI's plot."""
     return chGui.plot.getPlotItem().listDataItems()
-
-
-def _assertShowsSettled(curve, result, ch, n):
-    """*curve* shows the envelope of channel *ch*'s first *n* samples, spanning the whole record."""
-    x, y = curve.getOriginalDataset()
-    np.testing.assert_array_equal(x, np.repeat(result.xvals('Time'), 2))
-    expected = np.full(2 * N, np.nan)
-    expected[:2 * n] = np.repeat(result[ch].view(np.ndarray)[:n], 2)
-    np.testing.assert_array_equal(y, expected)
 
 
 @pytest.fixture
@@ -51,13 +49,13 @@ def dock(qtbot):
     disposeDock(gui)
 
 
-def test_curve_shows_the_envelope_of_the_settled_data(dock):
+def test_curve_shows_the_settled_data(dock):
     result = _Run(['In0', 'In1']).partial(In0=100, In1=40)
     dock.handlePartialResult(result, {})
 
     for ch, n in [('In0', 100), ('In1', 40)]:
         (curve,) = _curves(dock.channels[ch])
-        _assertShowsSettled(curve, result, ch, n)
+        assertShowsSettled(curve, result, ch, n)
         assert pg.mkPen(curve.opts['pen']) == PEN
 
 
@@ -70,7 +68,7 @@ def test_one_curve_shows_the_partials_then_the_final_data(dock):
         result = run.partial(In0=n)
         dock.handlePartialResult(result, {})
         assert _curves(chGui) == [curve]
-        _assertShowsSettled(curve, result, 'In0', n)
+        assertShowsSettled(curve, result, 'In0', n)
 
     final = run.final()
     dock.handleResult(final, {})
@@ -80,13 +78,35 @@ def test_one_curve_shows_the_partials_then_the_final_data(dock):
     np.testing.assert_array_equal(y, final['In0'].view(np.ndarray))
 
 
-def test_live_curve_spans_the_whole_record(dock):
+def test_live_view_holds_the_record_span_until_the_final_data(dock):
+    vb = dock.channels['In0'].plot.getViewBox()
+    run = _Run(['In0', 'In1'])
+    dock.handlePartialResult(run.partial(In0=100), {})
+    xRange = vb.viewRange()[0]
+    assert not vb.autoRangeEnabled()[0]
+    assert xRange[0] <= 0 and xRange[1] >= (N - 1) / RATE
+    dock.handlePartialResult(run.partial(In0=500), {})
+    assert vb.viewRange()[0] == xRange
+
+    dock.handleResult(run.final(), {})
+    assert vb.autoRangeEnabled()[0]
+
+
+def test_run_without_a_result_gives_back_x_auto_range(dock):
     vb = dock.channels['In0'].plot.getViewBox()
     dock.handlePartialResult(_Run(['In0', 'In1']).partial(In0=100), {})
-    (curve,) = _curves(dock.channels['In0'])
-    rect = curve.dataRect()
-    assert (rect.left(), rect.right()) == (0, (N - 1) / RATE)  # as for the final data
+    dock.taskStarted({})
     assert vb.autoRangeEnabled()[0]
+
+
+def test_live_curve_keeps_a_range_the_user_set(dock):
+    vb = dock.channels['In0'].plot.getViewBox()
+    vb.setXRange(0.01, 0.02, padding=0)  # turns x auto-range off
+    run = _Run(['In0', 'In1'])
+    dock.handlePartialResult(run.partial(In0=100), {})
+    dock.handleResult(run.final(), {})
+    assert not vb.autoRangeEnabled()[0]
+    assert vb.viewRange()[0] == [0.01, 0.02]
 
 
 def test_none_final_removes_every_live_curve(dock):
@@ -113,7 +133,7 @@ def test_run_that_ended_without_a_result_leaves_no_live_curve_in_the_next(dock):
     result = _Run(['In0', 'In1'], seed=1).partial(In0=100)
     dock.handlePartialResult(result, {})
     (curve,) = _curves(dock.channels['In0'])
-    _assertShowsSettled(curve, result, 'In0', 100)
+    assertShowsSettled(curve, result, 'In0', 100)
 
 
 def test_sequence_overlays(dock):

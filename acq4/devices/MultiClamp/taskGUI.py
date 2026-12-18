@@ -345,7 +345,10 @@ class MultiClampTaskGui(TaskGui):
             self.clearInpPlots()
 
     def handleResult(self, result, params):
-        """Plot the final *result*'s primary signal in place of the running curve."""
+        """Plot the final *result*'s primary signal in place of the running curve; *result* may be None."""
+        if result is None:
+            self.runCurve.discard()
+            return
         self._clearIfSequenceStarted()
         self.runCurve.showFinal(result.xvals('Time'), result['primary'].view(numpy.ndarray), params)
         

@@ -351,8 +351,8 @@ class InputChannelGui(DaqChannelGui):
         return {'record': state['recordCheck'], 'recordInit': state['recordInitCheck']}
 
     def showLiveData(self, time, data, nSettled, params):
-        """Show the envelope of the first *nSettled* samples of *data*, this channel's data
-        sampled at *time*, on the running task's curve."""
+        """Show the first *nSettled* samples of *data*, this channel's data sampled at *time*, on
+        the running task's curve."""
         if not self.stateGroup.state()['displayCheck']:
             return
         self._clearIfSequenceStarted()

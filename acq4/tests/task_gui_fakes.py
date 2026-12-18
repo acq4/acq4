@@ -6,6 +6,7 @@ import numpy as np
 
 from MetaArray import MetaArray
 
+from acq4.devices.daq_result import channelRow
 from acq4.util import Qt
 from acq4.util.partial_results import Settlement
 
@@ -65,6 +66,15 @@ def dockResult(data, channels, rate, settled=None, complete=False, info=None):
     result = MetaArray(data, info=axes)
     result.settlement = Settlement(counts, complete)
     return result
+
+
+def assertShowsSettled(curve, result, ch, n):
+    """Assert *curve* holds the first *n* samples of channel *ch* of the DAQ *result*, and their times, as views."""
+    x, y = curve.getOriginalDataset()
+    time, row = result.xvals('Time'), channelRow(result, ch)
+    assert np.shares_memory(x, time) and np.shares_memory(y, row)
+    np.testing.assert_array_equal(x, time[:n])
+    np.testing.assert_array_equal(y, row[:n])
 
 
 def disposeDock(gui):
