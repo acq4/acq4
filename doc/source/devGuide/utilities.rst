@@ -67,6 +67,15 @@ Tasks coordinate multi-device operations:
     task.execute()  # Run all device tasks
     result = task.getResult()
 
+A task can also deliver partial results while it runs: give its protocol an ``'updateInterval'``
+(seconds, e.g. ``cmd['protocol']['updateInterval'] = 0.1``) and register a handler with
+``task.addPartialResultHandler(fn)`` before ``execute()``. Each handler is called as
+``fn(result, changed)`` on a non-GUI thread with each device's partial result, whose
+``settlement`` attribute says how much of it is settled; values past that are undefined. See
+``Task.addPartialResultHandler`` for the handler rules and ``DeviceTask.partialResult`` for what a
+partial result holds and how a device provides one. A ``Task`` runs once; create a new one for each
+run.
+
 Dependency management relies on ``getConfigOrder()`` and ``getStartOrder()`` to declare task sequencing.
 
 Data Formats and I/O
@@ -110,4 +119,5 @@ When working with this codebase:
    long loops.
 6. Access data files through DataManager handles, not direct file operations.
 7. Use unit constants from ``pyqtgraph.units``; store values in unscaled SI units.
-8. DeviceTask lifecycle: configure → start → isDone → getResult.
+8. DeviceTask lifecycle: configure → start → isDone → getResult (with partialResult while running,
+   if the protocol has an updateInterval).

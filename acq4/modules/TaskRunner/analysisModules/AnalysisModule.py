@@ -8,6 +8,7 @@ class AnalysisModule(Qt.QWidget):
         Qt.QWidget.__init__(self)
         self.pr = taskRunner
         self.pr.sigNewFrame.connect(self.newFrame)
+        self.pr.sigPartialFrame.connect(self.newPartialFrame)
         self.pr.sigTaskSequenceStarted.connect(self.taskSequenceStarted)
         self.pr.sigTaskStarted.connect(self.taskStarted)
         self.pr.sigTaskFinished.connect(self.taskFinished)
@@ -19,6 +20,24 @@ class AnalysisModule(Qt.QWidget):
         pass
         #print "NEW FRAME!"
         #print args
+
+    def newPartialFrame(self, frame):
+        """Handle the newest partial frame while a task runs. Default: no-op.
+
+        Called on the GUI thread, at most at TaskRunner's repaint rate: frames delivered faster
+        than that are replaced by newer ones, so this gets the newest frame, not every one.
+
+        Parameters
+        ----------
+        frame : dict
+            {'params', 'cmd', 'result', 'changed'}. 'params', 'cmd' and 'result' are like
+            newFrame's, but each device result is a partial result (see
+            DeviceTask.partialResult). A frame may omit devices. 'changed' is a frozenset of the
+            names of the devices whose partial results changed (as
+            Manager.Task.addPartialResultHandler defines it) since the previous frame this
+            method got.
+        """
+        pass
 
     def taskStarted(self, *args):
         pass
@@ -38,8 +57,13 @@ class AnalysisModule(Qt.QWidget):
         self.stateGroup.setState(state)
         
     def quit(self):
+        """Disconnect from the task runner's signals."""
         try:
             self.pr.sigNewFrame.disconnect(self.newFrame)
+        except TypeError:
+            pass
+        try:
+            self.pr.sigPartialFrame.disconnect(self.newPartialFrame)
         except TypeError:
             pass
         try:

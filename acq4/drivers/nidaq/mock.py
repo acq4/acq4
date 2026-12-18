@@ -2,6 +2,12 @@ import numpy as np
 import time
 
 from . import SuperTask
+from .base import DAQReadTimeout, checkReadIntoBuffer
+
+# s; input samples become readable this long after they are acquired, like a device's transfer
+# latency. It is the margin that mockFuncs depending on events (e.g. camera frames) rely on: an
+# event logged later than READ_LATENCY after its time can be missed by the read covering it.
+READ_LATENCY = 0.02
 
 
 class MockNIDAQ:
@@ -170,7 +176,7 @@ class MockNIDAQ:
 class Task:
     def __init__(self, nd):
         self.nd = nd
-        self.chans = []
+        self.chans = []  # one channel per Create*Chan call
         self.chOpts = []
         self.clock = None
         self.nativeClock = None
@@ -230,20 +236,57 @@ class Task:
 
         return len(data)
 
-    def read(self):
-        dur = self.nPts / self.rate
-        tVals = np.linspace(0, dur, self.nPts)
-        if 'd' in self.mode:
-            data = np.empty((len(self.chans), self.nPts), dtype=np.int32)
-        else:
-            data = np.empty((len(self.chans), self.nPts))
+    def GetReadTotalSampPerChanAcquired(self):
+        """Mock DAQmxGetReadTotalSampPerChanAcquired: the number of samples per channel readable now."""
+        return self._readableAt(time.time())
 
-        for i in range(len(self.chOpts)):
-            if 'mockFunc' in self.chOpts[i]:
-                data[i] = self.chOpts[i]['mockFunc'](self.nPts, self.rate)
-            else:
-                data[i] = 0
-        return (data, self.nPts)
+    def readInto(self, out, offset, timeout):
+        """Fill *out* (samples, nChans) with samples [offset, offset + len(out)) of this run's record.
+
+        Blocks until the mock clock has produced those samples, plus READ_LATENCY. Each channel's
+        values come from its ``mockFunc(nPts, rate, start, stop, clockStart)``, which returns
+        samples [start, stop) of the nPts-sample record whose sample 0 was acquired at time
+        *clockStart*; channels without one read 0. A mockFunc is asked for each sample once, when
+        it is readable, so it may depend on events up to then (e.g. a pulse per camera frame).
+
+        Raises
+        ------
+        DAQReadTimeout
+            After *timeout* seconds, if the samples would not be readable by then (e.g. the clock
+            never started).
+        ValueError
+            If *out* is not a valid buffer for this task, or the samples are outside the record.
+        """
+        checkReadIntoBuffer(out, self.GetTaskNumChans())
+        stop = offset + out.shape[0]
+        if offset < 0 or stop > self.nPts:
+            raise ValueError(f"samples {offset}-{stop} are outside the {self.nPts}-sample record")
+        clockStart = self._waitUntilReadable(stop, timeout)
+        for i, opts in enumerate(self.chOpts):
+            out[:, i] = opts['mockFunc'](self.nPts, self.rate, offset, stop, clockStart) if 'mockFunc' in opts else 0
+
+    def _readableAt(self, t):
+        """Return the number of samples per channel readable at time *t*: those acquired by t - READ_LATENCY."""
+        clock = self.nd.clocks.get(self._clockName())
+        if clock is None:
+            return 0
+        return int(min(self.nPts, max(0.0, (t - clock[0] - READ_LATENCY) * self.rate)))
+
+    def _waitUntilReadable(self, nSamples, timeout):
+        """Sleep until the first *nSamples* are readable; return the clock's start time.
+
+        Raises DAQReadTimeout after *timeout* seconds if they are not readable by then.
+        """
+        deadline = time.time() + timeout
+        while self._readableAt(time.time()) < nSamples:
+            if time.time() >= deadline:
+                raise DAQReadTimeout(f"samples 0-{nSamples} not acquired within {timeout} s")
+            time.sleep(1e-3)
+        return self.nd.clocks[self._clockName()][0]
+
+    def _clockName(self):
+        """Return the name of the clock this task runs on: its configured clock, else its native one."""
+        return self.nativeClock if self.clock is None else self.clock
 
     def start(self):
         # only start clock if it matches the native clock for this channel

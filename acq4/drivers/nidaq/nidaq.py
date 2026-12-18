@@ -4,6 +4,10 @@ from inspect import signature
 import PyDAQmx
 import numpy as np
 
+from .base import DAQReadTimeout, checkReadIntoBuffer
+
+DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE = -200284
+
 dataTypeConversions = {
     '<f8': 'F64',
     '<i2': 'I16',
@@ -281,6 +285,11 @@ class Task:
         return self.IsTaskDone()
 
     def read(self, samples=None, timeout=10.0, dtype=None):
+        """Read *samples* per channel (default: the task's whole record) from the first sample; return (buf, nRead).
+
+        *buf* is a new (nChans, samples) array of *dtype* (default by task type). Blocks up to
+        *timeout* seconds.
+        """
         # reqSamps = samples
         # if samples is None:
         #    samples = self.GetSampQuantSampPerChan()
@@ -307,7 +316,53 @@ class Task:
         buf = np.empty(shape, dtype=dtype)
         # samplesRead = ctypes.c_long()
 
-        # Determine the correct function name to call based on the dtype requested
+        fName = self._readFunctionName(tt, dtype)
+
+        self.SetReadRelativeTo(PyDAQmx.Val_FirstSample)
+        self.SetReadOffset(0)
+
+        nPts = getattr(self, fName)(reqSamps, timeout, PyDAQmx.Val_GroupByChannel, buf, buf.size, None)
+        return buf, nPts
+
+    def readInto(self, out, offset, timeout):
+        """Read ``out.shape[0]`` samples per channel, starting at absolute sample *offset*, into *out*.
+
+        Blocks up to *timeout* seconds.
+
+        Parameters
+        ----------
+        out : ndarray
+            A C-contiguous, writeable (samples, nChans) array whose dtype selects the read
+            function; samples are grouped by scan.
+        offset : int
+            The record's sample index of out[0].
+        timeout : float
+            Seconds to wait for the samples.
+
+        Raises
+        ------
+        DAQReadTimeout
+            If the samples have not been acquired within *timeout*.
+        ValueError
+            If *out* has the wrong shape or layout.
+        """
+        checkReadIntoBuffer(out, self.GetTaskNumChans())
+        fName = self._readFunctionName(self.taskType(), out.dtype)
+
+        self.SetReadRelativeTo(PyDAQmx.Val_FirstSample)
+        self.SetReadOffset(offset)
+        try:
+            getattr(self, fName)(out.shape[0], timeout, PyDAQmx.Val_GroupByScanNumber, out, out.size, None)
+        except PyDAQmx.DAQError as exc:
+            if exc.error == DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE:
+                raise DAQReadTimeout(
+                    f"samples {offset}-{offset + out.shape[0]} not acquired within {timeout} s"
+                ) from exc
+            raise
+
+    @staticmethod
+    def _readFunctionName(tt, dtype):
+        """Return the DAQmx read function (e.g. 'ReadAnalogF64') for task type *tt* and *dtype*."""
         fName = "Read"
         if tt == PyDAQmx.Val_AI:
             if dtype == np.float64:
@@ -329,13 +384,7 @@ class Task:
         else:
             raise Exception("read() not allowed for this task type (%s)" % chTypes[tt])
 
-        fName += dataTypeConversions[np.dtype(dtype).descr[0][1]]
-
-        self.SetReadRelativeTo(PyDAQmx.Val_FirstSample)
-        self.SetReadOffset(0)
-
-        nPts = getattr(self, fName)(reqSamps, timeout, PyDAQmx.Val_GroupByChannel, buf, buf.size, None)
-        return buf, nPts
+        return fName + dataTypeConversions[np.dtype(dtype).descr[0][1]]
 
     def write(self, data, timeout=10.0):
         numChans = self.GetTaskNumChans()

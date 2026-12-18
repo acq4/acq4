@@ -1,9 +1,10 @@
+import functools
 import logging
 import time
 
 import numpy as np
-from MetaArray import MetaArray, axis
 
+from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.PatchClamp import PatchClamp
 from acq4.logging_config import get_logger
 from pyqtgraph import multiprocess
@@ -519,6 +520,7 @@ class MultiClampTask(DeviceTask):
 
         self.usedChannels = None
         self.daqTasks = {}
+        self._resultAcc = None  # the task's ResultAccumulator, once _accumulator() built it
 
         ## Sanity checks and default values for command:
         
@@ -532,7 +534,7 @@ class MultiClampTask(DeviceTask):
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
-        return ([], [self.dev.getDAQName("primary")])
+        return ([], list(dict.fromkeys(self.dev.getDAQName(ch) for ch in self.getUsedChannels())))
 
     def configure(self):
         """Sets the state of a remote multiclamp to prepare for a program run."""
@@ -636,62 +638,64 @@ class MultiClampTask(DeviceTask):
         return True
         
     def getResult(self):
-        ## Access data recorded from DAQ task
-        ## create MetaArray and fill with MC state info
-        channels = self.getUsedChannels()
-        result = {}
-        #result['info'] = self.state
-        for ch in channels:
+        """Return the recorded channels as a MetaArray.
+
+        Each call returns a new MetaArray over the run's result buffer, with a complete
+        ``settlement`` (see ResultAccumulator.getResult).
+        """
+        return self._accumulator().getResult(self._resultInfo)
+
+    def partialResult(self):
+        """Return the recorded channels settled so far as a read-only MetaArray with a ``settlement``."""
+        return self._accumulator().partialResult()
+
+    def _accumulator(self):
+        """Return the task's ResultAccumulator, building it at the first result call.
+
+        Not built in configure(), which runs before the DAQ tasks are configured (see
+        getConfigOrder).
+        """
+        if self._resultAcc is None:
+            self._resultAcc = ResultAccumulator(self._resultColumns())
+        return self._resultAcc
+
+    def _resultColumns(self):
+        """Return a ResultColumn per used channel, in result order."""
+        columns = []
+        for ch in self.getUsedChannels():
             chConf = self.dev.config[f'{ch}Channel']
-            result[ch] = self.daqTasks[ch].getData(chConf['channel'])
-            nPts = result[ch]['info']['numPts']
-            rate = result[ch]['info']['rate']
             if ch == 'command':
-                #result[ch]['data'] = result[ch]['data'] / self.dev.config['cmdScale'][self.cmd['mode']]
-                result[ch]['data'] = result[ch]['data'] * self.state['extCmdScale']
-                result[ch]['name'] = 'command'
-                if self.cmd['mode'] == 'VC':
-                    result[ch]['units'] = 'V'
-                else:
-                    result[ch]['units'] = 'A'
+                #scale = self.dev.config['cmdScale'][self.cmd['mode']]
+                scale = self.state['extCmdScale']
+                units = 'V' if self.cmd['mode'] == 'VC' else 'A'
             else:
                 #scale = 1.0 / self.state[ch + 'Signal'][1]
                 scale = self.state[f'{ch}ScaleFactor']
-                result[ch]['data'] = result[ch]['data'] * scale
-                #result[ch]['units'] = self.state[ch + 'Signal'][2]
-                result[ch]['units'] = self.state[f'{ch}Units']
-                result[ch]['name'] = ch
+                units = self.state[f'{ch}Units']
+            columns.append(ResultColumn(
+                name=ch,
+                units=units,
+                daqTask=self.daqTasks[ch],
+                channel=chConf['channel'],
+                mapping=functools.partial(np.multiply, scale),
+            ))
+        return columns
 
-        if len(result) == 0:
-            return None
-
-        daqState = {ch: result[ch]['info'] for ch in result}
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
+        daqState = dict(infos)
         ## record command holding value
         if 'command' not in daqState:
             daqState['command'] = {}
         daqState['command']['holding'] = self.holdingVal
 
-        #timeVals = linspace(0, float(self.state['numPts']-1) / float(self.state['rate']), self.state['numPts'])
-        timeVals = np.linspace(0, float(nPts-1) / float(rate), nPts)
-        chanList = [np.atleast_2d(result[x]['data']) for x in result]
-        # for l in chanList:
-        cols = [(result[x]['name'], result[x]['units']) for x in result]
-        try:
-            arr = np.concatenate(chanList)
-        except:
-            for a in chanList:
-                print(a.shape)
-            raise
-
-        info = [axis(name='Channel', cols=cols), axis(name='Time', units='s', values=timeVals)] + [{'ClampState': self.state, 'DAQ': daqState}]
-
+        info = {'ClampState': self.state, 'DAQ': daqState}
         taskInfo = self.cmd.copy()
         if 'command' in taskInfo:
             del taskInfo['command']
-        info[-1]['Protocol'] = taskInfo
-        info[-1]['startTime'] = result[list(result.keys())[0]]['info']['startTime']
-
-        return MetaArray(arr, info=info)
+        info['Protocol'] = taskInfo
+        info['startTime'] = next(iter(infos.values()))['startTime']
+        return info
     
     def stop(self, abort=False):
         ## This is just a bit sketchy, but these tasks have to be stopped before the holding level can be reset.

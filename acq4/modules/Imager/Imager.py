@@ -937,9 +937,9 @@ class Imager(Module):
 
         return prot
 
-    def _mock_PMT_waveform(self, n_pts, rate):
-        # generate a fake PMT waveform for testing
-        t = np.arange(n_pts) / rate
+    def _mock_PMT_waveform(self, n_pts, rate, start, stop, clock_start):
+        """Return samples [start, stop) of a fake PMT waveform for testing (a mock DAQ mockFunc)."""
+        t = np.arange(start, stop) / rate
         sine = np.sin(2 * np.pi * 500 * t)
         noise = np.random.normal(0, 0.1, size=t.shape)
         return sine + noise

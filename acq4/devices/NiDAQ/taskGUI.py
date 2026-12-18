@@ -1,4 +1,5 @@
 from acq4.devices.Device import TaskGui
+from acq4.devices.NiDAQ.accumulator import checkCommand
 from acq4.logging_config import get_logger
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
@@ -26,40 +27,20 @@ class NiDAQTask(TaskGui):
         self.updateDevList()
         self.ui.rateSpin.setOpts(dec=True, step=0.5, minStep=10, bounds=[1,None], siPrefix=True, suffix='Hz')
         self.ui.periodSpin.setOpts(dec=True, step=0.5, minStep=1e-6, bounds=[1e-6,None], siPrefix=True, suffix='s')
-        self.ui.besselCutoffSpin.setOpts(value=20e3, dec=True, step=0.5, minStep=10, bounds=[1,None], siPrefix=True, suffix='Hz')
-        self.ui.butterworthPassbandSpin.setOpts(value=20e3, dec=True, step=0.5, minStep=10, bounds=[1,None], siPrefix=True, suffix='Hz')
-        self.ui.butterworthStopbandSpin.setOpts(value=40e3, dec=True, step=0.5, minStep=10, bounds=[1,None], siPrefix=True, suffix='Hz')
         
         ## important to create widget group before connecting anything else.
         self.stateGroup = WidgetGroup([
             (self.ui.rateSpin, 'rate'),
             (self.ui.downsampleSpin, 'downsample'),
             (self.ui.triggerDevList, 'triggerDevice'),
-            (self.ui.denoiseCombo, 'denoiseMethod'),
-            (self.ui.denoiseThresholdSpin, 'denoiseThreshold'),
-            (self.ui.denoiseWidthSpin, 'denoiseWidth'),
-            (self.ui.filterCombo, 'filterMethod'),
-            (self.ui.besselCutoffSpin, 'besselCutoff'),
-            (self.ui.besselOrderSpin, 'besselOrder'),
-            (self.ui.besselBidirCheck, 'besselBidirectional'),
-            (self.ui.butterworthPassbandSpin, 'butterworthPassband'),
-            (self.ui.butterworthStopbandSpin, 'butterworthStopband'),
-            (self.ui.butterworthPassDBSpin, 'butterworthPassDB'),
-            (self.ui.butterworthStopDBSpin, 'butterworthStopDB'),
-            (self.ui.butterworthBidirCheck, 'butterworthBidirectional'),
         ])
         
         self.ui.periodSpin.sigValueChanging.connect(self.updateRateSpin)
         self.ui.rateSpin.sigValueChanging.connect(self.updatePeriodSpin)
         self.taskRunner.sigTaskChanged.connect(self.taskChanged)
-        self.ui.denoiseCombo.currentIndexChanged.connect(self.updateDenoiseCtrl)
-        self.ui.filterCombo.currentIndexChanged.connect(self.updateFilterCtrl)
         self.ui.rateSpin.setValue(self.rate)
         self.stateGroup.sigChanged.connect(self.stateChanged)
 
-        self.updateDenoiseCtrl()
-        self.updateFilterCtrl()
-        
     def quit(self):
         self.taskRunner.sigTaskChanged.disconnect(self.taskChanged)
         TaskGui.quit(self)
@@ -68,6 +49,12 @@ class NiDAQTask(TaskGui):
         return self.stateGroup.state()
         
     def restoreState(self, state):
+        """Restore a saveState() state; keys for removed controls are ignored.
+
+        Raises ValueError for a state that the NI-DAQ device would refuse as a task command (see
+        checkCommand), e.g. one requesting filtering, which the device no longer does.
+        """
+        checkCommand(state)
         block = self._block_update
         try:
             self._block_update = True
@@ -79,21 +66,8 @@ class NiDAQTask(TaskGui):
             self.stateChanged()
         
     def generateTask(self, params=None):
-        task = self.currentState()
-        task2 = {}
-        
-        # just for cleanliness, remove any filtering parameters that are not in use:
-        remNames = ['butterworth', 'bessel']
-        if task['filterMethod'].lower() in remNames:
-            remNames.remove(task['filterMethod'].lower())
-        if task['denoiseMethod'] == 'None':
-            remNames.append('denoiseWidth')
-            remNames.append('denoiseThreshold')
-        for k in task:
-            if not any(map(k.startswith, remNames)):
-                task2[k] = task[k]
-        
-        return task2
+        """Return the DAQ task command: the dock's current state."""
+        return self.currentState()
         
     def currentState(self):
         self.updateNPts()
@@ -162,23 +136,3 @@ class NiDAQTask(TaskGui):
         
         for d in self.devs:
             self.ui.triggerDevList.addItem(d)
-            
-    def updateDenoiseCtrl(self):
-        denoise = self.ui.denoiseCombo.currentText()
-        if denoise == 'None':
-            self.ui.denoiseCtrl.hide()
-        else:
-            self.ui.denoiseCtrl.show()
-
-    def updateFilterCtrl(self):
-        filter = self.ui.filterCombo.currentText()
-        if filter == 'None':
-            self.ui.besselCtrl.hide()
-            self.ui.butterworthCtrl.hide()
-        elif filter == 'Bessel':
-            self.ui.besselCtrl.show()
-            self.ui.butterworthCtrl.hide()
-        elif filter == 'Butterworth':
-            self.ui.besselCtrl.hide()
-            self.ui.butterworthCtrl.show()
-

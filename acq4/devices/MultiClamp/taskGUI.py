@@ -3,9 +3,11 @@ import sip
 from pyqtgraph import mkPen, disconnect
 
 from acq4.devices.Device import TaskGui
+from acq4.devices.daq_result import channelRow
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
 from acq4.util.SequenceRunner import runSequence
+from acq4.util.run_curve import RunCurve
 
 
 Ui_Form = Qt.importTemplate('.TaskTemplate')
@@ -27,6 +29,7 @@ class MultiClampTaskGui(TaskGui):
         
         self.ui = Ui_Form()
         self.ui.setupUi(self)
+        self.runCurve = RunCurve(self.ui.topPlotWidget)  # the running task's primary signal
         
         self.ui.splitter_2.setStretchFactor(0, 0)
         self.ui.splitter_2.setStretchFactor(1, 1)
@@ -179,10 +182,14 @@ class MultiClampTaskGui(TaskGui):
         self.resetInpPlots = True
 
     def clearInpPlots(self):
+        """Clear the input plot, including the running task's curve."""
         self.traces = {}
         self.ui.topPlotWidget.clear()
+        self.runCurve.discard()
         
     def taskStarted(self, params):
+        """Start a run: drop the last run's live curve if it got no result, and draw the run's command waveform in green."""
+        self.runCurve.discard()  # left over if the last run ended without a result
         ## Draw green trace for current command waveform
         if self.currentCmdPlot is not None:
             self.ui.bottomPlotWidget.removeItem(self.currentCmdPlot)
@@ -326,14 +333,25 @@ class MultiClampTaskGui(TaskGui):
                 raise Exception('Signal "%s" does not exist' % s)
             c.setCurrentIndex(ind)
         
-    def handleResult(self, result, params):
+    def handlePartialResult(self, result, params):
+        """Show the settled samples of the partial *result*'s primary signal (see TaskGui.handlePartialResult)."""
+        self._clearIfSequenceStarted()
+        nSettled = result.settlement.counts.get('primary', 0)
+        self.runCurve.showSettled(result.xvals('Time'), channelRow(result, 'primary'), nSettled, params)
+
+    def _clearIfSequenceStarted(self):
+        """Clear the input plot before the first trace of a new sequence."""
         if self.resetInpPlots:
             self.resetInpPlots = False
             self.clearInpPlots()
 
-        ## Plot the results
-        #plot = self.ui.topPlotWidget.plot(result['primary'].view(numpy.ndarray) / self.inpScale, x=result.xvals('Time'), params=params)
-        plot = self.ui.topPlotWidget.plot(result['primary'].view(numpy.ndarray), x=result.xvals('Time'), params=params)
+    def handleResult(self, result, params):
+        """Plot the final *result*'s primary signal in place of the running curve; *result* may be None."""
+        if result is None:
+            self.runCurve.discard()
+            return
+        self._clearIfSequenceStarted()
+        self.runCurve.showFinal(result.xvals('Time'), result['primary'].view(numpy.ndarray), params)
         
     def quit(self):
         TaskGui.quit(self)
