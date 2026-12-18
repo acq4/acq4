@@ -1,9 +1,6 @@
-import numpy
-import scipy.ndimage
-import scipy.signal
-
 import acq4.util.Mutex as Mutex
 from acq4.devices.Device import Device, DeviceTask
+from acq4.devices.NiDAQ.accumulator import DaqChannelAccumulator, checkCommand
 from acq4.devices.NiDAQ.taskGUI import NiDAQTask
 
 
@@ -165,119 +162,23 @@ class NiDAQ(Device):
     # p = self.n.listDILines()
     # return [x for x in p if 'PFI' in x]
 
-    @staticmethod
-    def downsample(data, ds, method, **kargs):
-        if method == 'subsample':
-            data = data[::ds].copy()
-
-        elif method == 'mean':
-            # MC: broken code, commented out.
-            raise ValueError("Mean resampling not implemented.")
-            # decimate by averaging points together (does not remove HF noise, just folds it down.)
-            # if res['info']['type'] in ['di', 'do']:
-            #     data = NiDAQ.meanResample(data, ds, binary=True)
-            # else:
-            #     data = NiDAQ.meanResample(data, ds)
-
-        elif method == 'fourier':
-            # Decimate using fourier resampling -- causes ringing artifacts, very slow to compute (possibly uses butterworth filter?)
-            newLen = int(data.shape[0] / ds)
-            data = scipy.signal.resample(data, newLen, window=8)  # Use a kaiser window with beta=8
-
-        elif method == 'bessel_mean':
-            # Lowpass, then average. Bessel filter has less efficient lowpass characteristics and filters some of the passband as well.
-            data = NiDAQ.lowpass(data, 2.0 / ds, filter='bessel', order=4, bidir=True)
-            data = NiDAQ.meanResample(data, ds)
-
-        elif method == 'butterworth_mean':
-            # Lowpass, then average. Butterworth filter causes ringing artifacts.
-            data = NiDAQ.lowpass(data, 1.0 / ds, bidir=True, filter='butterworth')
-            data = NiDAQ.meanResample(data, ds)
-
-        elif method == 'lowpass_mean':
-            # Lowpass, then average. (for testing)
-            data = NiDAQ.lowpass(data, **kargs)
-            data = NiDAQ.meanResample(data, ds)
-
-        return data
-
-    @staticmethod
-    def meanResample(data, ds, binary=False):
-        """Resample data by taking mean of ds samples at a time"""
-        newLen = int(data.shape[0] / ds) * ds
-        data = data[:newLen]
-        data.shape = (int(data.shape[0] / ds), ds)
-        if binary:
-            return data.mean(axis=1).round().astype(numpy.byte)
-        else:
-            return data.mean(axis=1)
-
-    @staticmethod
-    def lowpass(data, cutoff, order=4, bidir=True, filter='bessel', stopCutoff=None, gpass=2., gstop=20.,
-                samplerate=None):
-        """Bi-directional bessel/butterworth lowpass filter"""
-        if samplerate is not None:
-            cutoff /= 0.5 * samplerate
-            if stopCutoff is not None:
-                stopCutoff /= 0.5 * samplerate
-
-        if filter == 'bessel':
-            ## How do we compute Wn?
-            ### function determining magnitude transfer of 4th-order bessel filter
-            # from scipy.optimize import fsolve
-
-            # def m(w):
-            # return 105. / (w**8 + 10*w**6 + 135*w**4 + 1575*w**2 + 11025.)**0.5
-            # v = fsolve(lambda x: m(x)-limit, 1.0)
-            # Wn = cutoff / (sampr*v)
-            b, a = scipy.signal.bessel(order, cutoff, btype='low')
-        elif filter == 'butterworth':
-            if stopCutoff is None:
-                stopCutoff = cutoff * 2.0
-            ord, Wn = scipy.signal.buttord(cutoff, stopCutoff, gpass, gstop)
-            b, a = scipy.signal.butter(ord, Wn, btype='low')
-        else:
-            raise ValueError(f'Unknown filter type "{filter}"')
-
-        padded = numpy.hstack(
-            [data[:100], data, data[-100:]])  ## can we intelligently decide how many samples to pad with?
-
-        if bidir:
-            data = scipy.signal.lfilter(b, a, scipy.signal.lfilter(b, a, padded)[::-1])[::-1][
-                   100:-100]  ## filter twice; once forward, once reversed. (This eliminates phase changes)
-        else:
-            data = scipy.signal.lfilter(b, a, padded)[100:-100]
-        return data
-
-    @staticmethod
-    def denoise(data, radius=2, threshold=4):
-        """Very simple noise removal function. Compares a point to surrounding points,
-        replaces with nearby values if the difference is too large."""
-
-        r2 = radius * 2
-        d2 = data[radius:] - data[:-radius]  # a derivative
-        stdev = d2.std()
-        mask1 = d2 > stdev * threshold  # where derivative is large and positive
-        mask2 = d2 < -stdev * threshold  # where derivative is large and negative
-        maskpos = mask1[:-radius] * mask2[radius:]  # both need to be true
-        maskneg = mask1[radius:] * mask2[:-radius]
-        mask = maskpos + maskneg
-        # where both are true replace the value with the value from 2 points before
-        d5 = numpy.where(mask, data[:-r2], data[radius:-radius])
-        d6 = numpy.empty(data.shape, dtype=data.dtype)  # add points back to the ends
-        d6[radius:-radius] = d5
-        d6[:radius] = data[:radius]
-        d6[-radius:] = data[-radius:]
-        return d6
-
-
 class Task(DeviceTask):
+    """An NI-DAQ device task, running one SuperTask.
+
+    channelLayout(), readAvailable(), settledData() and getData() implement
+    acq4.devices.daq_result.DaqTask, which documents their contract; their docstrings here say
+    only what is specific to NI-DAQ.
+    """
+
     def __init__(self, dev, cmd, parentTask):
+        checkCommand(cmd)
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.cmd = cmd
 
         ## Create supertask from nidaq driver
         self.st = self.dev.n.createSuperTask()
+
+        self._accumulators = {}  # absolute channel name -> DaqChannelAccumulator, per addChannel()
 
     def getChanSampleRate(self, ch):
         """Return the sample rate that will be used for ch"""
@@ -285,6 +186,10 @@ class Task(DeviceTask):
         return self.cmd['rate']  ## currently, all channels use the same rate
 
     def configure(self):
+        """Have the parent task's devices add their channels (each gets a new accumulator), and configure clock and trigger.
+
+        Output channels are settled here, from their waveforms.
+        """
         # defaultAIMode = self.dev.config.get('defaultAIMode', None)
 
         ## Request to all devices that they create the channels they use on this task
@@ -311,6 +216,32 @@ class Task(DeviceTask):
             assert triggerChan is not None, f"Task requests for {tDevName} to trigger {self.dev.name()}, but no trigger channel is configured between these devices."
             self.st.setTrigger(triggerChan)
 
+        for acc in self._accumulators.values():
+            if not acc.isInput:  # outputs are settled before the run starts
+                acc.setOutputWaveform(self.st.outputChannelData(acc.channel))
+
+    def channelLayout(self, channel):
+        """Return *channel*'s layout (DaqTask.channelLayout), from its accumulator."""
+        return self._accumulators[self.st.absChanName(channel)].layout()
+
+    def readAvailable(self):
+        """Read new samples (DaqTask.readAvailable) via SuperTask.readAvailable(); settle input channels."""
+        nRead = self.st.readAvailable()
+        if nRead == 0:
+            return
+        for acc in self._accumulators.values():
+            if acc.isInput:
+                acc.update(self.st.rawChannelData(acc.channel), nRead)
+
+    def settledData(self, channel):
+        """Return a view of *channel*'s settled values (DaqTask.settledData).
+
+        Output channels are settled after configure(); input channels by readAvailable() and
+        getData().
+        """
+        acc = self._accumulators[self.st.absChanName(channel)]
+        return acc.output[: acc.nSettled]
+
     def getStartOrder(self):
         before = []
         after = []
@@ -319,6 +250,10 @@ class Task(DeviceTask):
         return before, after
 
     def addChannel(self, channel, type, mode=None, **kwargs):
+        """Add *channel* of *type* ('ai', 'ao', 'di', 'do') to the task, with this device's default mode and range.
+
+        Also creates the channel's accumulator for this run, which getData() and settledData() read.
+        """
         ## set default channel mode before adding
         if type == 'ai':
             if mode is None:
@@ -329,7 +264,9 @@ class Task(DeviceTask):
             if 'vRange' not in kwargs:
                 kwargs['vRange'] = self.dev._defaultAORange
 
-        return self.st.addChannel(channel, type, mode, **kwargs)
+        self.st.addChannel(channel, type, mode, **kwargs)
+        chan = self.st.absChanName(channel)
+        self._accumulators[chan] = DaqChannelAccumulator(chan, type, self.cmd)
 
     def setWaveform(self, *args, **kwargs):
         return self.st.setWaveform(*args, **kwargs)
@@ -356,95 +293,12 @@ class Task(DeviceTask):
         pass
 
     def getData(self, channel):
-        """Return the data collected for a specific channel. Return looks like:
-        {
-          'data': ndarray,
-          'info': {'rate': xx, 'numPts': xx, ...}
-        }
+        """Return *channel*'s data (DaqTask.getData); 'info' holds 'rate', 'numPts', ...
+
+        Values already settled are returned unchanged.
         """
         res = self.st.getResult(channel)
-        data = res['data']
-
-        if 'downsample' in self.cmd:
-            ds = self.cmd['downsample']
-        else:
-            ds = 1
-
-        if 'filterMethod' in self.cmd:
-            method = self.cmd['filterMethod']
-
-            if method == 'None':
-                pass
-            # elif method == 'gaussian':
-            # width = self.cmd['gaussianWidth']
-
-            # data = scipy.ndimage.gaussian_filter(data, width)
-
-            # res['info']['filterMethod'] = method
-            # res['info']['filterWidth'] = width
-            elif method == 'Bessel':
-                cutoff = self.cmd['besselCutoff']
-                order = self.cmd['besselOrder']
-                bidir = self.cmd.get('besselBidirectional', True)
-                data = NiDAQ.lowpass(data, filter='bessel', bidir=bidir, cutoff=cutoff, order=order,
-                                     samplerate=res['info']['rate'])
-
-                res['info']['filterMethod'] = method
-                res['info']['filterCutoff'] = cutoff
-                res['info']['filterOrder'] = order
-                res['info']['filterBidirectional'] = bidir
-            elif method == 'Butterworth':
-                passF = self.cmd['butterworthPassband']
-                stopF = self.cmd['butterworthStopband']
-                passDB = self.cmd['butterworthPassDB']
-                stopDB = self.cmd['butterworthStopDB']
-                bidir = self.cmd.get('butterworthBidirectional', True)
-
-                data = NiDAQ.lowpass(data, filter='butterworth', bidir=bidir, cutoff=passF, stopCutoff=stopF,
-                                     gpass=passDB, gstop=stopDB, samplerate=res['info']['rate'])
-
-                res['info']['filterMethod'] = method
-                res['info']['filterPassband'] = passF
-                res['info']['filterStopband'] = stopF
-                res['info']['filterPassbandDB'] = passDB
-                res['info']['filterStopbandDB'] = stopDB
-                res['info']['filterBidirectional'] = bidir
-
-            else:
-                self.dev.logger.exception(f"Unknown filter method '{method}'")
-
-        if ds > 1:
-            if res['info']['type'] in ['di', 'do']:
-                res['data'] = (res['data'] > 0).astype(numpy.byte)
-                data = data[::ds]
-                res['info']['downsampling'] = ds
-                res['info']['downsampleMethod'] = 'subsample'
-                res['info']['rate'] = res['info']['rate'] / ds
-            elif res['info']['type'] in ['ai', 'ao']:
-                data = NiDAQ.meanResample(data, ds)
-                res['info']['downsampling'] = ds
-                res['info']['downsampleMethod'] = 'mean'
-                res['info']['rate'] = res['info']['rate'] / ds
-
-        if 'denoiseMethod' in self.cmd:
-            method = self.cmd['denoiseMethod']
-            if method == 'None':
-                pass
-            elif method == 'Pointwise':
-                width = self.cmd['denoiseWidth']
-                thresh = self.cmd['denoiseThreshold']
-
-                res['info']['denoiseMethod'] = method
-                res['info']['denoiseWidth'] = width
-                res['info']['denoiseThreshold'] = thresh
-                data = NiDAQ.denoise(data, width, thresh)
-            else:
-                self.dev.logger.exception(f"Unknown denoise method '{method}'")
-
-        res['data'] = data
-        res['info']['numPts'] = data.shape[0]
-
-        return res
+        return self._accumulators[self.st.absChanName(channel)].settleAndFill(res)
 
     def devName(self):
         return self.dev.name()

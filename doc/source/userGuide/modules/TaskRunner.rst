@@ -86,6 +86,7 @@ Any number of devices may be included in the task. Docks may be rearranged and s
 * **Lead Time** This forces the task system to reserve the selected hardware for the duration specified before running the task. This is useful, for example, for allowing a patch clamp amplifier to settle after switching modes and before making a recording.
 * **Loop** When checked, the task runs repeatedly until the **Stop Single** button is pressed. 
 * **Cycle Time** Specifies the time interval between runs when in loop mode.
+* **Update every** When checked, the device docks show the data recorded so far while the task runs, updated at this interval (at least 0.05 s). Unchecked by default, so docks show data only when the task ends. Some devices update only at the end of the task in any case.
 * **Continuous** [not yet supported]
 
 Buttons:

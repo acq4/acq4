@@ -340,6 +340,7 @@ class MultiPatchWindow(Qt.QWidget):
     def _nucleusHome(self):
         return self._setAllSelectedPipettesToState('home with nucleus')
 
+    # Search distances stop each tip short of the camera center, back along its own axis.
     def _coarseSearch(self):
         return self.moveSearch(self.module.config.get('coarseSearchDistance', 400e-6))
 
