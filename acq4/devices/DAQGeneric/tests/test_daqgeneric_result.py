@@ -391,16 +391,11 @@ class _FakeDaqTask:
         self.n = n
         self.settled = 0
         self.finalizes = finalizes
-        self.blockSettledData = None  # (entered, release) events: settledData() waits on release
 
     def channelLayout(self, channel):
         return ChannelLayout(self.n, RATE, np.dtype(np.float64))
 
     def settledData(self, channel):
-        if self.blockSettledData is not None:
-            entered, release = self.blockSettledData
-            entered.set()
-            assert release.wait(5)
         return self.data[: self.settled]
 
     def getData(self, channel):
@@ -412,32 +407,6 @@ class _FakeDaqTask:
 def _accumulator(daqTask, names=('a', 'b')):
     columns = lambda: [ResultColumn(name, 'V', daqTask, name, lambda x: x * 2) for name in names]
     return ResultAccumulator(columns, lambda infos: {})
-
-
-def test_get_result_waits_for_a_partial_result_in_progress():
-    """A partial result still running when getResult() is called (an emitter stop() stopped waiting for) completes first."""
-    daqTask = _FakeDaqTask(100)
-    acc = _accumulator(daqTask)
-    daqTask.settled = 40
-    entered, release = threading.Event(), threading.Event()
-    daqTask.blockSettledData = (entered, release)
-    partials = []
-    emitter = threading.Thread(target=lambda: partials.append(acc.partialResult()), daemon=True)
-    emitter.start()
-    assert entered.wait(5)
-    daqTask.blockSettledData = None
-    results = []
-    getter = threading.Thread(target=lambda: results.append(acc.getResult()), daemon=True)
-    getter.start()
-    getter.join(0.1)
-    assert getter.is_alive()  # waits for the partial result...
-    release.set()
-    emitter.join(5)
-    getter.join(5)
-    (partial,), (final,) = partials, results
-    assert partial.settlement() == {'a': 40, 'b': 40}
-    np.testing.assert_array_equal(final.asarray(), np.tile(daqTask.data * 2, (2, 1)))
-    assert final.isComplete() and final.settlement() == {'a': 100, 'b': 100}
 
 
 def test_get_result_raises_if_get_data_does_not_settle_every_column():

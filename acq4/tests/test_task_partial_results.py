@@ -6,11 +6,9 @@ import time
 
 import pytest
 
-import acq4.Manager as managerModule
-from acq4.Manager import Task
+from acq4.Manager import EMITTER_THREAD_PREFIX, PartialRun, Task
 from acq4.devices.Device import DeviceTask
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, emitterThreads, waitUntil
-from acq4.util.partial_results import EMITTER_THREAD_PREFIX, PartialRun
 
 TIMEOUT = 5.0
 
@@ -208,10 +206,48 @@ def test_the_next_execute_restarts_partial_results_after_a_failure(caplog):
 )
 def test_update_interval(protocol, expected):
     task = _makeTask({'A': {}}, protocol=protocol)
-    assert task.updateInterval() == expected
+    assert task.updateInterval == expected
 
 
 # ---- the emitter thread ----------------------------------------------------------------------
+
+
+class _CountingDeviceTask:
+    """A device task whose partial result settles one more value at each call."""
+
+    def __init__(self):
+        self.n = 0
+
+    def partialResult(self):
+        self.n += 1
+        return Snapshot({'x': self.n})
+
+
+def test_partial_run_stopped_by_its_own_handler_ends_its_thread():
+    calls = []
+
+    def handler(result):
+        calls.append(threading.current_thread().name)
+        run.stop()  # e.g. a handler stopping its task: returns without joining itself
+
+    run = PartialRun({'A': _CountingDeviceTask()}, [handler])
+    run.start(0.0, 30.0, f"{EMITTER_THREAD_PREFIX} (test)")
+    run.notify()
+    waitUntil(lambda: emitterThreads() == [])
+    run.notify()
+    run.stop()  # from another thread: the thread has exited, so this returns at once
+    assert calls == [f"{EMITTER_THREAD_PREFIX} (test)"]
+
+
+def test_partial_run_emits_on_its_timer():
+    calls = []
+    run = PartialRun({'A': _CountingDeviceTask()}, [calls.append])
+    run.start(0.0, 0.01, EMITTER_THREAD_PREFIX)
+    try:
+        waitUntil(lambda: len(calls) >= 3)
+    finally:
+        run.stop()
+    assert emitterThreads() == []
 
 
 class _NeverDoneTask(_FakeDeviceTask):
@@ -397,53 +433,3 @@ def test_no_emission_after_stop_returns():
     task.notifyPartialData()
     time.sleep(0.05)
     assert len(handler.calls) == 1
-
-
-def test_a_hung_handler_does_not_stall_stop_and_its_emitter_calls_nothing_more(monkeypatch, caplog):
-    monkeypatch.setattr(managerModule, '_EMITTER_JOIN_TIMEOUT', 0.05)
-    counter = _Counter()
-    task = _makeTask(
-        {'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': 30.0}
-    )
-    entered, release = threading.Event(), threading.Event()
-    hung = []
-
-    def hangingHandler(result):
-        hung.append(result['A'].settlement()['x'])
-        entered.set()
-        assert release.wait(TIMEOUT)
-
-    later = _Recorder()
-    task.addPartialResultHandler(hangingHandler)
-    task.addPartialResultHandler(later)
-    task.execute(block=False)
-    try:
-        counter.n = 1
-        task.notifyPartialData()
-        assert entered.wait(TIMEOUT)
-        with caplog.at_level(logging.ERROR, logger='acq4'):
-            t0 = time.perf_counter()
-            task.stop()
-            stopTime = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            assert task.getResult() == {'protocol': {'startTime': task.startTime}, 'A': 'final'}
-            assert time.perf_counter() - t0 < 0.04  # no second wait
-        assert stopTime < 1.0
-        assert [r.getMessage() for r in caplog.records] == [
-            "A partial-result handler or device did not return within 0.05 s;"
-            " the task was stopped without waiting for it"
-        ]
-        assert len(emitterThreads()) == 1  # still in the handler
-
-        task.execute(block=False)  # the next run, while the old emitter is still in its handler
-        counter.n = 2
-        task.notifyPartialData()
-    finally:
-        release.set()
-    waitUntil(
-        lambda: len(later.calls) == 1
-    )  # the new run's emitter; the old one has returned and exited
-    waitUntil(lambda: len(emitterThreads()) == 1)
-    task.stop()
-    assert hung == [1, 2]  # the old emitter called nothing more once its handler returned
-    assert [c['A'].settlement()['x'] for c in later.calls] == [2]

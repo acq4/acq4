@@ -63,12 +63,9 @@ class _FakeParentTask:
 
     def __init__(self, interval=None, events=None):
         self.tasks = {}
-        self.interval = interval
+        self.updateInterval = interval
         self.events = [] if events is None else events
         self.onNotify = None
-
-    def updateInterval(self):
-        return self.interval
 
     def notifyPartialData(self):
         self.events.append('notify')

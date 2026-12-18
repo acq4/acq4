@@ -775,9 +775,7 @@ class CameraTask(DAQGenericTask):
                 sleep(0.05)
             self._future.stop()  # TODO this could error for fixedFrameCount!=None
             frames = self._future.wait(timeout=1)
-            self.resultObj = CameraTaskResult(
-                frames, daqResult, onsets=self._exposureOnsets(self._exposureEdges, daqResult)
-            )
+            self.resultObj = CameraTaskResult(frames, daqResult, onsets=self._exposureOnsets(daqResult))
             if self._dev_needs_restart or not self._dev_was_running:
                 self.dev.stop(block=True)
                 if self._dev_was_running:
@@ -788,30 +786,27 @@ class CameraTask(DAQGenericTask):
     def partialResult(self):
         """Return a CameraTaskResult of the frames settled so far and the DAQ partial result.
 
-        Frames settle as _frameSettling() says. Runs on the parent Task's emitter thread and never
-        waits on the camera; a call that outlasts its run touches only that run's state, and may
-        overlap getResult(). Returns None before the frame acquisition exists.
+        Frames settle as _frameSettling() says. Never waits on the camera. Returns None before the
+        frame acquisition exists.
         """
-        edges = self._exposureEdges
-        future = self._future
-        if future is None:
+        if self._future is None:
             return None
         daqResult = DAQGenericTask.partialResult(self)
-        onsets = self._exposureOnsets(edges, daqResult)
+        onsets = self._exposureOnsets(daqResult)
         settling = self._frameSettling()
         if settling == "fixed":
             arrived = []
         elif settling == "exposure":
-            arrived = future.peekAtResult()[: len(onsets)]
+            arrived = self._future.peekAtResult()[: len(onsets)]
         else:
-            arrived = future.peekAtResult()
+            arrived = self._future.peekAtResult()
         return CameraTaskResult(arrived, daqResult, complete=False, onsets=onsets)
 
     def _timedByExposure(self):
         """True if frame times come from the exposure channel's rising edges.
 
         That is when the camera was triggered (or triggered the protocol) and the exposure channel
-        is recorded. Frame k then has the time of rising edge k (see exposureOnsets).
+        is recorded. Frame k then has the time of rising edge k (see _ExposureEdges).
         """
         triggerMode = self.camCmd["params"].get("triggerMode", "Normal")
         triggered = triggerMode != "Normal" or bool(self.camCmd.get("triggerProtocol", False))
@@ -830,12 +825,12 @@ class CameraTask(DAQGenericTask):
             return "exposure"
         return "timestamps"
 
-    def _exposureOnsets(self, edges, daqResult):
-        """Return *edges*' rising edges in *daqResult*'s settled exposure samples if frames are
-        timed by exposure (see _timedByExposure), else None."""
+    def _exposureOnsets(self, daqResult):
+        """Return the rising edges in *daqResult*'s settled exposure samples if frames are timed by
+        exposure (see _timedByExposure), else None."""
         if not self._timedByExposure():
             return None
-        return edges.onsets(daqResult)
+        return self._exposureEdges.onsets(daqResult)
 
     def storeResult(self, dirHandle):
         result = self.getResult()
@@ -850,45 +845,40 @@ class CameraTask(DAQGenericTask):
                 dh.writeFile(data, k, info=info)
 
 
-def exposureOnsets(exposure, start, stop, startsHigh):
-    """Return the sample indices in [start, stop) of the rising edges of the *exposure* trace.
-
-    A rising edge is a sample whose int32 value exceeds the previous sample's by more than 0.5. With
-    *startsHigh* (the camera triggered the protocol, so the trace may start inside frame 0's
-    exposure), sample 0 is one if its int32 value is above 0.5. Only samples [start - 1, stop) are
-    read, so the edges of a settled prefix are final.
-    """
-    ex = exposure[max(start - 1, 0) : stop].astype(np.int32)
-    onsets = np.flatnonzero(ex[1:] - ex[:-1] > 0.5) + max(start, 1)
-    if startsHigh and start == 0 and len(ex) > 0 and ex[0] > 0.5:
-        onsets = np.concatenate([[0], onsets])
-    return onsets
-
-
 class _ExposureEdges:
     """The rising edges of one run's exposure trace, found as its samples settle.
 
-    Each settled sample is scanned once. onsets() may be called from any thread.
+    Each settled sample is scanned once; calls must not overlap. *startsHigh*: the camera
+    triggered the protocol, so the trace may start inside frame 0's exposure.
     """
 
     def __init__(self, startsHigh):
         self._startsHigh = startsHigh
-        self._lock = threading.Lock()
         self._onsets = np.empty(0, dtype=np.intp)  # replaced, never modified, when edges are found
         self._scanned = 0  # exposure samples scanned
 
     def onsets(self, daqResult):
         """Return the sample indices of the rising edges in *daqResult*'s settled exposure samples."""
         n = daqResult.settlement()["exposure"]
-        with self._lock:
-            if n > self._scanned:
-                row = daqResult.row("exposure")
-                found = exposureOnsets(row, self._scanned, n, self._startsHigh)
-                if len(found) > 0:
-                    self._onsets = np.concatenate([self._onsets, found])
-                self._scanned = n
-            onsets = self._onsets
-        return onsets[: np.searchsorted(onsets, n)]
+        if n > self._scanned:
+            found = self._scan(daqResult.row("exposure"), self._scanned, n)
+            if len(found) > 0:
+                self._onsets = np.concatenate([self._onsets, found])
+            self._scanned = n
+        return self._onsets[: np.searchsorted(self._onsets, n)]
+
+    def _scan(self, exposure, start, stop):
+        """Return the sample indices in [start, stop) of the rising edges of the *exposure* trace.
+
+        A rising edge is a sample whose int32 value exceeds the previous sample's by more than 0.5.
+        With startsHigh, sample 0 is one if its int32 value is above 0.5. Only samples
+        [start - 1, stop) are read, so the edges of a settled prefix are final.
+        """
+        ex = exposure[max(start - 1, 0) : stop].astype(np.int32)
+        onsets = np.flatnonzero(ex[1:] - ex[:-1] > 0.5) + max(start, 1)
+        if self._startsHigh and start == 0 and len(ex) > 0 and ex[0] > 0.5:
+            onsets = np.concatenate([[0], onsets])
+        return onsets
 
 
 class CameraTaskResult(SettlementMixin):

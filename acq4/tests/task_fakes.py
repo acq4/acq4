@@ -3,7 +3,8 @@ import threading
 import time
 
 from acq4.drivers.nidaq.SuperTask import READER_THREAD_PREFIX
-from acq4.util.partial_results import EMITTER_THREAD_PREFIX, SettlementMixin
+from acq4.Manager import EMITTER_THREAD_PREFIX
+from acq4.util.partial_results import SettlementMixin
 
 TIMEOUT = 10.0
 

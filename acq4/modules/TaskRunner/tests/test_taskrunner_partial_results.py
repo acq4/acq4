@@ -16,7 +16,7 @@ from acq4.modules.TaskRunner.TaskRunner import TaskRunner, TaskThread
 from acq4.modules.TaskRunner.analysisModules.AnalysisModule import AnalysisModule
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot
 from acq4.util import Qt
-from acq4.util.partial_results import EMITTER_THREAD_PREFIX
+from acq4.Manager import EMITTER_THREAD_PREFIX
 
 taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
 
@@ -56,7 +56,7 @@ class _StreamingDeviceTask(DeviceTask):
             self.acquired = i + 1
             parent.notifyPartialData()
             time.sleep(0.002)
-        if parent.updateInterval() is not None:
+        if parent.updateInterval is not None:
             self._collected.wait(5)
 
     def isDone(self):

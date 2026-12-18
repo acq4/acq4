@@ -337,36 +337,6 @@ def test_frame_times_never_rescan_settled_samples():
         np.testing.assert_array_equal(a, b)
 
 
-def test_late_partial_of_a_previous_run_leaves_the_next_run_alone():
-    """A partialResult() still running when the next run is configured works on its own run only."""
-    daq1 = SyntheticDaq(pulseTrace(PULSES))
-    daq1.settle(NPTS)
-    task = makeTask(PRECISE, daq1, FakeFuture(makeFrames(len(PULSES))))
-    daq2 = SyntheticDaq(pulseTrace(PULSES))
-    frames2 = makeFrames(3, t0=200.0)
-    future2 = FakeFuture(frames2)
-    daq1Partial = daq1.partialResult
-
-    def configureNextRunMeanwhile():
-        task._resetRunState()
-        task._resultAcc = daq2
-        task._future = future2
-        return daq1Partial()
-
-    daq1.partialResult = configureNextRunMeanwhile
-    late = task.partialResult()
-    assert late.settlement() == {**fullySettled(daq1.channels), 'frames': len(PULSES)}
-    assert late.asArray().shape[0] == len(PULSES)
-
-    daq2.settle(PULSES[0][0])
-    assert task.partialResult().settlement()['frames'] == 0
-    daq2.settle(PULSES[1][0] + 1)
-    res = task.partialResult()
-    assert res.frames() == frames2[:2]
-    np.testing.assert_array_equal(res.asArray(), np.stack([f._data for f in frames2[:2]]))
-    assert task.getResult().frames() == frames2
-
-
 def test_get_result_without_partials():
     daq = SyntheticDaq(pulseTrace(PULSES))
     future = FakeFuture(makeFrames(len(PULSES)))

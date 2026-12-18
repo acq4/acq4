@@ -1,18 +1,9 @@
-import threading
-import time
-
 import numpy as np
 import pytest
 from MetaArray import MetaArray
 
 import acq4.util.DataManager as DataManager
-from acq4.tests.task_fakes import Snapshot, emitterThreads, waitUntil
-from acq4.util.partial_results import (
-    EMITTER_THREAD_PREFIX,
-    PartialRun,
-    SettlementMixin,
-    TaskResultArray,
-)
+from acq4.util.partial_results import SettlementMixin, TaskResultArray
 
 
 def _info():
@@ -159,43 +150,3 @@ def test_task_result_array_row_is_a_plain_view_of_the_named_channel():
     with pytest.raises(ValueError):
         arr.row('missing')
 
-
-# PartialRun's thread
-
-
-class _CountingDeviceTask:
-    """A device task whose partial result settles one more value at each call."""
-
-    def __init__(self):
-        self.n = 0
-
-    def partialResult(self):
-        self.n += 1
-        return Snapshot({'x': self.n})
-
-
-def test_partial_run_stopped_by_its_own_handler_ends_its_thread():
-    calls = []
-
-    def handler(result):
-        calls.append(threading.current_thread().name)
-        run.stop(30.0)  # e.g. a handler stopping its task: returns without joining itself
-
-    run = PartialRun({'A': _CountingDeviceTask()}, [handler])
-    run.start(0.0, 30.0, f"{EMITTER_THREAD_PREFIX} (test)")
-    run.notify()
-    waitUntil(lambda: emitterThreads() == [])
-    run.notify()
-    run.stop(30.0)  # from another thread: the thread has exited, so this returns at once
-    assert calls == [f"{EMITTER_THREAD_PREFIX} (test)"]
-
-
-def test_partial_run_emits_on_its_timer():
-    calls = []
-    run = PartialRun({'A': _CountingDeviceTask()}, [calls.append])
-    run.start(0.0, 0.01, EMITTER_THREAD_PREFIX)
-    try:
-        waitUntil(lambda: len(calls) >= 3)
-    finally:
-        run.stop(5.0)
-    assert emitterThreads() == []

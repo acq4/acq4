@@ -10,7 +10,7 @@ from acq4.devices.Camera.tests.test_camera_partial_results import ORDERS, _check
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
 from acq4.devices.NiDAQ.nidaq import Task as NiDAQTask
 from acq4.tests.task_fakes import FakeManager, waitUntil
-from acq4.util.partial_results import EMITTER_THREAD_PREFIX
+from acq4.Manager import EMITTER_THREAD_PREFIX
 
 RATE = 10_000.0
 NPTS = 4000  # 0.4 s

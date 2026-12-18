@@ -324,15 +324,14 @@ class DeviceTask(object):
 
         The returned object has settlement() and isComplete() (see
         acq4.util.partial_results.SettlementMixin) and is otherwise shaped like getResult()'s.
-        Its settled part is final: it equals the values getResult() will return, bit for bit, and
-        it may be read from any thread at any time; values past it are undefined. It may share
-        memory with later partial results and with the final result.
+        Its settled values never change and may be read from any thread at any time; values past
+        them are undefined. It may share memory with later partial results and with the final
+        result.
 
-        Called on the parent task's emitter thread while the task runs (after every device was
-        configured and started), one call at a time. Task.stop() waits only a bounded time for a
-        call in progress, so a call may still be running during getResult() or the next
-        configure(); the device must keep its state consistent across such overlaps. An
-        exception is logged and ends partial results for the rest of the run.
+        Called one at a time on a non-GUI thread, only after every device task of the parent task
+        was started and never once the parent task begins stopping them, so never during
+        configure() or getResult(). An exception is logged and ends partial results for the rest
+        of the run.
         """
         return None
 
@@ -455,11 +454,10 @@ class TaskGui(Qt.QWidget):
     def handlePartialResult(self, result, params):
         """Display a partial result while the task runs. Default: no-op.
 
-        Called on the GUI thread with the newest partial result, at most a few tens of times per
-        second; taskStarted() for the run is called first. *result* is this device's
-        partialResult() (see DeviceTask.partialResult): only its settled part (see its
-        settlement()) may be read. A run may end without handleResult(), e.g. when it is stopped,
-        so reset per-run display state in taskStarted().
+        Called on the GUI thread with a partial result; taskStarted() for the run is called first.
+        *result* is this device's partialResult() (see DeviceTask.partialResult): only its settled
+        part (see its settlement()) may be read. A run may end without handleResult(), e.g. when
+        it is stopped, so reset per-run display state in taskStarted().
         """
         pass
 

@@ -134,7 +134,7 @@ class DaqChannelAccumulator:
         """Settle the output computable from input channel *raw* up to sample *nRead*.
 
         *raw* is the channel's full-length raw buffer for this run (ValueError otherwise). Called
-        on the DAQ reader thread with non-decreasing *nRead*.
+        with non-decreasing *nRead*.
         """
         self._checkLength(raw)
         j0 = self.nSettled

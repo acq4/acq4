@@ -883,8 +883,7 @@ class TaskRunner(Module):
         """Pass a partial frame's results to the device docks, then emit sigPartialFrame.
 
         *frame* is {'params', 'cmd', 'result'}, where result holds the running task's partial
-        results. Each dock gets the newest of them at most MAX_REPAINT_RATE times per second, and
-        less often when the docks' live displays take much GUI time. A dock whose
+        results. Each dock gets the newest of them, though not necessarily every one. A dock whose
         handlePartialResult() raises is logged and gets no more partials this run. Frames arriving
         after clearDocks() and before the next run starts (from a run stopped by loading another
         task) are dropped.
@@ -1038,7 +1037,7 @@ class Task:
 class TaskThread(Thread):
     sigPaused = Qt.Signal()
     sigNewFrame = Qt.Signal(object)
-    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result'}; emitted on the task's emitter thread
+    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result'}; emitted on a non-GUI thread
     sigExitFromError = Qt.Signal()
     # (params) emitted before each run's execute(), so it precedes the run's partial frames; a run
     # that then fails to configure or start is followed by an error instead of sigNewFrame
@@ -1228,7 +1227,7 @@ class TaskThread(Thread):
         prof.finish()
 
     def _emitPartialFrame(self, params, cmd, result):
-        """Partial-result handler; runs on the task's emitter thread."""
+        """Partial-result handler; runs on a non-GUI thread."""
         self.sigPartialFrame.emit({'params': params, 'cmd': cmd, 'result': result})
 
     def checkStop(self):

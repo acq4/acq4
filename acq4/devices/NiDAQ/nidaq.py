@@ -217,7 +217,7 @@ class Task(DeviceTask):
 
     def _chunkSize(self):
         """Return the chunked-read size for the requested partial-result interval, or None for whole-record reads."""
-        interval = self.parentTask().updateInterval()
+        interval = self.parentTask().updateInterval
         if interval is None:
             return None
         ds = binSize(self.cmd)
