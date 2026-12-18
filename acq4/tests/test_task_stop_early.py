@@ -1,58 +1,35 @@
 """Manager.Task.stopEarly(), with a stand-in manager and fake device tasks."""
 
+import time
+
 import pytest
 
 from acq4.Manager import Task
 from acq4.devices.Device import DeviceTask
+from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, emitterThreads, waitUntil
 
 EVENTS = []
 
 
-class _Locker:
-    def __init__(self, manager):
-        self.manager = manager
+class _CountingManager(FakeManager):
+    """FakeManager that counts device reservations held."""
 
-    def lock(self):
-        self.manager.locked += 1
+    class _Locker:
+        def __init__(self, manager):
+            self.manager = manager
 
-    def unlock(self):
-        self.manager.locked -= 1
+        def lock(self):
+            self.manager.locked += 1
 
+        def unlock(self):
+            self.manager.locked -= 1
 
-class _Halt:
-    def check(self):
-        pass
-
-
-class _FakeManager:
     def __init__(self, devices):
-        self.devices = {d.name(): d for d in devices}
-        self.globalHalt = _Halt()
+        FakeManager.__init__(self, devices)
         self.locked = 0
 
-    def getDevice(self, name):
-        return self.devices[name]
-
     def reserveDevices(self, devices, timeout=10.0, reserver=None):
-        return _Locker(self)
-
-    def _taskStarted(self, task):
-        pass
-
-    def _taskFinished(self, task):
-        pass
-
-
-class _Device:
-    def __init__(self, name, taskClass):
-        self._name = name
-        self.taskClass = taskClass
-
-    def name(self):
-        return self._name
-
-    def createTask(self, cmd, parentTask):
-        return self.taskClass(self, cmd, parentTask)
+        return self._Locker(self)
 
 
 class _RecordingTask(DeviceTask):
@@ -61,6 +38,7 @@ class _RecordingTask(DeviceTask):
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.done = cmd.get('done', False)
+        self.polls = 0
 
     def isDone(self):
         return self.done
@@ -72,6 +50,10 @@ class _RecordingTask(DeviceTask):
     def getResult(self):
         return self.dev.name()
 
+    def partialResult(self):
+        self.polls += 1
+        return Snapshot({'x': self.polls})
+
 
 class _TimingTask(_RecordingTask):
     """Stands in for NiDAQ.Task: owns acquisition timing and truncates in stopEarly()."""
@@ -82,7 +64,7 @@ class _TimingTask(_RecordingTask):
         self.error = cmd.get('error')
 
     def stopEarly(self):
-        EVENTS.append(('stopEarly', self.dev.name()))
+        EVENTS.append(('stopEarly', self.dev.name(), len(emitterThreads())))
         self.done = True
         if self.error is not None:
             raise self.error
@@ -100,12 +82,15 @@ class _PlainTask(DeviceTask):
 @pytest.fixture(autouse=True)
 def clearEvents():
     del EVENTS[:]
+    yield
+    waitUntil(lambda: emitterThreads() == [])
 
 
-def makeTask(devs, duration=10.0):
-    devices = [_Device(name, cls) for name, (cls, _) in devs.items()]
-    command = {'protocol': {'duration': duration}, **{name: cmd for name, (_, cmd) in devs.items()}}
-    dm = _FakeManager(devices)
+def makeTask(devs, **protocol):
+    devices = [FakeDevice(name, cls) for name, (cls, _) in devs.items()]
+    protocol = {'duration': 10.0, **protocol}
+    command = {'protocol': protocol, **{name: cmd for name, (_, cmd) in devs.items()}}
+    dm = _CountingManager(devices)
     return Task(dm, command), dm
 
 
@@ -114,7 +99,7 @@ def test_timing_tasks_stop_early_before_any_stop():
     task.execute(block=False)
     assert not task.isDone()
     assert task.stopEarly() is True
-    assert EVENTS[0] == ('stopEarly', 'DAQ')
+    assert EVENTS[0] == ('stopEarly', 'DAQ', 0)
     assert sorted(EVENTS[1:]) == [('stop', 'Clamp', False), ('stop', 'DAQ', False)]
     assert task.isDone()
     result = task.getResult()
@@ -125,6 +110,19 @@ def test_timing_tasks_stop_early_before_any_stop():
     assert dm.locked == 0
 
 
+def test_partial_results_end_before_devices_stop_early():
+    task, dm = makeTask({'DAQ': (_TimingTask, {})}, updateInterval=0.005)
+    calls = []
+    task.addPartialResultHandler(lambda result, changed: calls.append(result))
+    task.execute(block=False)
+    waitUntil(lambda: len(calls) >= 2)
+    assert task.stopEarly() is True
+    assert EVENTS[0] == ('stopEarly', 'DAQ', 0)  # the emitter thread had exited
+    n = len(calls)
+    time.sleep(0.03)
+    assert len(calls) == n
+
+
 def test_untruncated_timing_task_records_stopped_early_false():
     task, dm = makeTask({'DAQ': (_TimingTask, {'earlyInfo': None})})
     task.execute(block=False)
@@ -133,14 +131,20 @@ def test_untruncated_timing_task_records_stopped_early_false():
 
 
 @pytest.mark.parametrize('cls', [_UnsupportedTask, _PlainTask])
-def test_unsupported_device_raises_before_stopping_anything(cls):
-    task, dm = makeTask({'DAQ': (_TimingTask, {}), 'Camera': (cls, {})})
+@pytest.mark.parametrize('done', [False, True], ids=['running', 'finished'])
+def test_unsupported_device_raises_before_stopping_anything(cls, done):
+    task, dm = makeTask(
+        {'DAQ': (_TimingTask, {'done': done}), 'Camera': (cls, {})},
+        duration=0.0 if done else 10.0,
+        updateInterval=0.005,
+    )
     task.execute(block=False)
     with pytest.raises(RuntimeError, match=r"\['Camera'\] cannot truncate"):
         task.stopEarly()
     assert EVENTS == []
     assert not task.stopped and dm.locked == 1
-    task.stop(abort=True)
+    assert len(emitterThreads()) == 1  # partial results go on
+    task.abort()
     assert dm.locked == 0
 
 
@@ -152,14 +156,33 @@ def test_not_started_raises():
 
 def test_finished_task_is_stopped_normally():
     task, dm = makeTask(
-        {'DAQ': (_TimingTask, {'done': True}), 'Camera': (_UnsupportedTask, {'done': True})},
+        {'DAQ': (_TimingTask, {'done': True}), 'Clamp': (_RecordingTask, {'done': True})},
         duration=0.0,
     )
     task.execute(block=False)
     assert task.isDone()
     assert task.stopEarly() is False
-    assert ('stopEarly', 'DAQ') not in EVENTS
+    assert not any(e[0] == 'stopEarly' for e in EVENTS)
     assert task.getResult()['protocol']['stoppedEarly'] is False
+
+
+def test_stopped_task_is_left_as_it_is():
+    task, dm = makeTask({'DAQ': (_TimingTask, {})})
+    task.execute(block=False)
+    task.abort()
+    del EVENTS[:]
+    assert task.stopEarly() is False
+    assert EVENTS == [] and task.result is None
+
+
+def test_timed_out_task_raises_and_is_aborted():
+    task, dm = makeTask({'DAQ': (_TimingTask, {})}, timeout=0.001)
+    task.execute(block=False)
+    time.sleep(0.01)
+    with pytest.raises(RuntimeError, match="timed out"):
+        task.stopEarly()
+    assert EVENTS == [('stop', 'DAQ', True)]
+    assert task.result is None and dm.locked == 0
 
 
 def test_failing_stop_early_aborts_the_task():
@@ -174,10 +197,10 @@ def test_failing_stop_early_aborts_the_task():
 
 
 def test_stop_early_inside_a_partial_handler_raises():
-    task, dm = makeTask({'DAQ': (_TimingTask, {})})
+    task, dm = makeTask({'DAQ': (_TimingTask, {})}, updateInterval=0.005)
     errors = []
 
-    def handler(result):
+    def handler(result, changed):
         try:
             task.stopEarly()
         except RuntimeError as exc:
@@ -185,7 +208,7 @@ def test_stop_early_inside_a_partial_handler_raises():
 
     task.addPartialResultHandler(handler)
     task.execute(block=False)
-    task.emitPartialResults()
-    assert len(errors) == 1 and 'partial-result handler' in str(errors[0])
-    assert EVENTS == []
+    waitUntil(lambda: errors)
+    assert 'partial-result handler' in str(errors[0])
+    assert EVENTS == [] and not task.stopped
     assert task.stopEarly() is True

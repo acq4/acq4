@@ -1,79 +1,54 @@
-"""Types for results that a task delivers, partially settled, while it is still running."""
+"""Partial results of a running task: Settlement describes how much of a result is final."""
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
-
-from MetaArray import MetaArray
+from types import MappingProxyType
+from typing import Mapping, Optional
 
 
-@dataclass(frozen=True)
-class SettleSpec:
-    """Declared settling delay of one result component.
+class Settlement:
+    """How much of a task result is settled (final): settled values per component, and completeness.
 
-    delay: seconds behind the acquisition edge at which values become final; math.inf means
-        the component does not settle until the task ends.
-    reason: short human-readable cause, e.g. "10x mean downsampling".
+    Every partial result holds one as its ``settlement`` attribute (see
+    DeviceTask.partialResult); a final result may hold a complete one, but need not. Components
+    are channel names for DAQ devices, 'frames' for cameras. A Settlement never changes, so it may
+    be kept and read from any thread.
+
+    Parameters
+    ----------
+    counts : mapping of str to int, optional
+        {component: number of settled values}; copied. Default: nothing settled.
+    complete : bool
+        True only when the result is a task's final result; False for every partial result.
     """
 
-    delay: float
-    reason: str = ''
+    __slots__ = ('_counts', '_complete')
 
-    def __post_init__(self):
-        if not self.delay >= 0:
-            raise ValueError(f"SettleSpec delay must be >= 0 (got {self.delay!r})")
+    def __init__(self, counts: Optional[Mapping[str, int]] = None, complete: bool = False):
+        self._counts = MappingProxyType({c: int(n) for c, n in (counts or {}).items()})
+        self._complete = bool(complete)
 
     @property
-    def updates(self) -> bool:
-        """True if the component settles during the run (finite delay)."""
-        return math.isfinite(self.delay)
-
-
-class SettlementMixin:
-    """Per-component count of settled (final) values on a result object.
-
-    Components are channel names for DAQ devices, 'frames' for cameras. Producers call
-    _initSettlement() before use, then _setSettled() and _setComplete() from any one thread;
-    settlement() and isComplete() may be read from any thread.
-    """
-
-    def _initSettlement(self, components=()) -> None:
-        """Reset settlement: every component in *components* starts at 0, not complete."""
-        self._settled = {c: 0 for c in components}
-        self._complete = False
-
-    def settlement(self) -> dict[str, int]:
-        """Return a copy of {component: number of settled values}."""
-        return dict(self._settled)
+    def counts(self) -> Mapping[str, int]:
+        """Read-only {component: number of settled values}; unlisted components have none."""
+        return self._counts
 
     def isComplete(self) -> bool:
-        """True once the producer has marked every component final (_setComplete)."""
+        """Return whether this was made complete, which only a final result's Settlement is; False
+        for every partial result.
+        """
         return self._complete
 
-    def _setSettled(self, component: str, n: int) -> None:
-        """Set the settled count of *component* (added if new).
+    def __eq__(self, other):
+        """Return True if *other* is a Settlement with the same counts and completeness."""
+        if not isinstance(other, Settlement):
+            return NotImplemented
+        return self._complete == other._complete and self._counts == other._counts
 
-        Raises ValueError if *n* is negative or less than the current count.
-        """
-        n = int(n)
-        prev = self._settled.get(component, 0)
-        if n < prev:
-            raise ValueError(f"Settled count of {component!r} cannot decrease ({prev} -> {n})")
-        self._settled[component] = n
+    def __hash__(self):
+        """Return a hash consistent with __eq__."""
+        return hash((frozenset(self._counts.items()), self._complete))
 
-    def _setComplete(self) -> None:
-        """Mark every component final."""
-        self._complete = True
-
-
-class TaskResultArray(SettlementMixin, MetaArray):
-    """MetaArray returned by DAQ-backed device tasks; same object during and after the run.
-
-    Constructed exactly like MetaArray, with no settlement components. Slicing, copy() and
-    arithmetic return plain MetaArray.
-    """
-
-    def __init__(self, *args, **kwargs):
-        MetaArray.__init__(self, *args, **kwargs)
-        self._initSettlement()
+    def __repr__(self):
+        """Return e.g. ``Settlement({'primary': 250}, complete=False)``."""
+        return f"Settlement({dict(self._counts)!r}, complete={self._complete})"

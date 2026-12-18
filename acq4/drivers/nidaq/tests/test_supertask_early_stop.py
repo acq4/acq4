@@ -1,13 +1,11 @@
-"""SuperTask.stop(early=True), driven through the mock NI-DAQ driver."""
+"""SuperTask.stopEarly(), driven through the mock NI-DAQ driver."""
 
-import threading
 import time
 
 import numpy as np
-import pytest
 
 from acq4.drivers.nidaq.mock import MockNIDAQ
-from acq4.drivers.nidaq.tests.test_supertask_chunks import (
+from acq4.drivers.nidaq.tests.test_supertask_reads import (
     AI_CHANS,
     AI_KEY,
     AO_CHAN,
@@ -19,15 +17,15 @@ from acq4.drivers.nidaq.tests.test_supertask_chunks import (
     aoWave,
     diWave,
     makeSuperTask,
-    readerThreads,
-    waitUntil,
 )
+from acq4.tests.task_fakes import waitUntil
 from acq4.util import ptime
 
 NPTS = 60_000  # 0.6 s
 
 
 def assertTruncated(st, n):
+    """Check that every channel of *st*'s result is its mock data cut to *n* samples."""
     result = st.getResult()
     ai, di, ao = (result[k]["data"] for k in (AI_KEY, DI_KEY, AO_KEY))
     assert ai.shape == (2, n) and di.shape == (2, n) and ao.shape == (1, n)
@@ -43,35 +41,55 @@ def assertTruncated(st, n):
         assert st.startTime < info["stopTime"] <= ptime.time()
 
 
-@pytest.mark.parametrize("chunked", [True, False], ids=["chunked", "unchunked"])
-def test_early_stop_mid_run_keeps_acquired_samples(chunked):
+def test_early_stop_mid_run_keeps_acquired_samples_without_waiting():
     st = makeSuperTask(NPTS)
-    calls = []
-    if chunked:
-        st.setChunkHandler(1000, calls.append)
     st.start()
     time.sleep(0.2)
+    polled = st.readAvailable()
     t0 = time.time()
-    st.stop(early=True)
-    assert time.time() - t0 < 0.5
-    assert st.isDone() and readerThreads() == []
-    n = st.earlyStop["numPtsAcquired"]
-    assert 0.15 * RATE < n < 0.45 * RATE
-    if chunked:
-        assert calls and calls[-1] <= n
+    earlyStop = st.stopEarly()
+    assert time.time() - t0 < 0.05  # nothing waits for samples not yet acquired
+    assert earlyStop is st.earlyStop and st.isDone()
+    n = earlyStop["numPtsAcquired"]
+    assert polled <= n < 0.45 * RATE
+    st.stop()
     assertTruncated(st, n)
-    st.stop()  # later stops only stop again
+
+
+def test_outputs_stop_first_and_bound_the_samples_kept():
+    st = makeSuperTask(NPTS)
+    order = []
+    for key, task in st.tasks.items():
+        task.stop = lambda orig=task.stop, key=key: (order.append(key), orig())[1]
+    st.start()
+    time.sleep(0.1)
+    st.stopEarly()
+    assert order == [AO_KEY]  # inputs are read, not stopped, before stop()
+    # the output generated nothing after it was stopped, and nothing past the samples kept
+    generated = st.tasks[AO_KEY].GetWriteTotalSampPerChanGenerated()
+    time.sleep(0.02)
+    assert st.tasks[AO_KEY].GetWriteTotalSampPerChanGenerated() == generated
+    assert 0 < st.earlyStop["numPtsAcquired"] <= generated
+    st.stop()
+    assert order[1] == AO_KEY and set(order[2:]) == {AI_KEY, DI_KEY}
+
+
+def test_kept_samples_round_down_to_the_multiple():
+    st = makeSuperTask(NPTS)
+    st.start()
+    time.sleep(0.05)
+    n = st.stopEarly(multiple=7)["numPtsAcquired"]
+    assert n % 7 == 0
+    st.stop()
     assertTruncated(st, n)
 
 
 def test_early_stop_after_completion_is_a_normal_stop():
     st = makeSuperTask(5000)
-    st.setChunkHandler(1000, lambda n: None)
     st.start()
-    waitUntil(lambda: st.samplesAcquired() == 5000)
     waitUntil(st.isDone)
-    st.stop(early=True)
-    assert st.earlyStop is None
+    assert st.stopEarly() is None and st.earlyStop is None
+    st.stop()
     result = st.getResult()
     assert result[AI_KEY]["data"].shape == (2, 5000) and result[AO_KEY]["data"].shape == (1, 5000)
     assert "stoppedEarly" not in st.getResult(AI_CHANS[0])["info"]
@@ -81,52 +99,19 @@ def test_early_stop_while_awaiting_trigger_gives_empty_result():
     daq = MockNIDAQ()
     daq.startClock = lambda clock, duration: None  # clock never runs
     st = makeSuperTask(NPTS, daq)
-    st.setChunkHandler(1000, lambda n: None)
     st.start()
-    time.sleep(0.05)
-    st.stop(early=True)
-    assert st.earlyStop["numPtsAcquired"] == 0
+    assert st.stopEarly()["numPtsAcquired"] == 0
+    st.stop()
     result = st.getResult()
     assert result[AI_KEY]["data"].shape == (2, 0) and result[AO_KEY]["data"].shape == (1, 0)
-
-
-def test_unread_stop_mid_run_raises_on_get_result():
-    st = makeSuperTask(NPTS)
-    st.start()
-    time.sleep(0.05)
-    st.stop()
-    assert st.isDone()
-    with pytest.raises(RuntimeError, match="stopped before acquisition finished"):
-        st.getResult()
-
-
-def test_early_stop_from_another_thread_while_reader_runs():
-    st = makeSuperTask(NPTS)
-    started = threading.Event()
-    st.setChunkHandler(500, lambda n: started.set())
-    st.start()
-    assert started.wait(2.0)
-    errors = []
-
-    def stopper():
-        try:
-            st.stop(early=True)
-        except Exception as exc:
-            errors.append(exc)
-
-    t = threading.Thread(target=stopper)
-    t.start()
-    t.join(2.0)
-    assert not t.is_alive() and errors == []
-    assertTruncated(st, st.earlyStop["numPtsAcquired"])
 
 
 def test_rerun_after_early_stop_is_full_length():
     st = makeSuperTask(5000)
     st.start()
-    st.stop(early=True)
-    first = st.getResult()[AI_KEY]["data"]
-    assert st.earlyStop is not None and first.shape[1] < 5000
+    st.stopEarly()
+    st.stop()
+    assert st.earlyStop is not None and st.getResult()[AI_KEY]["data"].shape[1] < 5000
     st.start()
     assert st.earlyStop is None
     waitUntil(st.isDone)

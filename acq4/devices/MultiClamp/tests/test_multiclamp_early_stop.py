@@ -4,16 +4,20 @@ import numpy as np
 import pytest
 
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    FakeManager,
     PartialRecorder,
     WaveDAQ,
-    assertSameResult,
     checkTruncatedPartials,
+    downsampled,
     runTaskStoppedEarly,
-    withoutEarlyStopInfo,
 )
-from acq4.devices.MultiClamp.tests.legacy_multiclamp_result import legacyGetResult
-from acq4.devices.MultiClamp.tests.test_multiclamp_result import AI0, AI1, FakeMultiClamp, wave
+from acq4.devices.MultiClamp.tests.test_multiclamp_result import (
+    AI0,
+    AI1,
+    STATES,
+    FakeMultiClamp,
+    wave,
+)
+from acq4.tests.task_fakes import FakeManager, emitterThreads, waitUntil
 
 RATE = 50_000.0
 NPTS = 50_000  # 1 s; the tests stop it early
@@ -36,7 +40,8 @@ def rig():
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: wave(0.0), AI1: wave(2.0)})
     clamp = _HoldingRecorderClamp(dm)
-    return dm, clamp
+    yield dm, clamp
+    waitUntil(lambda: emitterThreads() == [])
 
 
 def command(mode, daqCmd=None, **clampCmd):
@@ -60,6 +65,7 @@ CASES = {
 def test_stop_early_truncates_clamp_result(rig, name):
     dm, clamp = rig
     case = dict(CASES[name])
+    mode = case['mode']
     ds = case.get('daqCmd', {}).get('downsample', 1)
     rec = PartialRecorder('Clamp1')
     task, truncated, result = runTaskStoppedEarly(dm, command(**case), rec)
@@ -73,16 +79,22 @@ def test_stop_early_truncates_clamp_result(rig, name):
     assert n % ds == 0 and 0 < n < NPTS
     m = n // ds
     assert final.shape == (len(cols), m) and len(final.xvals('Time')) == m
-    top = final._info[-1]
-    assert (
-        top['stoppedEarly'] is True
-        and top['numPtsAcquired'] == n
-        and top['numPtsRequested'] == NPTS
-    )
-    for ch in cols:
-        assert top['DAQ'][ch]['numPts'] == top['DAQ'][ch]['validSamples'] == m
-    assert top['ClampState'] is mcTask.state
+    state = STATES[mode]
+    expected = {
+        'primary': downsampled('ai', wave(0.0)(NPTS, RATE), ds) * state['primaryScaleFactor'],
+        'secondary': downsampled('ai', wave(2.0)(NPTS, RATE), ds) * state['secondaryScaleFactor'],
+    }
+    if 'command' in case:
+        expected['command'] = (
+            downsampled('ao', case['command'] / state['extCmdScale'], ds) * state['extCmdScale']
+        )
+    for i, ch in enumerate(cols):
+        np.testing.assert_allclose(final.asarray()[i], expected[ch][:m], rtol=1e-12)
+        daq = final._info[-1]['DAQ'][ch]
+        assert daq['numPts'] == daq['validSamples'] == m
+        assert daq['stoppedEarly'] is True
+        assert (daq['numPtsRequested'], daq['numPtsAcquired']) == (NPTS, n)
+    assert final._info[-1]['ClampState'] is mcTask.state
     assert clamp.holdingResets >= 1
 
     checkTruncatedPartials(rec, final, NPTS // ds, outputs=('command',))
-    assertSameResult(withoutEarlyStopInfo(final), legacyGetResult(mcTask), buffered=cols)

@@ -6,7 +6,7 @@ import threading
 import traceback
 from contextlib import contextmanager
 from types import FrameType
-from typing import Optional, TYPE_CHECKING
+from typing import Optional
 
 import acq4
 from acq4.Interfaces import InterfaceMixin
@@ -14,9 +14,6 @@ from acq4.logging_config import get_logger
 from acq4.util import Qt
 from acq4.util.Mutex import Mutex
 from acq4.util.optional_weakref import Weakref
-
-if TYPE_CHECKING:
-    from acq4.util.partial_results import SettleSpec
 
 
 class Device(InterfaceMixin, Qt.QObject):  # QObject calls super, which is disastrous if not last in the MRO
@@ -205,6 +202,9 @@ class DeviceTask(object):
         4. Controller calls getStartOrder() on all DeviceTasks to determine start order.
         5. Controller calls start() on each DeviceTask in an order that satisfies the dependencies
            declared by getStartOrder().
+           While the task runs, if its protocol has an updateInterval, the controller may call
+           partialResult() on each DeviceTask, on another thread, possibly while isDone() runs
+           (see partialResult()).
         6. If requested, controller calls abort() (which calls stop()) on each DeviceTask.
         7. Controller periodically calls isDone() on each DeviceTask until all return True.
         8. Controller calls stop() on each DeviceTask.
@@ -333,19 +333,33 @@ class DeviceTask(object):
         return None
 
     def partialResult(self):
-        """Return the object getResult() will return, while the task is running.
+        """Return the settled part of this task's result so far, or None (the default) if there is none.
 
-        Called on a DAQ reader thread, without the parent task's taskLock. Returns None
-        (the default) if this device has no partial results.
+        Once it has returned a result, it returns one at every later call of the run.
+
+        Called one at a time on a non-GUI thread, only after every device task of the parent task
+        was started and never once the parent task begins stopping them, so never during
+        configure() or getResult(). It may run at the same time as isDone(), which the thread
+        watching the task calls, so state shared with isDone() must be safe to use from both
+        threads. It is called whenever the parent task polls for partial
+        results (every updateInterval), whether or not this device acquired anything, so its cost
+        in sample data must be no more than handling the samples settled since the previous call;
+        copying a list of per-item references, such as a camera's frames, is fine. An exception
+        is logged and ends partial results for the rest of the run (see
+        Manager.Task.addPartialResultHandler).
+
+        Returns
+        -------
+        object or None
+            An object shaped like getResult()'s, plus a ``settlement`` attribute (an
+            acq4.util.partial_results.Settlement) saying how much of it is settled. The returned
+            object itself must carry it: slices, views and copies of it (e.g. a MetaArray's) do
+            not. Its settled values never change and may be read from any thread at any time, and
+            callers may keep it; values past them are undefined. Callers must not change it; its
+            array data should be read-only views. It may share memory with later partial results
+            and with the final result.
         """
         return None
-
-    def settleSpecs(self) -> dict[str, SettleSpec]:
-        """Return {component: SettleSpec} for this task's partial-result components.
-
-        Valid after configure(). Component '' means the device as a whole. Default {}.
-        """
-        return {}
 
     def storeResult(self, dirHandle):
         """
@@ -466,9 +480,16 @@ class TaskGui(Qt.QWidget):
     def handlePartialResult(self, result, params):
         """Display a partial result while the task runs. Default: no-op.
 
-        Called on the GUI thread for every partial update. *result* is the live object that
-        handleResult() will later receive; only its settled part (see its settlement()) may be
-        read. Docks that are expensive to redraw should coalesce repaints.
+        Called on the GUI thread; taskStarted() for the run is called first. A run may end without
+        handleResult(), e.g. when it is stopped, so reset per-run display state in taskStarted().
+
+        Parameters
+        ----------
+        result : object
+            This device's partialResult() (see DeviceTask.partialResult): only its settled part
+            (see its ``settlement``) may be read.
+        params : dict
+            The run's sequence parameters, as passed to handleResult().
         """
         pass
 

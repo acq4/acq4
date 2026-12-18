@@ -11,7 +11,7 @@ from acq4.devices.Stage import Stage
 from acq4.util import Qt, ptime
 from acq4.util.HelpfulException import HelpfulException
 from acq4.util.target import Target
-from acq4.util.task import FutureButton, run_in_gui_thread
+from acq4.util.task import FutureButton, asynch_with_qt_signals, run_in_gui_thread, set_state, synch
 from coorx import AffineTransform
 
 
@@ -126,7 +126,7 @@ class ManipulatorAxesCalibrationWindow(Qt.QWidget):
         self.btnPanelLayout.addWidget(self.removePointBtn)
 
         # Stoppable button: click to start automated collection, click again to
-        # interrupt it. Progress is shown on the button via the task's state.
+        # stop it. Progress is shown on the button via the task's state.
         self.autoCollectBtn = FutureButton(self._startAutoCollect, "auto collect", stoppable=True)
         self.btnPanelLayout.addWidget(self.autoCollectBtn)
 
@@ -135,7 +135,6 @@ class ManipulatorAxesCalibrationWindow(Qt.QWidget):
 
         self.addPointBtn.toggled.connect(self.addPointToggled)
         self.removePointBtn.clicked.connect(self.removePointClicked)
-        self.autoCollectBtn.sigFinished.connect(self._autoCollectFinished)
         self.saveBtn.clicked.connect(self.saveClicked)
 
         # TODO eventually: more controls
@@ -176,13 +175,15 @@ class ManipulatorAxesCalibrationWindow(Qt.QWidget):
         stagePos = self.dev.getPosition()
 
         self._addCollectedPoint(stagePos, parentPos, globalPos)
+        self._pointsChanged()
         self.addPointBtn.setChecked(False)
 
     def _addCollectedPoint(self, stagePos, parentPos, globalPos):
         """Record a calibration point and show it in the tree and camera module.
 
         Shared by manual point collection (a camera-module click) and automated
-        collection, so both paths display points the same way.
+        collection, so both paths display points the same way. Callers follow up
+        with _pointsChanged once they have added all their points.
         """
         self.calibration["points"].append((stagePos, parentPos))
         item = self._addCalibrationPoint(stagePos, parentPos)
@@ -194,6 +195,7 @@ class ManipulatorAxesCalibrationWindow(Qt.QWidget):
         target.setFocusDepth(globalPos[2])
         item.target = target
 
+    def _pointsChanged(self):
         self.recalculate()
         self.saveBtn.setText("*save calibration*")
 
@@ -221,54 +223,48 @@ class ManipulatorAxesCalibrationWindow(Qt.QWidget):
             sel.target.scene().removeItem(sel.target)
         items = [self.pointTree.topLevelItem(i) for i in range(self.pointTree.topLevelItemCount())]
         self.calibration["points"] = [(item.stagePos, item.parentPos) for item in items]
-        self.recalculate()
+        self._pointsChanged()
         self.enableRemoveBtnIfPossible()
-        self.saveBtn.setText("*save calibration*")
 
     def saveClicked(self):
         self.saveCalibrationToDevice()
 
     def _startAutoCollect(self):
-        """Produce the calibration task for the FutureButton.
+        """Check that automated collection can run, then start it (the FutureButton's task producer).
 
-        Raises HelpfulException (surfaced by FutureButton) if no suitable pipette
-        is available; otherwise returns a running GuiTask that streams collected
-        points back via the on_point callback.
+        Raises HelpfulException (surfaced by FutureButton) before anything moves if it cannot.
         """
-        from acq4.devices.Pipette.calibration import calibrate_manipulator_axes
-
         pipette = _find_pipette_for_manipulator(self.dev)
         if pipette is None:
             raise HelpfulException(
                 f"No Pipette device found with {self.dev.name()} as its parent manipulator."
             )
-        if pipette.config.get('yaw') == 'auto':
-            Qt.QMessageBox.critical(
-                self,
-                "Auto Collect Failed",
-                f"{pipette.name()} has yaw='auto', which depends on the axis calibration being "
-                f"collected. Configure an explicit yaw angle first.",
+        if not np.all(np.isfinite(pipette.globalDirection())):
+            raise HelpfulException(
+                f"{pipette.name()}'s direction cannot be derived from the current axis calibration "
+                f"of {self.dev.name()}. Configure an explicit yaw and pitch, or collect a rough "
+                f"calibration by hand first."
             )
-            return
-        self.autoCollectBtn.setEnabled(False)
-        self.autoCollectBtn.setText("collecting...")
-        future = calibrate_manipulator_axes(pipette)
-        # QtFriendlyTask's sigFinished is already marshalled to the GUI thread, so we can
-        # apply the result directly without an extra run_in_gui_thread hop.
-        future.sigFinished.connect(self._autoCollectFinished)
+        self.getCameraModule()  # collected points are drawn there
+        return self._autoCollect(pipette)
 
-    def _onAutoCollectPoint(self, device_pos, parent_pos, global_pos):
-        # Called from the calibration worker thread for each collected point;
-        # marshal the GUI update onto the GUI thread.
-        run_in_gui_thread(
-            self._addCollectedPoint, list(device_pos), list(parent_pos), list(global_pos)
-        )
+    @asynch_with_qt_signals
+    def _autoCollect(self, pipette):
+        from acq4.devices.Pipette.calibration import calibrate_manipulator_axes
 
-    def _autoCollectFinished(self, task):
-        # Points were already added incrementally via _onAutoCollectPoint; just
-        # make sure the fit reflects everything collected.
-        self.recalculate()
-        self.saveBtn.setText("*save calibration*")
+        points = synch(calibrate_manipulator_axes)(pipette)
+        run_in_gui_thread(self._addCollectedPoints, points)
+        # The fitted transform replaced the one the pipette's tip offset was measured under, so
+        # the pipette now predicts its tip in the wrong place. The camera is still centred on
+        # the real tip.
+        set_state("re-finding tip")
+        pipette.iterativelyFindTip(10)
+        pipette.saveCalibration()
+
+    def _addCollectedPoints(self, points):
+        for stagePos, parentPos, globalPos in points:
+            self._addCollectedPoint(stagePos, parentPos, globalPos)
+        self._pointsChanged()
 
     def loadCalibrationFromDevice(self):
         self.calibration = self.dev.readConfigFile("calibration")
@@ -321,7 +317,9 @@ class ManipulatorAxesCalibrationWindow(Qt.QWidget):
             for j in range(self.dev.nAxes):
                 line = scipy.stats.linregress(axStagePos[j], axParentPos[j][:, i])
                 transform[i, j] = line.slope
-        scale = self.dev.getAxisScale()
+        # The fit gives each axis's direction; its length comes from the configured scale,
+        # whose sign only describes the uncalibrated direction.
+        scale = np.abs(self.dev.getAxisScale())
         transform = transform / np.linalg.norm(transform, axis=0) * scale
 
         # find optimal offset

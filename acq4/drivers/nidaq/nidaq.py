@@ -4,7 +4,7 @@ from inspect import signature
 import PyDAQmx
 import numpy as np
 
-from .base import DAQReadTimeout
+from .base import DAQReadTimeout, checkReadIntoBuffer
 
 DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE = -200284
 
@@ -285,6 +285,11 @@ class Task:
         return self.IsTaskDone()
 
     def read(self, samples=None, timeout=10.0, dtype=None):
+        """Read *samples* per channel (default: the task's whole record) from the first sample; return (buf, nRead).
+
+        *buf* is a new (nChans, samples) array of *dtype* (default by task type). Blocks up to
+        *timeout* seconds.
+        """
         # reqSamps = samples
         # if samples is None:
         #    samples = self.GetSampQuantSampPerChan()
@@ -322,15 +327,26 @@ class Task:
     def readInto(self, out, offset, timeout):
         """Read ``out.shape[0]`` samples per channel, starting at absolute sample *offset*, into *out*.
 
-        *out* is a C-contiguous, writeable (samples, nChans) array whose dtype selects the read
-        function; samples are grouped by scan. Blocks up to *timeout* seconds.
-        Raises DAQReadTimeout if the samples have not been acquired by then.
+        Blocks up to *timeout* seconds.
+
+        Parameters
+        ----------
+        out : ndarray
+            A C-contiguous, writeable (samples, nChans) array whose dtype selects the read
+            function; samples are grouped by scan.
+        offset : int
+            The record's sample index of out[0].
+        timeout : float
+            Seconds to wait for the samples.
+
+        Raises
+        ------
+        DAQReadTimeout
+            If the samples have not been acquired within *timeout*.
+        ValueError
+            If *out* has the wrong shape or layout.
         """
-        if out.ndim != 2 or not out.flags.c_contiguous or not out.flags.writeable:
-            raise ValueError("readInto() needs a writeable, C-contiguous (samples, nChans) array")
-        numChans = self.GetTaskNumChans()
-        if out.shape[1] != numChans:
-            raise ValueError(f"readInto() array has {out.shape[1]} columns; task has {numChans} channels")
+        checkReadIntoBuffer(out, self.GetTaskNumChans())
         fName = self._readFunctionName(self.taskType(), out.dtype)
 
         self.SetReadRelativeTo(PyDAQmx.Val_FirstSample)
@@ -343,12 +359,6 @@ class Task:
                     f"samples {offset}-{offset + out.shape[0]} not acquired within {timeout} s"
                 ) from exc
             raise
-
-    def samplesAcquired(self):
-        """Return samples per channel acquired (input task) or generated (output task) so far."""
-        if self.isInputTask():
-            return self.GetReadTotalSampPerChanAcquired()
-        return self.GetWriteTotalSampPerChanGenerated()
 
     @staticmethod
     def _readFunctionName(tt, dtype):

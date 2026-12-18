@@ -2,7 +2,12 @@ import numpy as np
 import time
 
 from . import SuperTask
-from .base import DAQReadTimeout
+from .base import DAQReadTimeout, checkReadIntoBuffer
+
+# s; input samples become readable this long after they are acquired, like a device's transfer
+# latency. It is the margin that mockFuncs depending on events (e.g. camera frames) rely on: an
+# event logged later than READ_LATENCY after its time can be missed by the read covering it.
+READ_LATENCY = 0.02
 
 
 class MockNIDAQ:
@@ -168,25 +173,16 @@ class MockNIDAQ:
         start, dur, halted = self.clocks[clock]
         return halted is not None or time.time() >= start + dur
 
-    def clockElapsed(self, clock):
-        """Return seconds *clock* has run (up to its halt), or None if it has not started."""
-        if clock not in self.clocks:
-            return None
-        start, dur, halted = self.clocks[clock]
-        end = time.time() if halted is None else halted
-        return min(end - start, dur)
-
 
 class Task:
     def __init__(self, nd):
         self.nd = nd
-        self.chans = []
+        self.chans = []  # one channel per Create*Chan call
         self.chOpts = []
         self.clock = None
         self.nativeClock = None
         self.data = None
         self.mode = None
-        self._record = None  # (nChans, nPts) input record for the current run
 
     # def __getattr__(self, attr):
     #     return lambda *args: self
@@ -241,69 +237,79 @@ class Task:
 
         return len(data)
 
-    def read(self):
-        return (self._fullRecord().copy(), self.nPts)
+    def GetReadTotalSampPerChanAcquired(self):
+        """Mock DAQmxGetReadTotalSampPerChanAcquired: the number of samples per channel readable now."""
+        return self._readableAt(time.time())
+
+    def GetWriteTotalSampPerChanGenerated(self):
+        """Mock DAQmxGetWriteTotalSampPerChanGenerated: the samples per channel generated so far."""
+        return self._samplesBy(time.time())
 
     def readInto(self, out, offset, timeout):
-        """Copy samples [offset, offset + len(out)) of this run's record into *out* (samples, nChans).
+        """Fill *out* (samples, nChans) with samples [offset, offset + len(out)) of this run's record.
 
-        Blocks until the mock clock has produced those samples. Raises DAQReadTimeout after
-        *timeout* seconds if they would not exist by then, or if the clock never started.
+        Blocks until the mock clock has produced those samples, plus READ_LATENCY. Each channel's
+        values come from its ``mockFunc(nPts, rate, start, stop, clockStart)``, which returns
+        samples [start, stop) of the nPts-sample record whose sample 0 was acquired at time
+        *clockStart*; channels without one read 0. A mockFunc is asked for each sample once, when
+        it is readable, so it may depend on events up to then (e.g. a pulse per camera frame).
+
+        Raises
+        ------
+        DAQReadTimeout
+            After *timeout* seconds, if the samples would not be readable by then (e.g. the clock
+            never started).
+        ValueError
+            If *out* is not a valid buffer for this task, or the samples are outside the record.
         """
-        n = out.shape[0]
-        if offset < 0 or offset + n > self.nPts:
-            raise ValueError(f"samples {offset}-{offset + n} are outside the {self.nPts}-sample record")
+        checkReadIntoBuffer(out, self.GetTaskNumChans())
+        stop = offset + out.shape[0]
+        if offset < 0 or stop > self.nPts:
+            raise ValueError(f"samples {offset}-{stop} are outside the {self.nPts}-sample record")
+        clockStart = self._waitUntilReadable(stop, timeout)
+        for i, opts in enumerate(self.chOpts):
+            out[:, i] = opts['mockFunc'](self.nPts, self.rate, offset, stop, clockStart) if 'mockFunc' in opts else 0
+
+    def _readableAt(self, t):
+        """Return the number of samples per channel readable at time *t*: those acquired by t - READ_LATENCY."""
+        return self._samplesBy(t - READ_LATENCY)
+
+    def _samplesBy(self, t):
+        """Return the number of samples per channel the clock produced by time *t* (none after it was halted)."""
         clock = self.nd.clocks.get(self._clockName())
         if clock is None:
-            wait = np.inf
-        else:
-            if clock[2] is not None and offset + n > self.samplesAcquired():
-                raise RuntimeError(
-                    f"samples {offset}-{offset + n} were not acquired before the task was stopped"
-                )
-            wait = clock[0] + (offset + n) / self.rate - time.time()
-        if wait > timeout:
-            time.sleep(timeout)
-            raise DAQReadTimeout(f"samples {offset}-{offset + n} not acquired within {timeout} s")
-        if wait > 0:
-            time.sleep(wait)
-        out[...] = self._fullRecord()[:, offset:offset + n].T
-
-    def _fullRecord(self):
-        """Return this run's (nChans, nPts) input record, generating it from each channel's mockFunc once."""
-        if self._record is None:
-            dtype = np.uint32 if 'd' in self.mode else np.float64
-            data = np.empty((len(self.chans), self.nPts), dtype=dtype)
-            for i in range(len(self.chOpts)):
-                if 'mockFunc' in self.chOpts[i]:
-                    data[i] = self.chOpts[i]['mockFunc'](self.nPts, self.rate)
-                else:
-                    data[i] = 0
-            self._record = data
-        return self._record
-
-    def samplesAcquired(self):
-        """Return samples per channel acquired (input) or generated (output), by the mock clock."""
-        elapsed = self.nd.clockElapsed(self._clockName())
-        if elapsed is None:
             return 0
-        return int(min(max(np.floor(elapsed * self.rate + 1e-9), 0), self.nPts))
+        start, dur, halted = clock
+        if halted is not None:
+            t = min(t, halted)
+        return int(min(self.nPts, max(0.0, (t - start) * self.rate)))
+
+    def _waitUntilReadable(self, nSamples, timeout):
+        """Sleep until the first *nSamples* are readable; return the clock's start time.
+
+        Raises DAQReadTimeout after *timeout* seconds if they are not readable by then.
+        """
+        deadline = time.time() + timeout
+        while self._readableAt(time.time()) < nSamples:
+            if time.time() >= deadline:
+                raise DAQReadTimeout(f"samples 0-{nSamples} not acquired within {timeout} s")
+            time.sleep(1e-3)
+        return self.nd.clocks[self._clockName()][0]
 
     def _clockName(self):
+        """Return the name of the clock this task runs on: its configured clock, else its native one."""
         return self.nativeClock if self.clock is None else self.clock
 
     def start(self):
-        self._record = None
         # only start clock if it matches the native clock for this channel
         if self.clock is None or self.clock == self.nativeClock:
             dur = self.nPts / self.rate
             self.nd.startClock(self.nativeClock, dur)
 
     def stop(self):
-        if self.clock is None:
+        # halts only the clock start() started; another task's clock keeps running
+        if self.clock is None or self.clock == self.nativeClock:
             self.nd.stopClock(self.nativeClock)
-        else:
-            self.nd.stopClock(self.clock)
 
     def isDone(self):
         if self.clock is None:

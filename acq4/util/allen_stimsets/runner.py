@@ -61,7 +61,9 @@ class _SetOutcome:
 
 
 class _PartialCopier:
-    """Partial-result handler: queues newly settled primary samples as (start, SI array). DAQ reader thread."""
+    """Partial-result handler: queues newly settled primary samples as (start, SI array). Runs on
+    the task's partial-result emitter thread.
+    """
 
     def __init__(self, devName: str, out: queue.Queue):
         self.devName = devName
@@ -69,11 +71,11 @@ class _PartialCopier:
         self.copied = 0
         self.row = None
 
-    def __call__(self, payload):
-        res = payload.get(self.devName)
-        if res is None:
+    def __call__(self, payload, changed):
+        if self.devName not in changed:
             return
-        n = res.settlement().get('primary', 0)
+        res = payload[self.devName]
+        n = res.settlement.counts.get('primary', 0)
         if n <= self.copied:
             return
         if self.row is None:
@@ -638,12 +640,6 @@ class StimsetRunner:
         info['numValid'] = nAcq
         info['stoppedByUser'] = stoppedByUser
         info['notebook'] = _plain(record.values)
-        info['partialResultErrors'] = list(task.partialResultErrors)
-        if task.partialResultErrors:
-            # midSweep then only saw the complete sweep: no early stop or ZeroCommand happened
-            logger.warning(
-                f"{name} sweep {sweepNo}: partial results failed: {task.partialResultErrors}"
-            )
         self.notebook.save()
         if sweepDir is not None:
             sweepDir.setInfo(info)

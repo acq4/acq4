@@ -9,13 +9,9 @@ import numpy as np
 import pytest
 
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    FakeManager,
-    WaveDAQ,
-    readerThreads,
-    waitUntil,
-)
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ
 from acq4.devices.MultiClamp.multiclamp import MultiClampTask
+from acq4.tests.task_fakes import FakeManager, emitterThreads, waitUntil
 from acq4.util import ptime
 from acq4.util.allen_stimsets import stimset as stimsetModule
 from acq4.util.allen_stimsets.amplifier import AmplifierControl, AmplifierScope, commandLimit
@@ -321,7 +317,7 @@ def rig(tmp_path):
     storage = DataManager.getDirHandle(str(tmp_path / 'cell'), create=True)
     notebook = Notebook(tmp_path / 'cell' / 'notebook.json')
     yield dm, clamp, storage, notebook
-    waitUntil(lambda: readerThreads() == [])
+    waitUntil(lambda: emitterThreads() == [])
 
 
 @pytest.fixture(autouse=True)

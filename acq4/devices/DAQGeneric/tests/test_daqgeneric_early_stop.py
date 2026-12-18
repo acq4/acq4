@@ -10,35 +10,31 @@ from MetaArray import MetaArray
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
-    EARLY_STOP_KEYS,
-    FakeManager,
     PartialRecorder,
     WaveDAQ,
-    assertSameResult,
     checkTruncatedPartials,
-    readerThreads,
     runTask,
     runTaskStoppedEarly,
-    waitUntil,
-    withoutEarlyStopInfo,
 )
-from acq4.devices.DAQGeneric.tests.legacy_daqgeneric_result import legacyGetResult
-from acq4.devices.DAQGeneric.tests.legacy_subclass_results import legacyMockClampGetResult
 from acq4.devices.DAQGeneric.tests.test_daqgeneric_result import (
-    AO,
-    CHANNELS,
-    aiWave,
-    diWave,
     AI0,
     AI1,
+    AO,
+    CHANNELS,
     DI,
+    aiWave,
+    diWave,
+    expectedRow,
+    genCommand,
 )
 from acq4.devices.DAQGeneric.tests.test_daqgeneric_subclass_results import FakeMockClamp
+from acq4.tests.task_fakes import FakeManager, emitterThreads, waitUntil
 
 RATE = 100_000.0
 NPTS = 99_000  # 0.99 s, divisible by every downsampling factor used; the tests stop it early
 INTERVAL = 0.02
 ALL = ('In0', 'In1', 'Dig', 'Out', 'DOut')
+EARLY_STOP_KEYS = ('stoppedEarly', 'numPtsRequested', 'numPtsAcquired', 'stopTime')
 
 
 @pytest.fixture
@@ -46,19 +42,8 @@ def rig():
     dm = FakeManager()
     WaveDAQ(dm, waves={AI0: aiWave(0.0), AI1: aiWave(1.0), DI: diWave})
     gen = DAQGeneric(dm, {'channels': {k: dict(v) for k, v in CHANNELS.items()}}, 'Gen')
-    return dm, gen
-
-
-def genCommand(channels=ALL):
-    cmd = {}
-    for ch in channels:
-        if CHANNELS[ch]['type'] in ('ai', 'di'):
-            cmd[ch] = {'record': True}
-        elif CHANNELS[ch]['type'] == 'ao':
-            cmd[ch] = {'command': np.linspace(-1.0, 1.0, NPTS), 'holding': 0.1}
-        else:
-            cmd[ch] = {'command': ((np.arange(NPTS) // 100) % 2).astype(float)}
-    return cmd
+    yield dm, gen
+    waitUntil(lambda: emitterThreads() == [])
 
 
 def taskCommand(daqCmd=None, interval=INTERVAL, channels=ALL, **protocol):
@@ -68,8 +53,25 @@ def taskCommand(daqCmd=None, interval=INTERVAL, channels=ALL, **protocol):
     return {
         'protocol': protocol,
         'DAQ': {'rate': RATE, 'numPts': NPTS, **(daqCmd or {})},
-        'Gen': genCommand(channels),
+        'Gen': genCommand(channels, NPTS),
     }
+
+
+def assertTruncatedGen(final, n, ds, channels=ALL):
+    """Assert *final* is Gen's result for *channels*, cut to the first *n* (before downsampling by
+    *ds*) samples.
+    """
+    m = n // ds
+    assert final.shape == (len(channels), m) and len(final.xvals('Time')) == m
+    np.testing.assert_allclose(
+        final.xvals('Time'), np.arange(m) * ds / RATE, rtol=1e-12, atol=1e-15
+    )
+    for i, ch in enumerate(channels):
+        np.testing.assert_allclose(final.asarray()[i], expectedRow(ch, ds, NPTS)[:m], rtol=1e-12)
+        daq = final._info[-1]['DAQ'][ch]
+        assert daq['numPts'] == daq['validSamples'] == m
+        assert daq['stoppedEarly'] is True
+        assert (daq['numPtsRequested'], daq['numPtsAcquired']) == (NPTS, n)
 
 
 @pytest.mark.parametrize(
@@ -82,33 +84,19 @@ def test_stop_early_truncates_every_channel_consistently(rig, daqCmd):
     task, truncated, result = runTaskStoppedEarly(dm, taskCommand(daqCmd), rec)
     assert truncated is True
     assert time.time() - t0 < 0.7 * NPTS / RATE
-    genTask = task.tasks['Gen']
     final = result['Gen']
     ds = daqCmd.get('downsample', 1)
 
     prot = result['protocol']
     assert prot['stoppedEarly'] is True
     n = prot['numPtsAcquired']['DAQ']
-    assert 0 < n < NPTS
+    assert 0 < n < NPTS and n % ds == 0
     assert prot['startTime'] < prot['stopTime'] == task.stopTime
     assert task.runTime() < NPTS / RATE
+    assert final._info[-1]['DAQ']['In0']['stopTime'] <= prot['stopTime']
 
-    assert n % ds == 0
-    m = n // ds
-    assert final.shape == (5, m)
-    assert len(final.xvals('Time')) == m
-    top = final._info[-1]
-    assert top['stoppedEarly'] is True
-    assert (top['numPtsRequested'], top['numPtsAcquired']) == (NPTS, n)
-    assert top['stopTime'] <= prot['stopTime']
-    for ch in ALL:
-        daq = top['DAQ'][ch]
-        assert daq['numPts'] == daq['validSamples'] == m
-        assert daq['stoppedEarly'] is True and daq['numPtsAcquired'] == n
-
-    checkTruncatedPartials(rec, final, NPTS // ds if ds > 1 else NPTS, outputs=('Out', 'DOut'))
-    assert genTask.getResult() is final and genTask.partialResult() is final
-    assertSameResult(withoutEarlyStopInfo(final), legacyGetResult(genTask), buffered=list(ALL))
+    assertTruncatedGen(final, n, ds)
+    checkTruncatedPartials(rec, final, NPTS // ds, outputs=('Out', 'DOut'))
 
 
 def test_outputs_return_to_holding(rig, monkeypatch):
@@ -138,13 +126,11 @@ def test_no_partial_results(rig):
     task.execute(block=False)
     time.sleep(0.1)
     assert task.stopEarly() is True
-    final = task.getResult()['Gen']
-    n = task.getResult()['protocol']['numPtsAcquired']['DAQ']
-    assert final.shape == (5, n) and 0 < n < NPTS
-    assert final.settlement() == dict.fromkeys(ALL, n)
-    assertSameResult(
-        withoutEarlyStopInfo(final), legacyGetResult(task.tasks['Gen']), buffered=list(ALL)
-    )
+    result = task.getResult()
+    n = result['protocol']['numPtsAcquired']['DAQ']
+    assert 0 < n < NPTS
+    assertTruncatedGen(result['Gen'], n, 1)
+    assert result['Gen'].settlement.counts == dict.fromkeys(ALL, n)
 
 
 def test_stored_data_is_truncated(rig, tmp_path):
@@ -161,7 +147,7 @@ def test_stored_data_is_truncated(rig, tmp_path):
     np.testing.assert_array_equal(stored.asarray(), final.asarray())
     assert stored.shape[1] == final.shape[1] < NPTS // 3
     for k in EARLY_STOP_KEYS:
-        assert stored._info[-1][k] == final._info[-1][k]
+        assert stored._info[-1]['DAQ']['In0'][k] == final._info[-1]['DAQ']['In0'][k]
     info = dh.info()
     assert info['stoppedEarly'] is True
     assert info['numPtsAcquired'] == result['protocol']['numPtsAcquired']
@@ -174,9 +160,7 @@ def test_stop_early_after_completion_is_a_normal_stop(rig):
     command['protocol']['duration'] = 0.05  # finished (by duration and DAQ) once the DAQ is done
     command['DAQ']['numPts'] = 5000
     command['Gen'] = {'In0': {'record': True}, 'Out': {'command': np.zeros(5000), 'holding': 0.1}}
-    rec = PartialRecorder('Gen')
     task = ManagerTask(dm, command)
-    task.addPartialResultHandler(rec)
     task.execute(block=False)
     waitUntil(task.isDone)
     assert task.stopEarly() is False
@@ -185,11 +169,11 @@ def test_stop_early_after_completion_is_a_normal_stop(rig):
     assert result['protocol']['stoppedEarly'] is False
     assert 'numPtsAcquired' not in result['protocol']
     assert final.shape == (2, 5000)
-    assert not any(k in final._info[-1] for k in EARLY_STOP_KEYS)
-    assert task.stopEarly() is False  # already stopped: as stop()
+    assert not any(k in final._info[-1]['DAQ']['In0'] for k in EARLY_STOP_KEYS)
+    assert task.stopEarly() is False  # already stopped: left as it is
 
 
-def test_stop_early_unblocks_a_blocking_execute(rig, qtbot):
+def test_stop_early_unblocks_a_blocking_execute(rig):
     dm, gen = rig
     rec = PartialRecorder('Gen')
     task = ManagerTask(dm, taskCommand(channels=('In0',)))
@@ -210,27 +194,6 @@ def test_stop_early_unblocks_a_blocking_execute(rig, qtbot):
     assert task.getResult()['Gen'].shape[1] < NPTS
 
 
-def test_stop_early_from_a_partial_result_handler_raises(rig):
-    dm, gen = rig
-    errors = []
-    task = ManagerTask(dm, taskCommand(channels=('In0',)))
-
-    def handler(result):
-        if not errors:
-            try:
-                task.stopEarly()
-            except RuntimeError as exc:
-                errors.append(exc)
-
-    task.addPartialResultHandler(handler)
-    task.execute(block=False)
-    waitUntil(lambda: errors)
-    assert 'partial-result handler' in str(errors[0])
-    assert not task.isDone()  # nothing was stopped
-    assert task.stopEarly() is True
-    assert task.getResult()['Gen'].shape[1] < NPTS
-
-
 class _ExtraDataTask(DAQGenericTask):
     """A DAQGenericTask subclass that does not opt in to early stop."""
 
@@ -240,7 +203,7 @@ class _ExtraDataGeneric(DAQGeneric):
         return _ExtraDataTask(self, cmd, parentTask)
 
 
-def test_unsupported_device_raises_before_stopping_anything(rig):
+def test_unsupported_subclass_raises_before_stopping_anything(rig):
     dm, gen = rig
     _ExtraDataGeneric(dm, {'channels': {'In1': dict(CHANNELS['In1'])}}, 'Extra')
     command = taskCommand(channels=('In0',))
@@ -252,19 +215,19 @@ def test_unsupported_device_raises_before_stopping_anything(rig):
     with pytest.raises(RuntimeError, match=r"\['Extra'\] cannot truncate"):
         task.stopEarly()
     assert not task.isDone() and not task.stopped
-    task.stop(abort=True)
-    waitUntil(lambda: readerThreads() == [])
+    task.abort()
 
 
 def test_mock_clamp_stop_early():
     dm = FakeManager()
     WaveDAQ(dm)
-    clamp = FakeMockClamp(dm)
+    FakeMockClamp(dm)
     rec = PartialRecorder('Clamp1')
+    cmd = -0.05 + 0.01 * ((np.arange(NPTS) // 2000) % 2)
     command = {
         'protocol': {'duration': NPTS / RATE, 'updateInterval': INTERVAL},
         'DAQ': {'rate': RATE, 'numPts': NPTS},
-        'Clamp1': {'mode': 'VC', 'command': -0.05 + 0.01 * ((np.arange(NPTS) // 2000) % 2)},
+        'Clamp1': {'mode': 'VC', 'command': cmd},
     }
     task, truncated, result = runTaskStoppedEarly(dm, command, rec)
     assert truncated is True
@@ -272,14 +235,12 @@ def test_mock_clamp_stop_early():
     final = result['Clamp1']
     n = result['protocol']['numPtsAcquired']['DAQ']
     assert final.shape == (2, n)
+    np.testing.assert_allclose(final.asarray()[0], (cmd * 50.0 * 50.0)[:n], rtol=1e-12)
+    primary = (1e-1 * (cmd * 50.0) + 2e-2 * np.sin(np.arange(NPTS) / 50.0)) * 1e-9
+    np.testing.assert_allclose(final.asarray()[1], primary[:n], rtol=1e-12)
     assert final._info[-1]['ClampState'] is clampTask.ampState
-    assert final._info[-1]['stoppedEarly'] is True
+    assert final._info[-1]['DAQ']['primary']['stoppedEarly'] is True
     checkTruncatedPartials(rec, final, NPTS, outputs=('command',))
-    assertSameResult(
-        withoutEarlyStopInfo(final),
-        legacyMockClampGetResult(clampTask),
-        buffered=['command', 'primary'],
-    )
 
 
 def test_full_run_after_early_stop(rig):

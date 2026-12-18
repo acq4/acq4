@@ -1,58 +1,52 @@
-"""Rate-limited repainting that keeps only the newest pending request."""
+"""A rate-limited trigger for repaints: many requests, at most maxRate calls per second."""
 
 import math
 import time
 
-from acq4.logging_config import get_logger
 from acq4.util import Qt
 
-logger = get_logger(__name__)
+MAX_REPAINT_RATE = 20.0  # default RepaintThrottle maxRate: calls per second
 
 
 class RepaintThrottle(Qt.QObject):
-    """Calls fn(*args) with the newest submitted args, at most maxRate times per second.
+    """Calls fn() after request(), at most maxRate times per second. GUI thread only.
 
-    GUI thread only. A submission after an idle period paints on the next event-loop pass;
-    submissions arriving sooner are merged into one paint at the end of the interval.
-    An exception from fn is logged once until the next cancel().
+    A request at least 1/maxRate s after the previous call is passed on at the next event-loop
+    pass; requests arriving sooner are merged into one call when that interval ends. Callers keep
+    their own record of what is pending. It limits how often fn is called, not how long fn takes.
+    Errors raised by fn propagate to Qt's event loop.
+
+    Parameters
+    ----------
+    fn : callable
+        Called with no arguments.
+    maxRate : float
+        The most calls of *fn* per second.
+    parent : QObject or None
+        The QObject parent.
     """
 
-    def __init__(self, fn, maxRate=20.0, parent=None):
+    def __init__(self, fn, maxRate=MAX_REPAINT_RATE, parent=None):
         Qt.QObject.__init__(self, parent)
         self._fn = fn
         self._minInterval = 1.0 / maxRate
-        self._pending = None
-        self._lastPaint = -math.inf
-        self._failureLogged = False
+        self._lastCall = -math.inf  # time.perf_counter() at the start of the last call of fn
         self._timer = Qt.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.Qt.PreciseTimer)
-        self._timer.timeout.connect(self._paint)
+        self._timer.timeout.connect(self._callFn)
 
-    def submit(self, *args):
-        """Replace any pending repaint with fn(*args) and schedule it."""
-        self._pending = args
+    def request(self):
+        """Schedule a call of fn, unless one is already scheduled."""
         if not self._timer.isActive():
-            wait = max(0.0, self._lastPaint + self._minInterval - time.perf_counter())
+            wait = max(0.0, self._lastCall + self._minInterval - time.perf_counter())
             self._timer.start(int(math.ceil(wait * 1000)))
 
     def cancel(self):
-        """Drop the pending repaint, if any, and re-arm failure logging."""
-        self._pending = None
+        """Drop the scheduled call, if any."""
         self._timer.stop()
-        self._failureLogged = False
 
-    def isPending(self):
-        return self._pending is not None
-
-    def _paint(self):
-        args, self._pending = self._pending, None
-        if args is None:
-            return
-        self._lastPaint = time.perf_counter()
-        try:
-            self._fn(*args)
-        except Exception:
-            if not self._failureLogged:
-                self._failureLogged = True
-                logger.exception(f"Error in repaint {self._fn!r}")
+    def _callFn(self):
+        """Call fn; the timer fires only after a request."""
+        self._lastCall = time.perf_counter()
+        self._fn()

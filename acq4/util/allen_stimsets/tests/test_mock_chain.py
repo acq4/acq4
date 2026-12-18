@@ -23,7 +23,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, readerThreads, waitUntil
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ
+from acq4.tests.task_fakes import emitterThreads, waitUntil
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
 from acq4.util.allen_stimsets.stimset import loadProductionStimsets
 
@@ -127,7 +128,7 @@ def mockRig(cellDir: Path, speed: float = SPEED):
         try:
             yield dm, clamp, storage
         finally:
-            waitUntil(lambda: readerThreads() == [], timeout=30)
+            waitUntil(lambda: emitterThreads() == [], timeout=30)
 
 
 def ampState(clamp) -> dict:

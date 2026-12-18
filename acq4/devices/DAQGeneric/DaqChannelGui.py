@@ -9,6 +9,7 @@ from pyqtgraph import SpinBox, WidgetGroup, mkPen
 
 from acq4.util import Qt
 from acq4.util.SequenceRunner import runSequence
+from acq4.util.run_curve import RunCurve
 
 AOChannelTemplate = Qt.importTemplate('.AOChannelTemplate')
 DOChannelTemplate = Qt.importTemplate('.DOChannelTemplate')
@@ -215,7 +216,12 @@ class OutputChannelGui(DaqChannelGui):
     def handleResult(self, result, params):
         pass
 
-    def handlePartialResult(self, result, nSettled, params):
+    def showLiveData(self, time, data, nSettled, params):
+        """Do nothing: output channels show no data while a task runs (see InputChannelGui.showLiveData)."""
+        pass
+
+    def discardLiveData(self):
+        """Do nothing: output channels show no data while a task runs."""
         pass
 
     def updateWaves(self):
@@ -330,14 +336,15 @@ class InputChannelGui(DaqChannelGui):
         self.ui.setupUi(self)
         self.postUiInit()
         self.clearBeforeNextPlot = False
-        self.liveCurve = None  # the running task's partial data; replaced by the final plot
+        self.runCurve = RunCurve(self.plot)
 
     def taskSequenceStarted(self):
         self.clearBeforeNextPlot = True
 
     def clearPlots(self):
+        """Clear the plot, including the running task's curve."""
         DaqChannelGui.clearPlots(self)
-        self.liveCurve = None
+        self.runCurve.discard()
 
     def listSequence(self):
         return []
@@ -346,35 +353,28 @@ class InputChannelGui(DaqChannelGui):
         state = self.stateGroup.state()
         return {'record': state['recordCheck'], 'recordInit': state['recordInitCheck']}
 
-    def handlePartialResult(self, result, nSettled, params):
-        """Show the first *nSettled* samples of *result*, this channel's live column, as the live curve."""
+    def showLiveData(self, time, data, nSettled, params):
+        """Show the first *nSettled* samples of *data*, this channel's data sampled at *time*, on
+        the running task's curve."""
         if not self.stateGroup.state()['displayCheck']:
             return
+        self._clearIfSequenceStarted()
+        self.runCurve.showSettled(time, data, nSettled, params)
+
+    def _clearIfSequenceStarted(self):
+        """Clear the plot before the first trace of a new sequence."""
         if self.clearBeforeNextPlot:
             self.clearPlots()
             self.clearBeforeNextPlot = False
-        if self.liveCurve is None:
-            self.liveCurve = self.plot.plot(pen=mkPen(200, 200, 200), params=params)
-            self.liveCurve.setDownsampling(auto=True, method='peak')
-            self.liveCurve.setClipToView(True)
-        x = result.xvals('Time')
-        y = result.view(numpy.ndarray)
-        self.liveCurve.setData(x[:nSettled], y[:nSettled])
 
-    def removeLiveCurve(self):
-        if self.liveCurve is not None:
-            self.plot.removeItem(self.liveCurve)
-            self.liveCurve = None
+    def discardLiveData(self):
+        """Remove the running task's curve, which got no final result."""
+        self.runCurve.discard()
 
     def handleResult(self, result, params):
-        self.removeLiveCurve()
+        """Plot this channel's final *result* (a MetaArray with a Time axis) in place of its running curve, if display is enabled."""
         if self.stateGroup.state()['displayCheck']:
-            if self.clearBeforeNextPlot:
-                self.clearPlots()
-                self.clearBeforeNextPlot = False
-
-            plot = self.plot.plot(
-                y=result.view(numpy.ndarray),
-                x=result.xvals('Time'),
-                pen=mkPen(200, 200, 200),
-                params=params)
+            self._clearIfSequenceStarted()
+            self.runCurve.showFinal(result.xvals('Time'), result.view(numpy.ndarray), params)
+        else:
+            self.runCurve.discard()

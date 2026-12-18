@@ -378,6 +378,18 @@ class DirHandle(FileHandle):
         nextVal = max(used) + 1 if used else 0
         return f'{fileName}_{nextVal:03d}{ext}'
 
+    def _fileIdentity(self, fileName, info) -> dict:
+        """A copy of `info` with this file's `__uuid__` and its typed ancestors'
+        ids filled in. A file already in the index keeps the uuid it has, so
+        rewriting or re-indexing a file does not change its identity."""
+        info = dict(info)
+        if os.path.isdir(os.path.join(self.name(), fileName)):
+            return info
+        info.setdefault('__uuid__', self.dotIndex.info(fileName).get('__uuid__') or uuid.uuid4().hex)
+        for key, dirId in self._ancestorIds().items():
+            info.setdefault(key, dirId)
+        return info
+
     def _ancestorIds(self):
         """Return {'<dirType>_id': uuid} for this directory and each managed ancestor that has both a dirType and a
         uuid. The nearest directory wins when a dirType repeats."""
@@ -564,9 +576,7 @@ class DirHandle(FileHandle):
             ## Write meta-info
             if '__timestamp__' not in info:
                 info['__timestamp__'] = t
-            for key, dirId in self._ancestorIds().items():
-                info.setdefault(key, dirId)
-            self._setFileInfo(fh.shortName(), info)
+            self._setFileInfo(fh.shortName(), self._fileIdentity(fh.shortName(), info))
             self.emitChanged('children', fh.shortName())
             return fh
 
@@ -607,9 +617,7 @@ class DirHandle(FileHandle):
                 info['__object_type__'] = fileType
             if '__timestamp__' not in info:
                 info['__timestamp__'] = t
-            for key, dirId in self._ancestorIds().items():
-                info.setdefault(key, dirId)
-            self._setFileInfo(fh.shortName(), info)
+            self._setFileInfo(fh.shortName(), self._fileIdentity(fh.shortName(), info))
             self.emitChanged('children', fh.shortName())
             return fh
 
@@ -625,7 +633,8 @@ class DirHandle(FileHandle):
             if protect and self.dotIndex.contains(fileName):
                 raise Exception("File %s is already indexed." % fileName)
 
-            self._setFileInfo(self[fileName].shortName(), info)
+            name = self[fileName].shortName()
+            self._setFileInfo(name, self._fileIdentity(name, info))
             self.emitChanged('meta', fileName)
 
     def forget(self, fileName):

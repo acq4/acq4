@@ -3,16 +3,78 @@ import logging
 import time
 
 import numpy as np
-from MetaArray import MetaArray, axis
 
-from acq4.devices.DAQGeneric.resultAccumulator import ResultAccumulator, ResultColumn
+from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.PatchClamp import PatchClamp
+from acq4.logging_config import get_logger
 from pyqtgraph import multiprocess
 from .taskGUI import MultiClampTaskGui
+from .commander import startCommanders
 from ..DAQGeneric.DAQGeneric import savedStimulus
 from ..Device import DeviceTask
 from ...util import ptime
 from ...util.Mutex import Mutex
+
+logger = get_logger(__name__)
+
+# serial -> reason, for the 700B amplifiers whose Commander could not be started; None until tried
+_commanderFailures = None
+
+
+def serialFromChannelId(channelId):
+    """Return the ``sn`` field of a MultiClamp channelID string, or None if it has none (700A)."""
+    for field in str(channelId).split(','):
+        key, _, value = field.partition(':')
+        if key.strip() == 'sn' and value.strip():
+            return value.strip()
+    return None
+
+
+def commanderRequests(deviceConfigs):
+    """Return ``({serial: title}, commanderPath)`` for the MultiClamp 700B devices in
+    *deviceConfigs* (device name -> device config).
+
+    Each title lists, in config order, the names of the devices that use the amplifier;
+    commanderPath is the first one configured, or None.
+    """
+    names = {}
+    exePath = None
+    for name, conf in deviceConfigs.items():
+        if conf.get('driver') != 'MultiClamp':
+            continue
+        conf = conf.get('config', conf)
+        serial = serialFromChannelId(conf.get('channelID', ''))
+        if serial is None:
+            continue
+        names.setdefault(serial, []).append(name)
+        if exePath is None:
+            exePath = conf.get('commanderPath')
+    return {serial: ", ".join(devNames) for serial, devNames in names.items()}, exePath
+
+
+def commanderFailure(dm, name, config, listRunning):
+    """Return why the amplifier of MultiClamp device *name* has no running Commander, or None.
+
+    The first call starts Commander for every configured 700B amplifier that is not running yet.
+    This must happen before the driver instance is created because it enumerates amplifiers only
+    once, and is done only once per session so that a missing amplifier does not delay every device.
+    """
+    global _commanderFailures
+    if _commanderFailures is None:
+        devices = {
+            devName: devConf for devName, devConf in dm.config.get('devices', {}).items()
+            if not (dm.disableAllDevs or devName in dm.disableDevs)
+        }
+        # this device may not come from the top-level 'devices' section
+        devices[name] = dict(config, driver='MultiClamp')
+        titles, exePath = commanderRequests(devices)
+        try:
+            _commanderFailures = startCommanders(titles, listRunning, exePath)
+        except Exception as exc:
+            # record the failure so that later devices neither retry nor launch duplicate Commanders
+            logger.exception("Could not start MultiClamp Commander")
+            _commanderFailures = dict.fromkeys(titles, f"Could not start MultiClamp Commander: {exc}")
+    return _commanderFailures.get(serialFromChannelId(config['channelID']))
 
 
 class MultiClamp(PatchClamp):
@@ -47,7 +109,11 @@ class MultiClamp(PatchClamp):
     * **icHolding** (float, optional): Default current clamp holding current (A, default: 0.0)
     
     * **dllPath** (str, optional): Path to AxMultiClampMsg.dll (usually auto-detected)
-    
+
+    * **commanderPath** (str, optional): Path to MC700B.exe, used to start Commander for a 700B
+      amplifier that is not already running. Standard install locations are searched if omitted.
+      If several MultiClamp devices set it, the first one is used for all amplifiers.
+
     * **pythonExecutable** (str, optional): Path to 32-bit python executable for 64-bit systems
     
     * **enableParameterCache** (bool, optional): Enable parameter caching for performance (default: False)
@@ -170,6 +236,10 @@ class MultiClamp(PatchClamp):
         dllPath = self.config.get('dllPath', None)
         if dllPath is not None:
             mcmod.getAxlib(dllPath)
+
+        failure = commanderFailure(dm, name, self.config, mcmod.listRunningSerials)
+        if failure is not None:
+            raise RuntimeError(failure)
 
         # Create driver instance
         mc = mcmod.MultiClamp.instance()
@@ -444,10 +514,6 @@ class MultiClamp(PatchClamp):
         return self.config[f'{channel}Channel']['device']
 
 
-def _scaled(scale, data):
-    return data * scale
-
-
 class MultiClampTask(DeviceTask):
     supportsEarlyStop = True  # see Manager.Task.stopEarly()
     recordParams = [
@@ -482,7 +548,7 @@ class MultiClampTask(DeviceTask):
 
         self.usedChannels = None
         self.daqTasks = {}
-        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo, dev.logger)
+        self._resultAcc = None  # the task's ResultAccumulator, once _accumulator() built it
 
         ## Sanity checks and default values for command:
         
@@ -496,11 +562,10 @@ class MultiClampTask(DeviceTask):
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
-        return ([], [self.dev.getDAQName("primary")])
+        return ([], list(dict.fromkeys(self.dev.getDAQName(ch) for ch in self.getUsedChannels())))
 
     def configure(self):
         """Sets the state of a remote multiclamp to prepare for a program run."""
-        self._resultAcc.reset()
         #from debug import Profiler
         #prof = Profiler()
         ## Set state of clamp
@@ -581,7 +646,6 @@ class MultiClampTask(DeviceTask):
             if chConf['device'] == daqTask.devName():
                 if ch == 'command':
                     daqTask.addChannel(chConf['channel'], chConf['type'])
-                    self._resultAcc.track(daqTask, chConf['channel'])
                     scale = self.state['extCmdScale']
                     #scale = self.dev.config['cmdScale'][self.cmd['mode']]
                     if scale == 0.:
@@ -591,7 +655,6 @@ class MultiClampTask(DeviceTask):
                 else:
                     mode = chConf.get('mode', None)
                     daqTask.addChannel(chConf['channel'], chConf['type'], mode)
-                    self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask
         
     def start(self):
@@ -603,19 +666,28 @@ class MultiClampTask(DeviceTask):
         return True
         
     def getResult(self):
-        """Return the recorded channels as a TaskResultArray.
+        """Return the recorded channels as a MetaArray.
 
-        Returns the object partialResult() returned, completed; repeated calls return it again.
+        Each call returns a new MetaArray over the run's result buffer, with a complete
+        ``settlement`` (see ResultAccumulator.getResult).
         """
-        return self._resultAcc.getResult()
+        return self._accumulator().getResult(self._resultInfo)
 
     def partialResult(self):
-        return self._resultAcc.partialResult()
+        """Return the recorded channels settled so far as a read-only MetaArray with a ``settlement``."""
+        return self._accumulator().partialResult()
 
-    def settleSpecs(self):
-        return self._resultAcc.settleSpecs()
+    def _accumulator(self):
+        """Return the task's ResultAccumulator, building it at the first result call.
 
-    def _resultColumns(self, final):
+        Not built in configure(), which runs before the DAQ tasks are configured (see
+        getConfigOrder).
+        """
+        if self._resultAcc is None:
+            self._resultAcc = ResultAccumulator(self._resultColumns())
+        return self._resultAcc
+
+    def _resultColumns(self):
         """Return a ResultColumn per used channel, in result order."""
         columns = []
         for ch in self.getUsedChannels():
@@ -633,34 +705,25 @@ class MultiClampTask(DeviceTask):
                 units=units,
                 daqTask=self.daqTasks[ch],
                 channel=chConf['channel'],
-                mapping=functools.partial(_scaled, scale),
+                mapping=functools.partial(np.multiply, scale),
             ))
         return columns
 
-    def _resultInfo(self, result):
-        """Return the result's MetaArray info, given ResultAccumulator's per-channel *result* dict."""
-        daqState = {ch: result[ch]['info'] for ch in result}
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*."""
+        daqState = dict(infos)
         ## record command holding value
         if 'command' not in daqState:
             daqState['command'] = {}
         daqState['command']['holding'] = self.holdingVal
 
-        ## time values come from the last channel
-        last = result[list(result.keys())[-1]]['info']
-        nPts = last['numPts']
-        rate = last['rate']
-        timeVals = np.linspace(0, float(nPts-1) / float(rate), nPts)
-        cols = [(ch, result[ch]['units']) for ch in result]
-
-        info = [axis(name='Channel', cols=cols), axis(name='Time', units='s', values=timeVals)] + [{'ClampState': self.state, 'DAQ': daqState}]
-
+        info = {'ClampState': self.state, 'DAQ': daqState}
         taskInfo = self.cmd.copy()
         taskInfo.pop('command', None)
         if 'stimulus' in taskInfo:
             taskInfo['stimulus'] = savedStimulus(taskInfo['stimulus'])
-        info[-1]['Protocol'] = taskInfo
-        info[-1]['startTime'] = result[list(result.keys())[0]]['info']['startTime']
-
+        info['Protocol'] = taskInfo
+        info['startTime'] = next(iter(infos.values()))['startTime']
         return info
     
     def stop(self, abort=False):
