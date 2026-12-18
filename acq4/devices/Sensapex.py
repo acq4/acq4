@@ -94,7 +94,26 @@ class Sensapex(Stage):
 
     devices = {}
 
+    @staticmethod
+    def rejectRemovedConfig(config: dict):
+        """Raise if *config* sets options that are no longer honored."""
+        if config.get("xPitch", 0):
+            raise ValueError(
+                "Sensapex option 'xPitch' is no longer applied to the axis transform; remove it and "
+                "calibrate the manipulator instead"
+            )
+
+    @staticmethod
+    def requireDriverSupport(dev):
+        """Raise if the installed sensapex-py device object lacks calls this device depends on."""
+        missing = [name for name in ("set_limits",) if not hasattr(dev, name)]
+        if missing:
+            raise RuntimeError(
+                f"The installed sensapex-py does not provide {missing}; install a newer sensapex-py"
+            )
+
     def __init__(self, man, config: dict, name):
+        self.rejectRemovedConfig(config)
         self.devid = config.get("deviceId")
         config.setdefault("isManipulator", self.devid < 20)
         config.setdefault("scale", (1e-6, 1e-6, 1e-6))
@@ -118,6 +137,7 @@ class Sensapex(Stage):
         ump.set_fail_threshold(config.get("failThreshold", 1e-6) * 1e6)  # convert from m to um
         # create handle to this manipulator
         self.dev = ump.get_device(self.devid, n_axes=config.get("nAxes", None), is_stage=not config["isManipulator"])
+        self.requireDriverSupport(self.dev)
         self._quitRequested = False
         self._maxAttempts = config.get("maxAttempts", 10)
         self._lastMove: Optional[SensapexMoveFuture] = None

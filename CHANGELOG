@@ -1,6 +1,11 @@
 acq4-0.10 (unreleased)
 
     API / behavior changes:
+        All previously saved pipette and stage calibrations must be redone. Coordinate frames, stage axis
+            transforms, and the pipette local-frame handedness changed, so old calibrations place tips incorrectly.
+        Configs using options that are no longer honored now fail at startup instead of being silently ignored:
+            Pipette 'idleHeight'/'idleDistance' (use 'parkHeight'/'parkRadius'), WaterSensor 'method'/'recordDuration'
+            (its 'threshold' is now a voltage in volts), and a non-zero Sensapex 'xPitch'.
         Disabled HDF5 compression by default--lzf is not readable by most HDF5 libraries, and gzip is too slow. 
             (see the 'defaultCompression' config option).
         Tasks now have a default timeout to prevent endless tasks locking up the system. For tasks that

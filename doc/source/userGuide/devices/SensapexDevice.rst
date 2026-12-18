@@ -22,7 +22,6 @@ Required configuration options:
 Optional configuration:
 
 * **scale** (tuple): (x, y, z) scale factors in meters/step (default: (1e-6, 1e-6, 1e-6))
-* **xPitch** (float): Angle of X-axis in degrees relative to horizontal (default: 0)
 * **maxError** (float): Maximum movement error tolerance in meters (default: 1e-6)
 * **linearMovementRule** (str): Force movement type ("linear", "nonlinear", or None)
 * **address** (str): Network address for TCP connection
@@ -38,7 +37,6 @@ Example configuration::
         driver: 'Sensapex'
         deviceId: 1
         scale: [1e-6, 1e-6, 1e-6]
-        xPitch: 0
         maxError: 1e-6
         slowSpeed: 5e-6
         fastSpeed: 50e-6
