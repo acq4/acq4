@@ -21,7 +21,8 @@ from acq4.util.Mutex import Mutex
 from acq4.util.Mutex import RecursiveMutex
 from acq4.util.Thread import Thread
 from acq4.util.imaging.frame import Frame
-from acq4.util.partial_results import SettlementMixin
+from acq4.devices.daq_result import channelRow
+from acq4.util.partial_results import Settlement
 from acq4.util.task import ManualQtFriendlyTask, asynch, sleep, Event
 from coorx import TTransform, SRT3DTransform
 from pyqtgraph import Vector
@@ -859,9 +860,9 @@ class _ExposureEdges:
 
     def onsets(self, daqResult):
         """Return the sample indices of the rising edges in *daqResult*'s settled exposure samples."""
-        n = daqResult.settlement()["exposure"]
+        n = daqResult.settlement.counts["exposure"]
         if n > self._scanned:
-            found = self._scan(daqResult.row("exposure"), self._scanned, n)
+            found = self._scan(channelRow(daqResult, "exposure"), self._scanned, n)
             if len(found) > 0:
                 self._onsets = np.concatenate([self._onsets, found])
             self._scanned = n
@@ -881,15 +882,15 @@ class _ExposureEdges:
         return onsets
 
 
-class CameraTaskResult(SettlementMixin):
+class CameraTaskResult:
     """Frames and DAQ recordings of a camera task.
 
     A partial result (complete=False) holds only the frames settled so far (those whose times are
-    final). settlement() is the DAQ result's settlement plus 'frames', the number of frames.
+    final). Its ``settlement`` attribute is a Settlement: the DAQ result's settled counts plus
+    'frames', the number of frames, complete only for the task's final result.
     *onsets*: the sample indices of the rising edges in *daqResult*'s settled exposure samples
     when frame k has the time of edge k, or None when frames have camera timestamps.
-    info() carries 'validFrames', public metadata: the number of valid frames in this result,
-    i.e. every frame it holds. isComplete() is True only for the task's final result.
+    info() carries 'validFrames': the number of frames this result holds.
     """
 
     def __init__(
@@ -907,9 +908,9 @@ class CameraTaskResult(SettlementMixin):
         self._arr = None
         self._frameTimes = None
         self._frameTimesPrecise = False
-        settled = {} if daqResult is None else daqResult.settlement()
-        settled["frames"] = len(frames)
-        self._initSettlement(settled, complete)
+        counts = {} if daqResult is None else dict(daqResult.settlement.counts)
+        counts["frames"] = len(frames)
+        self.settlement = Settlement(counts, complete)
 
     def frames(self):
         """Return a list of Frame instances collected during the task"""

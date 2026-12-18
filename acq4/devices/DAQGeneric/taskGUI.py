@@ -2,6 +2,7 @@ import weakref
 
 from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui, InputChannelGui
 from acq4.devices.Device import TaskGui
+from acq4.devices.daq_result import channelRow
 from acq4.util import Qt
 from pyqtgraph import PlotWidget
 from pyqtgraph.WidgetGroup import WidgetGroup
@@ -135,11 +136,11 @@ class DAQGenericTaskGui(TaskGui):
         return p
         
     def handlePartialResult(self, result, params):
-        settled = result.settlement()
+        settled = result.settlement.counts
         time = result.xvals('Time')
         for ch in result.listColumns('Channel'):
             if ch in self.channels:
-                self.channels[ch].showLiveData(time, result.row(ch), settled.get(ch, 0), params)
+                self.channels[ch].showLiveData(time, channelRow(result, ch), settled.get(ch, 0), params)
 
     def handleResult(self, result, params):
         for ch, chGui in self.channels.items():

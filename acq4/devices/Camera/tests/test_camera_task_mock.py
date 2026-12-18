@@ -50,7 +50,7 @@ def test_no_update_interval_gives_the_expected_result(rig, triggerMode):
     task, result = runTask(dm, cameraCommand(triggerMode=triggerMode))
     final = result['Camera']
     assert isinstance(final, CameraTaskResult)
-    assert final.isComplete() and final.settlement() == {'exposure': NPTS, 'frames': len(final.frames())}
+    assert final.settlement.isComplete() and final.settlement.counts == {'exposure': NPTS, 'frames': len(final.frames())}
     assert len(final.frames()) > 0
     assert final.daqResult().hasColumn('Channel', 'exposure')
     _checkResult(
@@ -86,7 +86,7 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
 
     def handler(payload, changed):
         res = payload['Camera']
-        snaps.append((res, res.settlement()['frames'], res.frames(), res.isComplete()))
+        snaps.append((res, res.settlement.counts['frames'], res.frames(), res.settlement.isComplete()))
 
     task, result = runTask(dm, cameraCommand(interval=0.05, triggerMode=triggerMode), handler)
     final = result['Camera']
@@ -99,7 +99,7 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
         assert all(a is b for a, b in zip(frames, finalFrames))
         prev = settled
     assert 0 < prev <= len(finalFrames)
-    assert final.isComplete() and final.settlement() == {'exposure': NPTS, 'frames': len(finalFrames)}
+    assert final.settlement.isComplete() and final.settlement.counts == {'exposure': NPTS, 'frames': len(finalFrames)}
     _checkResult(
         final, finalFrames, final.daqResult(), *expectedTimes(final, triggerMode), ORDERS[1]
     )
@@ -115,7 +115,7 @@ def test_camera_only_task_gets_partials_on_the_timer(rig):
     settled, threads = [], []
 
     def handler(payload, changed):
-        settled.append(payload['Camera'].settlement()['frames'])
+        settled.append(payload['Camera'].settlement.counts['frames'])
         threads.append(threading.current_thread().name)
 
     command = {'protocol': {'duration': NPTS / RATE, 'updateInterval': 0.05}, 'Camera': {'record': True, 'params': {}}}
@@ -177,7 +177,7 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
 
     monkeypatch.setattr(MockCameraTask, 'partialResult', observedPartialResult)
     _, chunked = runTask(dm, cameraCommand(interval=0.05, triggerMode='TriggerStart'), lambda payload, changed: None)
-    settled = [res.settlement()['frames'] for _, _, res in observed]
+    settled = [res.settlement.counts['frames'] for _, _, res in observed]
     plain, chunked = plain['Camera'], chunked['Camera']
 
     np.testing.assert_array_equal(exposureTrace(chunked), exposureTrace(plain))
@@ -196,7 +196,7 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
     assert settled == sorted(settled)
     assert any(n > 0 for n in settled)
     for (before, after, res), n in zip(observed, settled):
-        pulses = len(onEdges(exposureTrace(res)[: res.settlement()['exposure']]))
+        pulses = len(onEdges(exposureTrace(res)[: res.settlement.counts['exposure']]))
         assert min(before, pulses) <= n <= min(after, pulses)
         if n > 0:
             times, precise = res.frameTimes()
@@ -234,7 +234,7 @@ def test_reexecuted_task_returns_the_new_run(rig):
     waitUntil(task.isDone)
     second = task.getResult()['Camera']
 
-    assert second is not first and second.isComplete()
+    assert second is not first and second.settlement.isComplete()
     assert first.frames() == firstFrames
     assert len(second.frames()) > 0
     firstEnd = max(f.info()['time'] for f in firstFrames)

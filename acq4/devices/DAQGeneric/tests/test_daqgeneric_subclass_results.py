@@ -20,7 +20,6 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
 from acq4.tests.task_fakes import FakeManager
 from acq4.devices.Laser.Laser import LaserTask
 from acq4.devices.MockClamp.MockClamp import MockClampTask, ivModes
-from acq4.util.partial_results import TaskResultArray
 
 RATE = 50_000.0
 NPTS = 10_000  # 0.2 s
@@ -202,7 +201,7 @@ def test_mock_clamp_partials_and_result(dm, interval):
     clampTask = task.tasks['Clamp1']
     final = result['Clamp1']
 
-    assert isinstance(final, TaskResultArray)
+    assert isinstance(final, MetaArray)
     assert final._info[-1]['ClampState'] is clampTask.ampState
     assert final._info[-1]['startTime'] == final._info[-1]['DAQ']['command']['startTime'] is not None
     if interval is None:
@@ -261,7 +260,7 @@ def test_axopatch200_partials_and_result(qtbot, dm):
     axoTask = task.tasks['Axo']
     final = result['Axo']
 
-    assert isinstance(final, TaskResultArray)
+    assert isinstance(final, MetaArray)
     checkPartials(rec, final, outputs=['command'])
     cmd = command['Axo']['command']
     # I-Clamp Fast with a gain of 0.05 (the mock telegraphs read 0 V): primary in V scaled by 1 / 0.05

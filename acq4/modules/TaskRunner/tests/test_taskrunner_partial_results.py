@@ -181,7 +181,7 @@ def test_task_thread_emits_partial_frames(qtbot, tmp_path):
     devTask = manager.tasks[0].tasks['Dev']
     assert 1 <= len(rec.partials) <= 5
     assert all(name.startswith(EMITTER_THREAD_PREFIX) for name in rec.partialThreads)
-    counts = [frame['result']['Dev'].settlement()['ch'] for frame in rec.partials]
+    counts = [frame['result']['Dev'].settlement.counts['ch'] for frame in rec.partials]
     assert counts == sorted(set(counts)) and counts[-1] == 5
     for frame in rec.partials:
         assert set(frame) == {'params', 'cmd', 'result', 'changed'}
@@ -412,7 +412,7 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
     events = []
     runner.sigTaskStarted.connect(lambda params: events.append('started'))
     runner.sigPartialFrame.connect(
-        lambda frame: events.append(frame['result']['Dev'].settlement()['ch'])
+        lambda frame: events.append(frame['result']['Dev'].settlement.counts['ch'])
     )
     runner.ui.protoUpdateCheck.setChecked(True)
     runner.ui.protoDurationSpin.setValue(0.001)
@@ -423,7 +423,7 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
     final = gui.results[0][0]
     assert events[0] == 'started'  # before any of the run's partials
     assert events[-1] == 4 and len(events) >= 2
-    counts = [result.settlement()['ch'] for result, _ in gui.partials]
+    counts = [result.settlement.counts['ch'] for result, _ in gui.partials]
     assert counts == sorted(set(counts)) and set(counts) <= set(events[1:])
     assert final is runner.manager.tasks[0].tasks['Dev'].result
 

@@ -37,13 +37,13 @@ class PartialRecorder:
     def __call__(self, payload, changed):
         res = payload[self.devName]
         data = res.asarray()
-        settled = res.settlement()
+        settled = res.settlement.counts
         names = [c['name'] for c in res._info[0]['cols']]
         self.calls.append({
             'obj': res,
             'keys': set(payload),
             'settled': settled,
-            'complete': res.isComplete(),
+            'complete': res.settlement.isComplete(),
             'nTime': len(res.xvals('Time')),
             'prefix': {name: data[i, :settled[name]].copy() for i, name in enumerate(names)},
         })
@@ -87,8 +87,8 @@ def checkPartials(recorder, final, outputs=()):
             assert np.array_equal(call['prefix'][name], data[i, :s]), name
             assert np.array_equal(call['obj'].asarray()[i, :s], data[i, :s]), name
         assert np.shares_memory(call['obj'].asarray(), data)
-    assert final.isComplete()
-    assert final.settlement() == dict.fromkeys(names, n)
+    assert final.settlement.isComplete()
+    assert final.settlement.counts == dict.fromkeys(names, n)
 
 
 def downsampled(typ, data, ds):
@@ -142,7 +142,7 @@ def assertResult(result, cols, data, period, last, dtype=np.float64):
     """Assert MetaArray *result* has Channel columns *cols* ({'name', 'units'} dicts) holding *data*
     (one row per column, of *dtype*), a Time axis in seconds stepping by *period*, and last info *last*
     (compared exactly, types included)."""
-    assert type(result).__name__ in ('MetaArray', 'TaskResultArray')
+    assert type(result).__name__ == 'MetaArray'
     arr = result.asarray()
     assert arr.dtype == dtype and arr.shape == (len(cols), data.shape[1])
     # Expected values are computed here in a different order than the device mapping, so they may

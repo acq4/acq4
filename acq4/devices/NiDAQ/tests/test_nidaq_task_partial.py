@@ -323,10 +323,10 @@ def test_manager_task_delivers_partials_and_final(daq):
 
     assert len(payloads) >= 2
     assert all(set(p) == {'protocol', 'Recorder'} for p in payloads)
-    settled = [p['Recorder'].settlement()[AI] for p in payloads]
+    settled = [p['Recorder'].settlement.counts[AI] for p in payloads]
     assert settled == sorted(settled) and any(0 < s < NPTS // 10 for s in settled)
     for prev, p in zip(payloads, payloads[1:]):  # each emission settles more of some channel
-        assert p['Recorder'].settlement() != prev['Recorder'].settlement()
+        assert p['Recorder'].settlement.counts != prev['Recorder'].settlement.counts
     assert result['DAQ'] is None and result['Recorder'] is None
     assertSameChannelResult(
         task.tasks['DAQ'].getData(AI), expectedResult(task.tasks['DAQ'], AI, 10)

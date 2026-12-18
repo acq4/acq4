@@ -4,8 +4,10 @@ import gc
 
 import numpy as np
 
+from MetaArray import MetaArray
+
 from acq4.util import Qt
-from acq4.util.partial_results import TaskResultArray
+from acq4.util.partial_results import Settlement
 
 
 class FakeTaskRunner(Qt.QObject):
@@ -48,7 +50,7 @@ class FakeDaqDevice:
 
 
 def dockResult(data, channels, rate, settled=None, complete=False, info=None):
-    """A partial (or, if *complete*, final) TaskResultArray over *data*, one row per channel.
+    """A partial (or, if *complete*, final) DAQ result over *data*, one row per channel.
 
     *settled* maps channels to settled sample counts (others 0; all for a final result); *info*
     is the result's extra info dict.
@@ -60,7 +62,9 @@ def dockResult(data, channels, rate, settled=None, complete=False, info=None):
         {'name': 'Time', 'units': 's', 'values': np.arange(n) / rate},
         {'DAQ': {}} if info is None else info,
     ]
-    return TaskResultArray(data, info=axes, settled=counts, complete=complete)
+    result = MetaArray(data, info=axes)
+    result.settlement = Settlement(counts, complete)
+    return result
 
 
 def disposeDock(gui):

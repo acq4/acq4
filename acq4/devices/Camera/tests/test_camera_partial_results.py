@@ -89,15 +89,15 @@ def test_settled_frames_are_exactly_those_with_final_times(mode, seed):
         future.arrive(arrivals.get(i, []))
         daq.settle(n)
         res = task.partialResult()
-        settled = res.settlement()['frames']
+        settled = res.settlement.counts['frames']
         nArrived = len(future.peekAtResult())
         assert settled == min(nArrived, framesWithFinalTimes(camCmd, daq, frames, n)), n
-        assert res.frames() == frames[:settled] and not res.isComplete()
+        assert res.frames() == frames[:settled] and not res.settlement.isComplete()
         snaps.append((settled, res))
 
     final = task.getResult()
     assert final.frames() == frames
-    assert final.isComplete() and final.settlement() == {**fullySettled(channels), 'frames': len(frames)}
+    assert final.settlement.isComplete() and final.settlement.counts == {**fullySettled(channels), 'frames': len(frames)}
     finalTimes, finalPrecise = final.frameTimes()
     published = [(settled, res.frameTimes()) for settled, res in snaps if settled > 0]
     assert len({settled for settled, _ in published}) >= 3
@@ -113,7 +113,7 @@ def test_frame_settles_on_its_rising_edge():
     on, off = PULSES[0]
     for n, expected in [(on, 0), (on + 1, 1), (off, 1), (PULSES[1][0], 1), (PULSES[1][0] + 1, 2)]:
         daq.settle(n)
-        assert task.partialResult().settlement()['frames'] == expected, n
+        assert task.partialResult().settlement.counts['frames'] == expected, n
 
 
 def test_edge_detection_never_rescans_settled_samples():
@@ -124,7 +124,7 @@ def test_edge_detection_never_rescans_settled_samples():
         counts = []
         for n in range(97, NPTS, 97):
             daq.settle(n)
-            counts.append(task.partialResult().settlement()['frames'])
+            counts.append(task.partialResult().settlement.counts['frames'])
             if scribble:
                 daq.data[expRow, :n] = 7  # garbage in already-examined samples must not matter
         return counts
@@ -139,11 +139,11 @@ def test_frames_arriving_after_their_pulses_settle_when_they_arrive():
     task = makeTask(PRECISE, daq, future)
     frames = makeFrames(len(PULSES))
     daq.settle(NPTS)
-    assert task.partialResult().settlement()['frames'] == 0
+    assert task.partialResult().settlement.counts['frames'] == 0
     future.arrive(frames[:5])
-    assert task.partialResult().settlement()['frames'] == 5
+    assert task.partialResult().settlement.counts['frames'] == 5
     future.arrive(frames[5:])
-    assert task.partialResult().settlement()['frames'] == len(PULSES)
+    assert task.partialResult().settlement.counts['frames'] == len(PULSES)
 
 
 @pytest.mark.parametrize('mode', ['normal', 'noExposure'])
@@ -156,7 +156,7 @@ def test_camera_timestamp_mode_settles_every_arrived_frame(mode):
     for k in range(6):
         future.arrive([frames[k]])
         res = task.partialResult()  # no DAQ data settled at all
-        assert res.settlement()['frames'] == k + 1
+        assert res.settlement.counts['frames'] == k + 1
         assert res.frames() == frames[:k + 1]
 
 
@@ -164,9 +164,9 @@ def test_no_daq_channels_settles_every_arrived_frame():
     future = FakeFuture(makeFrames(4))
     task = makeTask(NORMAL, None, future)
     res = task.partialResult()
-    assert res.settlement() == {'frames': 4} and res.daqResult() is None
+    assert res.settlement.counts == {'frames': 4} and res.daqResult() is None
     final = task.getResult()
-    assert final.frames() == res.frames() and final.isComplete()
+    assert final.frames() == res.frames() and final.settlement.isComplete()
 
 
 def test_no_partial_before_acquisition_exists():
@@ -180,7 +180,7 @@ def test_fixed_frame_count_has_no_partial_frames():
     task = makeTask({**PRECISE, 'minFrames': 3}, daq, FakeFixedFuture(frames))
     daq.settle(NPTS // 2)
     res = task.partialResult()
-    assert res.settlement() == {**fullySettled(daq.channels, NPTS // 2), 'frames': 0} and res.frames() == []
+    assert res.settlement.counts == {**fullySettled(daq.channels, NPTS // 2), 'frames': 0} and res.frames() == []
     assert res.daqResult().asarray() is daq.data
     final = task.getResult()
     assert final.frames() == frames and res.frames() == []
@@ -257,7 +257,7 @@ def test_final_result(mode, order, usePartialCaches):
             daq.settle(n)
         res = task.partialResult()
         if usePartialCaches:  # fill every lazy cache on the growing partial
-            settled = res.settlement()['frames']
+            settled = res.settlement.counts['frames']
             assert len(res.frames()) == settled
             times, precise = res.frameTimes()
             arr = res.asArray()
@@ -285,7 +285,7 @@ def test_final_result(mode, order, usePartialCaches):
     }[mode]
     _checkResult(final, frames, None if daq is None else daq.final, *finalTimes, ORDERS[order])
     channels = () if daq is None else daq.channels
-    assert final.settlement() == {**fullySettled(channels), 'frames': len(frames)} and final.isComplete()
+    assert final.settlement.counts == {**fullySettled(channels), 'frames': len(frames)} and final.settlement.isComplete()
 
 
 def test_partials_are_snapshots():
@@ -295,9 +295,9 @@ def test_partials_are_snapshots():
     first = task.partialResult()
     future.arrive(makeFrames(5)[2:])
     second = task.partialResult()
-    assert first.settlement() == {**fullySettled(daq.channels, 0), 'frames': 2}
-    assert len(first.frames()) == 2 and not first.isComplete()
-    assert second.settlement() == {**fullySettled(daq.channels, 0), 'frames': 5}
+    assert first.settlement.counts == {**fullySettled(daq.channels, 0), 'frames': 2}
+    assert len(first.frames()) == 2 and not first.settlement.isComplete()
+    assert second.settlement.counts == {**fullySettled(daq.channels, 0), 'frames': 5}
     assert second.frames()[:2] == first.frames()
 
 
@@ -308,7 +308,7 @@ def test_settlement_includes_the_daq_channels():
     settlements = []
     for n in (10, 20):
         daq.settle(n)
-        settlements.append(task.partialResult().settlement())
+        settlements.append(task.partialResult().settlement.counts)
     assert settlements == [{**fullySettled(daq.channels, n), 'frames': 0} for n in (10, 20)]
 
 
@@ -342,7 +342,7 @@ def test_get_result_without_partials():
     future = FakeFuture(makeFrames(len(PULSES)))
     task = makeTask(PRECISE, daq, future)
     final = task.getResult()
-    assert final.isComplete() and final.settlement() == {**fullySettled(daq.channels), 'frames': len(PULSES)}
+    assert final.settlement.isComplete() and final.settlement.counts == {**fullySettled(daq.channels), 'frames': len(PULSES)}
     times = (60 + 150 * np.arange(len(PULSES))) / RATE  # each frame at its pulse's rising edge
     _checkResult(final, future.wait(), daq.final, times, True, ORDERS[0])
 
@@ -350,5 +350,5 @@ def test_get_result_without_partials():
 def test_directly_constructed_result_is_complete():
     frames = makeFrames(3)
     res = CameraTaskResult(frames, None)
-    assert res.isComplete() and res.settlement() == {'frames': 3}
+    assert res.settlement.isComplete() and res.settlement.counts == {'frames': 3}
     assert res.info()['validFrames'] == 3

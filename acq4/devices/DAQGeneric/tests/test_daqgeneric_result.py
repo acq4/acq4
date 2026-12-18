@@ -23,7 +23,6 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
 from acq4.tests.task_fakes import FakeManager, emitterThreads, readerThreads, waitUntil
 from acq4.devices.NiDAQ.accumulator import ChannelLayout
 from acq4.devices.daq_result import ResultAccumulator, ResultColumn
-from acq4.util.partial_results import TaskResultArray
 
 RATE = 100_000.0
 NPTS = 18_000  # 0.18 s; divisible by every downsampling factor used here
@@ -164,7 +163,7 @@ def test_partials_are_settled_prefixes_of_the_expected_final_result(rig, variant
     genTask = task.tasks['Gen']
     final = result['Gen']
 
-    assert isinstance(final, TaskResultArray)
+    assert isinstance(final, MetaArray)
     checkPartials(rec, final, outputs=('Out', 'DOut'))
     assert all(call['keys'] == {'protocol', 'Gen'} for call in rec.calls)
     assert any(0 < call['settled']['In0'] < final.shape[1] for call in rec.calls)
@@ -187,8 +186,8 @@ def test_no_update_interval_is_inert_and_gives_the_expected_result(rig, variant)
     genTask = task.tasks['Gen']
     final = result['Gen']
     assert rec.calls == []
-    assert isinstance(final, TaskResultArray) and final.isComplete()
-    assert final.settlement() == dict.fromkeys(['In0', 'In1', 'Dig', 'Out', 'DOut'], final.shape[1])
+    assert isinstance(final, MetaArray) and final.settlement.isComplete()
+    assert final.settlement.counts == dict.fromkeys(['In0', 'In1', 'Dig', 'Out', 'DOut'], final.shape[1])
     assert rec.calls == [] and emitterThreads() == []
     ds = DAQ_VARIANTS[variant].get('downsample', 1)
     assertGenResult(final, genTask, tuple(CHANNELS), ds)

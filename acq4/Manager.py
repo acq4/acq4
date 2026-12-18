@@ -1005,7 +1005,7 @@ class PartialRun:
         self._tasks = tasks
         self._handlers = list(handlers)
         self.startTime = None  # the task's start time, for each emission's 'protocol' entry
-        self._lastSettlement = {}  # {devName: settlement()} of the devices' last partial results
+        self._lastSettlement = {}  # {devName: Settlement} of the devices' last partial results
         self._changedOnce = set()  # names of the devices some emission passed on as changed
         self._wake = threading.Event()  # set by notify() and stop()
         self._stopRequested = threading.Event()
@@ -1050,9 +1050,9 @@ class PartialRun:
             if devResult is None:
                 continue
             result[devName] = devResult
-            settlement = devResult.settlement()
+            settlement = devResult.settlement
             previous = self._lastSettlement.get(devName)
-            if settlement != previous and (previous is not None or any(settlement.values())):
+            if settlement != previous and (previous is not None or any(settlement.counts.values())):
                 changed.add(devName)
             self._lastSettlement[devName] = settlement
         if not changed:

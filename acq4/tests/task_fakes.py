@@ -4,16 +4,16 @@ import time
 
 from acq4.drivers.nidaq.SuperTask import READER_THREAD_PREFIX
 from acq4.Manager import EMITTER_THREAD_PREFIX
-from acq4.util.partial_results import SettlementMixin
+from acq4.util.partial_results import Settlement
 
 TIMEOUT = 10.0
 
 
-class Snapshot(SettlementMixin):
+class Snapshot:
     """A partial result that is only its settlement: {component: settled values}."""
 
     def __init__(self, settled, complete=False):
-        self._initSettlement(settled, complete)
+        self.settlement = Settlement(settled, complete)
 
 
 class FakeDevice:

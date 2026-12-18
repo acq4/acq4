@@ -4,9 +4,9 @@ import logging
 
 import numpy as np
 
-from MetaArray import axis
+from MetaArray import MetaArray, axis
 from acq4.devices.Camera.Camera import CameraTask
-from acq4.util.partial_results import TaskResultArray
+from acq4.util.partial_results import Settlement
 
 RATE = 10_000.0
 NPTS = 2000
@@ -98,7 +98,12 @@ class SyntheticDaq:
 
     def complete(self, data):
         """A complete result over *data*, laid out as this DAQ's results."""
-        return TaskResultArray(data, info=self._info(), settled=self._settlement(data.shape[1]), complete=True)
+        return self._result(data, data.shape[1], complete=True)
+
+    def _result(self, data, nSettled, complete=False):
+        result = MetaArray(data, info=self._info())
+        result.settlement = Settlement({ch: nSettled for ch in self.channels}, complete)
+        return result
 
     def _info(self):
         n = self.full.shape[1]
@@ -108,9 +113,6 @@ class SyntheticDaq:
             {'DAQ': {ch: {} for ch in self.channels}},
         ]
 
-    def _settlement(self, n):
-        return {ch: n for ch in self.channels}
-
     def settle(self, n):
         n = min(n, self.full.shape[1])
         if n > self.nSettled:
@@ -119,7 +121,7 @@ class SyntheticDaq:
 
     # ResultAccumulator interface used by DAQGenericTask
     def partialResult(self):
-        return TaskResultArray(self.data, info=self._info(), settled=self._settlement(self.nSettled))
+        return self._result(self.data, self.nSettled)
 
     def getResult(self):
         self.settle(self.full.shape[1])

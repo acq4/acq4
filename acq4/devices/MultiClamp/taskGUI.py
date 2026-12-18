@@ -3,6 +3,7 @@ import sip
 from pyqtgraph import mkPen, disconnect
 
 from acq4.devices.Device import TaskGui
+from acq4.devices.daq_result import channelRow
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
 from acq4.util.SequenceRunner import runSequence
@@ -332,8 +333,8 @@ class MultiClampTaskGui(TaskGui):
         
     def handlePartialResult(self, result, params):
         self._clearIfSequenceStarted()
-        nSettled = result.settlement().get('primary', 0)
-        self.runCurve.showSettled(result.xvals('Time'), result.row('primary'), nSettled, params)
+        nSettled = result.settlement.counts.get('primary', 0)
+        self.runCurve.showSettled(result.xvals('Time'), channelRow(result, 'primary'), nSettled, params)
 
     def _clearIfSequenceStarted(self):
         """Clear the input plot before the first trace of a new sequence."""

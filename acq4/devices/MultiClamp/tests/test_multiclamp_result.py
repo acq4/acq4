@@ -16,7 +16,7 @@ from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
 )
 from acq4.tests.task_fakes import FakeManager
 from acq4.devices.MultiClamp.multiclamp import MultiClampTask
-from acq4.util.partial_results import TaskResultArray
+from MetaArray import MetaArray
 
 RATE = 50_000.0
 NPTS = 12_000  # 0.24 s
@@ -196,7 +196,7 @@ def test_partials_are_settled_prefixes_of_the_expected_final_result(rig, name):
     final = result['Clamp1']
     cols = expectedColumns(case)
 
-    assert isinstance(final, TaskResultArray)
+    assert isinstance(final, MetaArray)
     assert [c['name'] for c in final._info[0]['cols']] == cols
     checkPartials(rec, final, outputs=['command'] if 'command' in cols else ())
     assert any(0 < call['settled']['primary'] < final.shape[1] for call in rec.calls)
@@ -214,7 +214,7 @@ def test_no_update_interval_is_inert_and_gives_the_expected_result(rig, name):
     mcTask = task.tasks['Clamp1']
     final = result['Clamp1']
     assert rec.calls == []
-    assert final.isComplete()
+    assert final.settlement.isComplete()
     assertClampResult(final, mcTask, case)
 
 
@@ -241,13 +241,13 @@ def test_channels_on_two_daqs(rig):
 
 
 def test_partial_result_shows_the_primary_column_for_the_dock(rig):
-    """The MultiClamp dock reads result['primary'], settlement()['primary'] and xvals('Time')."""
+    """The MultiClamp dock reads result['primary'], settlement.counts['primary'] and xvals('Time')."""
     dm, clamp = rig
     seen = []
 
     def handler(payload, changed):
         res = payload['Clamp1']
-        n = res.settlement()['primary']
+        n = res.settlement.counts['primary']
         seen.append((n, res['primary'].view(np.ndarray)[:n].copy(), len(res.xvals('Time'))))
 
     task, result = runTask(dm, command(**CASES['VC']), handler)

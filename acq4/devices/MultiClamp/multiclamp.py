@@ -570,14 +570,15 @@ class MultiClampTask(DeviceTask):
         return True
         
     def getResult(self):
-        """Return the recorded channels as a TaskResultArray.
+        """Return the recorded channels as a MetaArray.
 
-        Each call returns a new TaskResultArray over the run's result buffer.
+        Each call returns a new MetaArray over the run's result buffer, with a complete
+        ``settlement`` (see ResultAccumulator.getResult).
         """
         return self._resultAcc.getResult()
 
     def partialResult(self):
-        """Return the recorded channels settled so far as a TaskResultArray."""
+        """Return the recorded channels settled so far as a MetaArray with a ``settlement``."""
         return self._resultAcc.partialResult()
 
     def _resultColumns(self):

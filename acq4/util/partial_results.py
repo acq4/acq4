@@ -1,49 +1,51 @@
-"""Partial results of a running task: SettlementMixin and TaskResultArray describe how much of a result is final."""
+"""Partial results of a running task: Settlement describes how much of a result is final."""
 
 from __future__ import annotations
 
-from MetaArray import MetaArray
+from types import MappingProxyType
+from typing import Mapping, Optional
 
 
-class SettlementMixin:
-    """How much of a result object is settled (final), fixed when the object is made.
+class Settlement:
+    """How much of a task result is settled (final): settled values per component, and completeness.
 
-    Components are channel names for DAQ devices, 'frames' for cameras. A partial result is a
-    snapshot: its settlement never changes, and only the settled values of each component may be
-    read; they never change either, so the object may be kept and read from any thread.
+    Device task results hold one as their ``settlement`` attribute (see
+    DeviceTask.partialResult). Components are channel names for DAQ devices, 'frames' for cameras.
+    A Settlement never changes, so it may be kept and read from any thread.
+
+    Parameters
+    ----------
+    counts : mapping of str to int, optional
+        {component: number of settled values}; copied. Default: nothing settled.
+    complete : bool
+        True only for a task's final result.
     """
 
-    def _initSettlement(self, settled=None, complete=False) -> None:
-        """Set {component: number of settled values} and whether the result is complete."""
-        self._settled = {c: int(n) for c, n in (settled or {}).items()}
+    __slots__ = ('_counts', '_complete')
+
+    def __init__(self, counts: Optional[Mapping[str, int]] = None, complete: bool = False):
+        self._counts = MappingProxyType({c: int(n) for c, n in (counts or {}).items()})
         self._complete = bool(complete)
 
-    def settlement(self) -> dict[str, int]:
-        """Return a copy of {component: number of settled values}."""
-        return dict(self._settled)
+    @property
+    def counts(self) -> Mapping[str, int]:
+        """Read-only {component: number of settled values}; a component not listed has none settled."""
+        return self._counts
 
     def isComplete(self) -> bool:
-        """Public API: True only for a task's final result; False for every partial result."""
+        """Return True only for a task's final result; False for every partial result."""
         return self._complete
 
+    def __eq__(self, other):
+        """Return True if *other* is a Settlement with the same counts and completeness."""
+        if not isinstance(other, Settlement):
+            return NotImplemented
+        return self._complete == other._complete and self._counts == other._counts
 
-class TaskResultArray(SettlementMixin, MetaArray):
-    """MetaArray returned by DAQ-backed device tasks, as partial and as final results.
+    def __hash__(self):
+        """Return a hash consistent with __eq__."""
+        return hash((frozenset(self._counts.items()), self._complete))
 
-    Constructed like MetaArray, plus *settled* ({column name: settled samples}) and *complete*.
-    Partial and final results of one run may wrap the same buffer. Slicing, copy() and arithmetic
-    return plain MetaArray.
-    """
-
-    def __init__(self, *args, settled=None, complete=False, **kwargs):
-        MetaArray.__init__(self, *args, **kwargs)
-        self._initSettlement(settled, complete)
-
-    def row(self, name):
-        """Return channel *name*'s samples as a plain ndarray view (a row of axis 0), not a copy.
-
-        For paths that run per emission or per repaint: result[name] and result['Channel': name]
-        build a MetaArray whose info copies the Time axis values, a full-length copy each call.
-        """
-        return self.asarray()[self.listColumns('Channel').index(name)]
-
+    def __repr__(self):
+        """Return e.g. ``Settlement({'primary': 250}, complete=False)``."""
+        return f"Settlement({dict(self._counts)!r}, complete={self._complete})"

@@ -320,8 +320,8 @@ class DeviceTask(object):
     def partialResult(self):
         """Return the settled part of this task's result so far, or None (the default) if there is none.
 
-        The returned object has settlement() and isComplete() (see
-        acq4.util.partial_results.SettlementMixin) and is otherwise shaped like getResult()'s.
+        The returned object is shaped like getResult()'s, plus a ``settlement`` attribute (an
+        acq4.util.partial_results.Settlement) saying how much of it is settled.
         Its settled values never change and may be read from any thread at any time; values past
         them are undefined. It may share memory with later partial results and with the final
         result.
@@ -456,7 +456,7 @@ class TaskGui(Qt.QWidget):
 
         Called on the GUI thread with a partial result; taskStarted() for the run is called first.
         *result* is this device's partialResult() (see DeviceTask.partialResult): only its settled
-        part (see its settlement()) may be read. A run may end without handleResult(), e.g. when
+        part (see its ``settlement``) may be read. A run may end without handleResult(), e.g. when
         it is stopped, so reset per-run display state in taskStarted().
         """
         pass

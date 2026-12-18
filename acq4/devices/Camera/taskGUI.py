@@ -118,7 +118,7 @@ class CameraTaskGui(DAQGenericTaskGui):
         return self.stateGroup.state()
         
     def handlePartialResult(self, result, params):
-        nFrames = result.settlement().get('frames', 0)
+        nFrames = result.settlement.counts.get('frames', 0)
         if nFrames > self._liveFrames:
             self._liveFrames = nFrames
             self._showLiveImage(result)

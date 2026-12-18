@@ -121,7 +121,7 @@ def test_emission_skipped_until_some_settlement_changes():
     for n in (0, 0, 1, 1, 1, 5):
         counter.n = n
         run.emit()
-    assert [call['A'].settlement() for call in handler.calls] == [{'x': 1}, {'x': 5}]
+    assert [call['A'].settlement.counts for call in handler.calls] == [{'x': 1}, {'x': 5}]
 
 
 def test_each_emission_names_the_devices_that_settled_more():
@@ -201,10 +201,10 @@ def test_the_next_execute_restarts_partial_results_after_a_failure(caplog):
                     if run == 0:
                         waitUntil(lambda: emitterThreads() == [])
                     else:
-                        waitUntil(lambda: flaky.calls[-1]['A'].settlement()['x'] == counter.n)
+                        waitUntil(lambda: flaky.calls[-1]['A'].settlement.counts['x'] == counter.n)
             finally:
                 task.stop()
-    assert [call['A'].settlement()['x'] for call in flaky.calls] == [1, 11, 12]
+    assert [call['A'].settlement.counts['x'] for call in flaky.calls] == [1, 11, 12]
     assert len(_failureRecords(caplog)) == 1
 
 
@@ -344,7 +344,7 @@ def test_emitter_delivers_on_the_timer_without_data_notifications():
         task.stop()
     assert all(name.startswith(EMITTER_THREAD_PREFIX) for name in handler.threads)
     assert task.tasks['A'].partialThreads == {handler.threads[0]}
-    counts = [c['A'].settlement()['x'] for c in handler.calls]
+    counts = [c['A'].settlement.counts['x'] for c in handler.calls]
     assert counts == sorted(set(counts))
 
 
@@ -358,7 +358,7 @@ def test_notifications_during_an_emission_merge_into_one_wake():
     seen = []
 
     def handler(result, changed):
-        seen.append(result['A'].settlement()['x'])
+        seen.append(result['A'].settlement.counts['x'])
         entered.set()
         assert release.wait(TIMEOUT)
 

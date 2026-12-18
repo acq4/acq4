@@ -4,8 +4,8 @@ from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 
-from MetaArray import axis
-from acq4.util.partial_results import TaskResultArray
+from MetaArray import MetaArray, axis
+from acq4.util.partial_results import Settlement
 
 
 class ResultColumn(NamedTuple):
@@ -28,9 +28,8 @@ class ResultAccumulator:
     *columns* is fn() -> [ResultColumn, ...] in result row order; it is called once per run, when
     the buffer is first needed (partialResult() or getResult()), and may raise if the task cannot
     produce a result. *buildInfo* is fn(infos) -> dict, the result's metadata (info[-1]), where *infos* is
-    {name: daqTask.getData() result's 'info'}, in column order. Each info carries 'validSamples',
-    public stored metadata: the number of valid samples in the record, currently always the full
-    record.
+    {name: daqTask.getData() result's 'info'}, in column order. Each info carries 'validSamples':
+    the number of samples at the start of the record that hold recorded data.
 
     Calls must not overlap; any thread may make them.
     """
@@ -86,16 +85,18 @@ class ResultAccumulator:
                 self._filled[row] = n
 
     def partialResult(self):
-        """Return a TaskResultArray over the buffer, settled as far as the DAQ tasks are, or None without columns.
+        """Return a MetaArray over the buffer, settled as far as the DAQ tasks are, or None without columns.
 
-        Its info holds only the Channel and Time axes; values past each column's settlement are undefined.
+        Its ``settlement`` attribute is a Settlement of each column's settled samples. Its info holds
+        only the Channel and Time axes; values past each column's settlement are undefined.
         """
         cols = self._allocate()
         if not cols:
             return None
         self._fill()
-        settled = {col.name: n for col, n in zip(cols, self._filled)}
-        return TaskResultArray(self._buffer, info=self._axes() + [{}], settled=settled)
+        result = MetaArray(self._buffer, info=self._axes() + [{}])
+        result.settlement = Settlement({col.name: n for col, n in zip(cols, self._filled)})
+        return result
 
     def getResult(self):
         """Return the completed result, or None if there are no columns.
@@ -103,7 +104,7 @@ class ResultAccumulator:
         Call once the DAQ tasks are stopped. daqTask.getData() settles each column to its full
         length; the buffer is then filled from settledData() with only the values not yet in it.
         Raises RuntimeError if a column is still not fully settled. Each call returns a new
-        TaskResultArray over the same buffer.
+        MetaArray over the same buffer, whose ``settlement`` attribute is a complete Settlement.
         """
         cols = self._allocate()
         if not cols:
@@ -120,9 +121,27 @@ class ResultAccumulator:
                 raise RuntimeError(
                     f"DAQ column {col.name!r} is settled to {filled} of {n} samples after getData()"
                 )
-        return TaskResultArray(
-            self._buffer,
-            info=self._axes() + [self._buildInfo(infos)],
-            settled={col.name: n for col in cols},
-            complete=True,
-        )
+        result = MetaArray(self._buffer, info=self._axes() + [self._buildInfo(infos)])
+        result.settlement = Settlement(dict.fromkeys([col.name for col in cols], n), complete=True)
+        return result
+
+
+def channelRow(result, name):
+    """Return channel *name*'s samples in a DAQ device task's *result* as a plain ndarray view, not a copy.
+
+    Parameters
+    ----------
+    result : MetaArray
+        A result with a Channel axis first, e.g. from ResultAccumulator.partialResult().
+    name : str
+        A column name of the Channel axis; ValueError if there is none.
+
+    Returns
+    -------
+    ndarray
+        Row *name* of ``result.asarray()``.
+
+    For paths that run per partial result or per repaint: result[name] and result['Channel': name]
+    build a MetaArray whose info copies the Time axis values, a full-length copy each call.
+    """
+    return result.asarray()[result.listColumns('Channel').index(name)]

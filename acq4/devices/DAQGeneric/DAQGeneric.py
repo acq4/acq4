@@ -420,14 +420,15 @@ class DAQGenericTask(DeviceTask):
                 prof(f'reset to holding {ch}')
 
     def getResult(self) -> Optional[MetaArray]:
-        """Return the recorded channels as a TaskResultArray, or None if no channels were buffered.
+        """Return the recorded channels as a MetaArray, or None if no channels were buffered.
 
-        Each call returns a new TaskResultArray over the run's result buffer.
+        Each call returns a new MetaArray over the run's result buffer, with a complete
+        ``settlement`` (see ResultAccumulator.getResult).
         """
         return self._resultAcc.getResult()
 
     def partialResult(self):
-        """Return the recorded channels settled so far as a TaskResultArray, or None if none are buffered."""
+        """Return the recorded channels settled so far as a MetaArray with a ``settlement``, or None if none are buffered."""
         return self._resultAcc.partialResult()
 
     def _resultColumns(self):
