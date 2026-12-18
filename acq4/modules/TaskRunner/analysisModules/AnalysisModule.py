@@ -31,8 +31,8 @@ class AnalysisModule(Qt.QWidget):
             newFrame's, but each device result is a partial result (see
             DeviceTask.partialResult): only its settled part (see its ``settlement``) may be read,
             and it may be kept and read later. A frame may omit devices. 'changed' is a frozenset
-            of the names of the devices whose partial results settled more since the previous
-            frame (see Manager.Task.addPartialResultHandler).
+            of the names of the devices whose partial results changed, as
+            Manager.Task.addPartialResultHandler defines it.
         """
         pass
 

@@ -202,6 +202,8 @@ class DeviceTask(object):
         4. Controller calls getStartOrder() on all DeviceTasks to determine start order.
         5. Controller calls start() on each DeviceTask in an order that satisfies the dependencies
            declared by getStartOrder().
+           While the task runs, if its protocol has an updateInterval, the controller may call
+           partialResult() on each DeviceTask, on another thread (see partialResult()).
         6. If requested, controller calls abort() (which calls stop()) on each DeviceTask.
         7. Controller periodically calls isDone() on each DeviceTask until all return True.
         8. Controller calls stop() on each DeviceTask.

@@ -225,7 +225,9 @@ def test_update_controls_and_generate_task(runner):
 
     ui.protoUpdateCheck.setChecked(True)
     assert ui.protoUpdateIntervalSpin.isEnabled()
-    assert runner.generateTask(None)['protocol']['updateInterval'] == pytest.approx(0.05)
+    protocol = runner.generateTask(None)['protocol']
+    assert protocol['updateInterval'] == pytest.approx(0.05)
+    assert 'liveUpdate' not in protocol and 'liveUpdateInterval' not in protocol
 
     ui.protoUpdateIntervalSpin.setValue(0.2)
     assert runner.generateTask(None)['protocol']['updateInterval'] == pytest.approx(0.2)

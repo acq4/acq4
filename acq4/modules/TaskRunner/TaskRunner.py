@@ -436,7 +436,8 @@ class TaskRunner(Module):
             except:
                 logger.exception(f"Error while closing dock '{d}':")
         self.docks = {}
-        # the running task's queued partial frames are delivered below, and belong to no dock
+        # partial frames of the running task already queued to the GUI thread may still arrive;
+        # they belong to no dock, so drop them until the next run starts
         self._acceptPartialFrames = False
         for throttle in self._partialRepaints.values():
             throttle.cancel()
@@ -712,8 +713,10 @@ class TaskRunner(Module):
         # in the task to modify the default.
         prot['protocol']['timeout'] = None
 
-        liveUpdate = prot['protocol']['liveUpdate']
-        prot['protocol']['updateInterval'] = prot['protocol']['liveUpdateInterval'] if liveUpdate else None
+        # the Manager reads only updateInterval; the two widget keys stay in the saved GUI state
+        liveUpdate = prot['protocol'].pop('liveUpdate')
+        interval = prot['protocol'].pop('liveUpdateInterval')
+        prot['protocol']['updateInterval'] = interval if liveUpdate else None
 
         # prof.mark('protocol state')
         store = (dh is not None)
@@ -893,8 +896,8 @@ class TaskRunner(Module):
         ----------
         frame : dict
             {'params', 'cmd', 'result', 'changed'}, where 'result' holds the running task's partial
-            results and 'changed' names the devices whose partial results settled more (see
-            Manager.Task.addPartialResultHandler).
+            results and 'changed' names the devices whose partial results changed, as
+            Manager.Task.addPartialResultHandler defines it.
         """
         if not self._acceptPartialFrames:
             return
