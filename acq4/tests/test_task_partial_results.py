@@ -6,7 +6,8 @@ import time
 
 import pytest
 
-from acq4.Manager import EMITTER_THREAD_PREFIX, PartialRun, Task
+import acq4.Manager
+from acq4.Manager import EMITTER_THREAD_PREFIX, PartialResultEmitter, Task
 from acq4.devices.Device import DeviceTask
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot, emitterThreads, waitUntil
 
@@ -52,8 +53,8 @@ def _partial(n=0):
 
 
 def _run(task, handlers, startTime=None):
-    """A run of *task*'s devices, delivering when the test calls pollAndDeliver(), as its thread would."""
-    run = PartialRun(task.tasks, handlers)
+    """An emitter for *task*'s devices, delivering when the test calls pollAndDeliver(), as its thread would."""
+    run = PartialResultEmitter(task.tasks, handlers)
     run.startTime = startTime
     return run
 
@@ -173,7 +174,7 @@ def test_no_emission_without_device_partials():
 
 def _failureRecords(caplog):
     """Return the log records of partial results ending on an exception."""
-    return [r for r in caplog.records if r.getMessage() == "Partial results stopped for this run"]
+    return [r for r in caplog.records if r.getMessage().endswith(": partial results stopped for this run")]
 
 
 @pytest.mark.parametrize('failure', ['handler', 'device'])
@@ -263,24 +264,24 @@ class _CountingDeviceTask:
         return Snapshot({'x': self.n})
 
 
-def test_partial_run_stopped_by_its_own_handler_ends_its_thread():
+def test_emitter_stopped_by_its_own_handler_ends_its_thread():
     calls = []
 
     def handler(result, changed):
         calls.append(threading.current_thread().name)
         run.stop()  # e.g. a handler stopping its task: returns without joining itself
 
-    run = PartialRun({'A': _CountingDeviceTask()}, [handler])
-    run.start(0.0, POLL, f"{EMITTER_THREAD_PREFIX} (test)")
+    run = PartialResultEmitter({'A': _CountingDeviceTask()}, [handler])
+    run.start(0.0, POLL, "test")
     waitUntil(lambda: emitterThreads() == [])
     run.stop()  # from another thread: the thread has exited, so this returns at once
     assert calls == [f"{EMITTER_THREAD_PREFIX} (test)"]
 
 
-def test_partial_run_emits_on_its_timer():
+def test_emitter_emits_on_its_timer():
     calls = []
-    run = PartialRun({'A': _CountingDeviceTask()}, [lambda result, changed: calls.append(result)])
-    run.start(0.0, POLL, EMITTER_THREAD_PREFIX)
+    run = PartialResultEmitter({'A': _CountingDeviceTask()}, [lambda result, changed: calls.append(result)])
+    run.start(0.0, POLL, "test")
     try:
         waitUntil(lambda: len(calls) >= 3)
     finally:
@@ -307,8 +308,8 @@ class _BlockingDeviceTask:
 def test_concurrent_stops_each_wait_for_the_call_in_progress():
     events = []
     dev = _BlockingDeviceTask(events)
-    run = PartialRun({'A': dev}, [])
-    run.start(0.0, POLL, EMITTER_THREAD_PREFIX)
+    run = PartialResultEmitter({'A': dev}, [])
+    run.start(0.0, POLL, "test")
     assert dev.entered.wait(TIMEOUT)
 
     def stopper(name):
@@ -325,6 +326,83 @@ def test_concurrent_stops_each_wait_for_the_call_in_progress():
         t.join(TIMEOUT)
     assert events[0] == 'device call ended'
     assert sorted(events[1:]) == ['stop1 returned', 'stop2 returned']
+
+
+def test_stop_before_start_returns_and_the_emitter_started_later_polls_nothing():
+    """A Panic abort can stop the emitter while execute() is still starting it."""
+    dev = _CountingDeviceTask()
+    run = PartialResultEmitter({'A': dev}, [])
+    run.stop()  # before start(): returns at once
+    run.start(0.0, POLL, "test")
+    waitUntil(lambda: emitterThreads() == [])
+    assert dev.n == 0
+
+
+class _StartRecordingTask(_FakeDeviceTask):
+    """Records in the shared cmd['log'] its start(), and at each partialResult() whether devices A and B had both started."""
+
+    def __init__(self, dev, cmd, parentTask):
+        _FakeDeviceTask.__init__(self, dev, cmd, parentTask)
+        self.log = cmd['log']
+
+    def start(self):
+        """Record the start."""
+        self.log['started'].add(self.dev.name())
+
+    def partialResult(self):
+        """Record whether both devices had started, then return a partial result."""
+        self.log['allStartedAtPartial'].append(self.log['started'] == {'A', 'B'})
+        return _FakeDeviceTask.partialResult(self)
+
+
+def test_partial_results_are_requested_only_after_every_device_task_started():
+    log = {'started': set(), 'allStartedAtPartial': []}
+    counter = _Counter()
+    counter.n = 1
+    task = _makeTask(
+        {'A': {'partial': counter, 'log': log}, 'B': {'log': log}},
+        protocol={'duration': 10.0, 'updateInterval': POLL, 'leadTime': 10 * POLL},
+        devClasses={'A': _StartRecordingTask, 'B': _StartRecordingTask},
+    )
+    task.execute(block=False)
+    try:
+        waitUntil(lambda: len(log['allStartedAtPartial']) >= 4)
+    finally:
+        task.stop()
+    assert all(log['allStartedAtPartial'])
+
+
+def test_a_failure_after_the_emitter_started_aborts_without_holding_taskLock(monkeypatch):
+    """execute()'s error path stops the emitter only after releasing taskLock, which a handler call in progress may need."""
+    handlerEntered = threading.Event()
+    counter = _Counter()
+    counter.n = 1
+    task = _makeTask({'A': {'partial': counter}}, protocol={'duration': 10.0, 'updateInterval': POLL})
+
+    def handler(result, changed):
+        handlerEntered.set()
+        task.isDone()  # takes taskLock
+
+    def failAfterTheHandlerEntered():
+        assert handlerEntered.wait(TIMEOUT)
+        raise RuntimeError("failure after the emitter started")
+
+    task.addPartialResultHandler(handler)
+    monkeypatch.setattr(task, '_warnIfUpdateIntervalTooLong', failAfterTheHandlerEntered)
+    errors = []
+
+    def execute():
+        try:
+            task.execute(block=False)
+        except RuntimeError as exc:
+            errors.append(exc)
+
+    executor = threading.Thread(target=execute, daemon=True)
+    executor.start()
+    executor.join(TIMEOUT)
+    assert not executor.is_alive()  # a join of the emitter under taskLock would deadlock
+    assert [str(e) for e in errors] == ["failure after the emitter started"]
+    assert task.stopped and emitterThreads() == []
 
 
 class _NeverDoneTask(_FakeDeviceTask):
@@ -497,14 +575,46 @@ def test_no_emission_after_stop_returns():
 # ---- the warning when requested partial results cannot arrive ---------------------------------
 
 
-@pytest.mark.parametrize('interval, warned', [(0.5, True), (1.0, True), (0.05, False)])
-def test_an_update_interval_not_shorter_than_the_task_is_warned_at_start(caplog, interval, warned):
-    task = _makeTask({'A': {}}, protocol={'duration': 0.5, 'updateInterval': interval})
-    with caplog.at_level(logging.WARNING, logger='acq4'):
-        task.execute(block=False)
-        task.stop(abort=True)
-    expected = (
-        f"Task[{task.id}]: the partial-result update interval ({interval:g} s) is not shorter than"
-        " the task (0.5 s); no partial results will arrive before it ends."
+@pytest.fixture
+def noSlowIntervalsWarnedYet(monkeypatch):
+    """Forget the (interval, duration) pairs already warned about in this process."""
+    monkeypatch.setattr(acq4.Manager, '_warnedSlowUpdateIntervals', set())
+
+
+def _warningsOfRuns(caplog, protocols):
+    """Execute and abort a new task per protocol in *protocols*; return [(task id, warning messages)]."""
+    runs = []
+    for protocol in protocols:
+        task = _makeTask({'A': {}}, protocol=protocol)
+        with caplog.at_level(logging.WARNING, logger='acq4'):
+            caplog.clear()
+            task.execute(block=False)
+            task.stop(abort=True)
+        runs.append((task.id, [r.getMessage() for r in caplog.records]))
+    return runs
+
+
+def _slowIntervalWarning(taskId, interval, duration):
+    """Return the warning logged for Task[*taskId*] whose *interval* is not shorter than its *duration*."""
+    return (
+        f"Task[{taskId}]: the partial-result update interval ({interval:g} s) is not shorter than"
+        f" the task ({duration:g} s); no partial results will arrive before it ends."
     )
-    assert [r.getMessage() for r in caplog.records] == ([expected] if warned else [])
+
+
+@pytest.mark.parametrize('interval, warned', [(0.5, True), (1.0, True), (0.05, False)])
+def test_an_update_interval_not_shorter_than_the_task_is_warned_at_start(caplog, noSlowIntervalsWarnedYet, interval, warned):
+    ((taskId, messages),) = _warningsOfRuns(caplog, [{'duration': 0.5, 'updateInterval': interval}])
+    assert messages == ([_slowIntervalWarning(taskId, interval, 0.5)] if warned else [])
+
+
+def test_a_loop_or_sequence_is_warned_once_per_interval_and_duration(caplog, noSlowIntervalsWarnedYet):
+    slow, other = {'duration': 0.5, 'updateInterval': 1.0}, {'duration': 0.2, 'updateInterval': 1.0}
+    runs = _warningsOfRuns(caplog, [slow, slow, other, slow, other])
+    assert [messages for _, messages in runs] == [
+        [_slowIntervalWarning(runs[0][0], 1.0, 0.5)],
+        [],
+        [_slowIntervalWarning(runs[2][0], 1.0, 0.2)],
+        [],
+        [],
+    ]
