@@ -12,9 +12,11 @@ class RunCurve:
     its final data, on one curve.
 
     Each run gets a new curve; curves with final data stay in the plot until it is cleared. Each
-    curve draws large traces with pyqtgraph's peak auto-downsampling and clip-to-view, so redrawing
-    the settled samples at each call costs about the view's width, not the record's length. While
-    the run is live, the view's x range is held at the whole record's span, if x auto-range was on,
+    curve draws large traces with pyqtgraph's peak auto-downsampling and clip-to-view, so the
+    painted path costs about the view's width. Each showSettled() call still makes pyqtgraph
+    process every settled sample (bounds and downsampling), so a repaint's cost grows with the
+    settled part of the record; the caller's repaint rate limit bounds how often that is paid.
+    While the run is live, the view's x range is held at the whole record's span, if x auto-range was on,
     so the view does not rescale as samples settle; x auto-range is turned back on when the final
     data arrive or the curve is discarded, unless the user changed the x range meanwhile.
 

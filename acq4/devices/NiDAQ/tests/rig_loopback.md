@@ -29,7 +29,8 @@ recordings: with and without partial results (`updateInterval` 0.05 s), at downs
   a failure only with partial results points at the reads made while the run goes on.
 - Watch for DAQmx errors in the output, especially -200284 ("samples not yet available") and
   -200279 (buffer overwritten). Either means the driver does not behave as the read path assumes.
-- Optionally, record the same protocol (AO sine looped back to AI) in TaskRunner on the base branch
-  and on this one, and compare the stored traces; they should match within noise.
+- Optionally, record the same protocol (AO sine looped back to AI) in TaskRunner with this acq4
+  and with a version known to read correctly, and compare the stored traces; they should match
+  within noise.
 
-Report the result (and the DAQ model) on the pull request.
+Report failures, with the DAQ model, on the acq4 issue tracker.
