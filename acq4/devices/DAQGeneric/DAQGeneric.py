@@ -53,12 +53,19 @@ class DataMapping:
     def mapToDaq(self, chan, data):
         scale = self.scale[chan]
         offset = self.offset[chan]
-        return (data * scale) - offset
+        return (_signed(data, scale, offset) * scale) - offset
 
     def mapFromDaq(self, chan, data):
         scale = self.scale[chan]
         offset = self.offset[chan]
-        return (data + offset) * scale
+        return (_signed(data, scale, offset) + offset) * scale
+
+
+def _signed(data, scale, offset):
+    """Return unsigned-integer *data* as int64 if *scale* or *offset* is negative (numpy 2 rejects the mix)."""
+    if isinstance(data, np.ndarray) and data.dtype.kind == 'u' and (scale < 0 or offset < 0):
+        return data.astype(np.int64)
+    return data
 
 
 class ChannelHandle(object):

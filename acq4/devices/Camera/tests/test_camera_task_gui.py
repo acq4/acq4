@@ -116,7 +116,8 @@ def test_final_result_display_unchanged(dock, monkeypatch):
     calls = _recordSetImage(monkeypatch, dock)
     final = CameraTaskResult(makeFrames(3), None)
     dock.handleResult(final, {})
-    assert len(calls) == 1 and calls[0][0] is final.asMetaArray() and calls[0][1] == {}
+    assert len(calls) == 1 and calls[0][0] is final.asArray()
+    assert np.array_equal(calls[0][1]['xvals'], final.frameTimes()[0])
 
 
 def test_none_final_drops_live_image_and_curves(dock):
