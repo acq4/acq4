@@ -39,9 +39,15 @@ class _FakeSuperTask:
         assert (chan, typ) == (CHAN, self.typ)
 
     def rawChannelData(self, chan):
+        """Return the channel's raw buffer, as SuperTask does."""
         return self.raw[:, self.index]
 
+    def readAvailable(self):
+        """Report no newly acquired samples: these tests settle input channels by update()."""
+        return 0
+
     def getResult(self, channel):
+        """Return the channel's whole record and info, as SuperTask.getResult(channel) does."""
         return {
             'data': self.raw.T[self.channelInfo[channel]['index']],
             'info': OrderedDict([('startTime', START), ('numPts', self.numPts), ('rate', RATE), ('type', self.typ)]),
@@ -49,6 +55,8 @@ class _FakeSuperTask:
 
 
 class _FakeParent:
+    """A parent task with no device tasks."""
+
     tasks = {}
 
 
@@ -96,10 +104,12 @@ VALUES = [
 
 
 def valuesId(p):
+    """Return the test id of a VALUES entry."""
     return f"n{p[0]}-ds{p[1]}"
 
 
 def makeCmd(ds, nPts, extra=None):
+    """Return a DAQ task command for *nPts* samples at RATE, downsampled by *ds*, plus *extra*."""
     cmd = {'rate': RATE, 'numPts': nPts, **(extra or {})}
     if ds != 1:
         cmd['downsample'] = ds
@@ -237,6 +247,7 @@ def test_output_waveform_settles_up_front(typ, ds, expected):
     acc = DaqChannelAccumulator('/Dev1/ao0', typ, cmd)
     acc.setOutputWaveform(wave)
     assert acc.nSettled == acc.numOutput
+    assert np.shares_memory(acc.output, wave) == (typ == 'do' or ds == 1)  # only mean-binning copies
     settled = acc.output.copy()
 
     task = makeTask(cmd, typ, wave)

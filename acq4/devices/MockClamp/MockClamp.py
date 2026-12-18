@@ -264,9 +264,9 @@ class MockClampTask(DAQGenericTask):
         ### Do not configure daq until mode is set. Otherwise, holding values may be incorrect.
         DAQGenericTask.configure(self)
 
-    def read(self, npts, rate):
-        ## Called by DAQGeneric to simulate a read-from-DAQ
-        return self.job.result(timeout=30)
+    def read(self, nPts, rate, start, stop, clockStart):
+        """Return samples [start, stop) of the simulated primary signal (a mock DAQ mockFunc)."""
+        return self.job.result(timeout=30)[start:stop]
 
     def write(self, data, dt):
         ## Called by DAQGeneric to simulate a write-to-DAQ

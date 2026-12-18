@@ -19,6 +19,7 @@ EXPOSE = '/Dev1/port0/line3'
 
 @pytest.fixture
 def rig(qtbot):
+    """(manager, MockCamera) with a mock-driver DAQ recording the camera's exposure line."""
     from acq4.devices.MockCamera import MockCamera
 
     dm = FakeManager()
@@ -29,6 +30,7 @@ def rig(qtbot):
 
 
 def cameraCommand(interval=None, triggerMode='Normal'):
+    """Return a task command recording the camera and its exposure channel for NPTS DAQ samples."""
     protocol = {'duration': NPTS / RATE}
     if interval is not None:
         protocol['updateInterval'] = interval
@@ -59,10 +61,12 @@ def test_no_update_interval_gives_the_expected_result(rig, triggerMode):
 
 
 def exposureTrace(result):
+    """Return the exposure channel of camera *result*'s DAQ result as an ndarray."""
     return result.daqResult()['Channel':'exposure'].view(np.ndarray)
 
 
 def onEdges(trace):
+    """Return the indices of *trace*'s rising edges."""
     return np.flatnonzero(np.diff(trace.astype(np.int32)) > 0.5) + 1
 
 
@@ -106,7 +110,7 @@ def test_partials_are_settled_prefixes_of_the_final_result(rig, triggerMode):
 
 
 def test_camera_only_task_gets_partials_on_the_timer(rig):
-    """No DAQ task notifies the emitter, so its timer delivers the frames as they arrive.
+    """The emitter's timer delivers the frames as they arrive.
 
     The task runs for 8 timer intervals, and the first emission always differs from none, so at
     least one arrives however the frames are batched; how many frames each one holds is not fixed.
@@ -120,43 +124,49 @@ def test_camera_only_task_gets_partials_on_the_timer(rig):
 
     command = {'protocol': {'duration': NPTS / RATE, 'updateInterval': 0.05}, 'Camera': {'record': True, 'params': {}}}
     task = ManagerTask(dm, command)
-    notified = []
-    task.notifyPartialData = lambda: notified.append(None)
     task.addPartialResultHandler(handler)
     task.execute(block=False)
     waitUntil(task.isDone)
     final = task.getResult()['Camera']
-    assert notified == []  # every emission came from the timer
     assert len(settled) >= 1 and all(name.startswith(EMITTER_THREAD_PREFIX) for name in threads)
     assert settled == sorted(set(settled))  # an emission only when more frames settled
     assert settled[-1] <= len(final.frames())
 
 
 @pytest.mark.parametrize('interval', [None, 0.05])
-def test_exposure_trace_has_every_frame_pulse(rig, interval):
-    """The recorded exposure trace has a pulse for every frame in the run, read in chunks or not."""
+def test_exposure_trace_has_every_frame_pulse(rig, interval, monkeypatch):
+    """The recorded exposure trace has a pulse for every frame in the run, read in pieces or not."""
+    from acq4.devices.MockCamera.mock_camera import MockCameraTask
+
     dm, cam = rig
+    reads = []  # (start, stop, clockStart) of each mock DAQ read of the exposure channel
+    makeExpWave = MockCameraTask.makeExpWave
+
+    def recordedExpWave(self, numPts, sampleRate, start, stop, clockStart):
+        reads.append((start, stop, clockStart))
+        return makeExpWave(self, numPts, sampleRate, start, stop, clockStart)
+
+    monkeypatch.setattr(MockCameraTask, 'makeExpWave', recordedExpWave)
     task, result = runTask(dm, cameraCommand(interval=interval, triggerMode='TriggerStart'))
     final = result['Camera']
-    daqStart = task.tasks['DAQ'].st.startTime  # the mock exposure trace's sample 0
-    starts = [int((f.info()['time'] - daqStart) * RATE) for f in final.frames()]
+    assert (len(reads) > 1) == (interval is not None)
+    (clockStart,) = {r[2] for r in reads}  # the mock exposure trace's sample 0
+    starts = [int((f.info()['time'] - clockStart) * RATE) for f in final.frames()]
     expected = [i for i in starts if 0 < i < NPTS]
     assert len(expected) >= 4
     np.testing.assert_array_equal(onEdges(exposureTrace(final)), expected)
-    # evaluated again now that the run is over, without the Manager's start time, which a DAQ read
-    # may also lack (devices that start after the DAQ are still starting)
-    task.startTime = None
-    wave = task.tasks['Camera'].makeExpWave(NPTS, RATE)
+    # computed again in one piece now that the run is over: reading in pieces changed nothing
+    wave = makeExpWave(task.tasks['Camera'], NPTS, RATE, 0, NPTS, clockStart)
     np.testing.assert_array_equal(exposureTrace(final), wave)
 
 
-def pulseWave(numPts, sampleRate):
-    """Six 10 ms exposure pulses, every 50 ms from 20 ms."""
+def pulseWave(numPts, sampleRate, start, stop, clockStart):
+    """Samples [start, stop) of six 10 ms exposure pulses, every 50 ms from 20 ms."""
     data = np.zeros(numPts, dtype=np.uint8)
     for k in range(6):
         i0 = int((0.02 + 0.05 * k) * sampleRate)
         data[i0 : i0 + int(0.01 * sampleRate)] = 1
-    return data
+    return data[start:stop]
 
 
 def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
@@ -170,6 +180,7 @@ def test_precise_frame_times_do_not_depend_on_update_interval(rig, monkeypatch):
     partialResult = MockCameraTask.partialResult
 
     def observedPartialResult(self):
+        """Call partialResult(), recording the frames arrived before and after it and its result."""
         before = len(self._future.peekAtResult())
         res = partialResult(self)
         observed.append((before, len(self._future.peekAtResult()), res))
@@ -210,6 +221,7 @@ def test_task_failing_before_the_camera_starts_leaves_no_exposure_log(rig, monke
     dm, cam = rig
 
     def failingConfigure(self):
+        """Fail as a DAQ configure() might."""
         raise RuntimeError('DAQ configure failed')
 
     monkeypatch.setattr(NiDAQTask, 'configure', failingConfigure)
@@ -217,7 +229,7 @@ def test_task_failing_before_the_camera_starts_leaves_no_exposure_log(rig, monke
     with pytest.raises(RuntimeError, match='DAQ configure failed'):
         task.execute(block=False)
     task.tasks['Camera']._future.stop()
-    assert cam._exposureLogs == {}
+    assert cam._exposureLog is None
     assert [r.levelname for r in caplog.records if 'Error in task execution' in r.getMessage()] == ['ERROR']
 
 

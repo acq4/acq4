@@ -9,14 +9,20 @@ from acq4.tests.task_gui_fakes import FakeTaskRunner, disposeDock
 
 
 class _FakeManager:
+    """A Manager with no devices."""
+
     def listDevices(self):
+        """Return no device names."""
         return []
 
 
 class _FakeDev:
+    """The parts of the NiDAQ device its task dock uses."""
+
     dm = _FakeManager()
 
     def name(self):
+        """Return 'DAQ'."""
         return 'DAQ'
 
 
@@ -41,6 +47,7 @@ OLD_STATE = {
 
 @pytest.fixture
 def gui(qtbot):
+    """A NiDAQ task dock in a fake TaskRunner, disposed of after the test."""
     runner = FakeTaskRunner(params={'duration': 0.2})
     gui = NiDAQTask(_FakeDev(), runner)
     gui._runner = runner

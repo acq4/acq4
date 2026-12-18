@@ -59,6 +59,7 @@ class _RecordingDriver:
         self.responses = responses
 
     def __getattr__(self, name):
+        """Return a stand-in for DAQmx function *name* that records its call and returns its response."""
         if name.startswith("__"):
             raise AttributeError(name)
 
@@ -70,10 +71,12 @@ class _RecordingDriver:
         return fn
 
     def names(self):
+        """Return the names of the recorded calls, without the ClearTask of a deleted task."""
         return [c[0] for c in self.calls if c[0] != "ClearTask"]
 
 
 def _task(chanType=PyDAQmx.Val_AI, numChans=2, read=None, sampsPerChan=None):
+    """Return (driver Task, its recording driver) for a task of *numChans* channels of *chanType*; *read* answers its reads."""
     drv = _RecordingDriver({
         "GetTaskNumChans": numChans,
         "GetTaskChannels": ", ".join(f"Dev1/ai{i}" for i in range(numChans)),
@@ -90,6 +93,7 @@ def _task(chanType=PyDAQmx.Val_AI, numChans=2, read=None, sampsPerChan=None):
 
 
 def _fill(handle, n, timeout, fillMode, arr, size, sampsRead):
+    """A DAQmx read stand-in: fill *arr* with 0, 1, 2, ..."""
     arr[...] = np.arange(arr.size).reshape(arr.shape)
 
 

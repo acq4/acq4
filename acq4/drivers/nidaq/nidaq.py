@@ -4,7 +4,7 @@ from inspect import signature
 import PyDAQmx
 import numpy as np
 
-from .base import DAQReadTimeout
+from .base import DAQReadTimeout, checkReadIntoBuffer
 
 DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE = -200284
 
@@ -346,11 +346,7 @@ class Task:
         ValueError
             If *out* has the wrong shape or layout.
         """
-        if out.ndim != 2 or not out.flags.c_contiguous or not out.flags.writeable:
-            raise ValueError("readInto() needs a writeable, C-contiguous (samples, nChans) array")
-        numChans = self.GetTaskNumChans()
-        if out.shape[1] != numChans:
-            raise ValueError(f"readInto() array has {out.shape[1]} columns; task has {numChans} channels")
+        checkReadIntoBuffer(out, self.GetTaskNumChans())
         fName = self._readFunctionName(self.taskType(), out.dtype)
 
         self.SetReadRelativeTo(PyDAQmx.Val_FirstSample)

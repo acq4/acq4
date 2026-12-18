@@ -3,7 +3,6 @@ from typing import Union
 
 import numpy as np
 import scipy
-import threading
 import time
 
 import acq4.util.functions as fn
@@ -88,9 +87,9 @@ class MockCamera(Camera):
         sig[20:40, 20:40] += 1
         sig[sig < 0] = 0
         self.signal = sig
-        # task -> list receiving (time, exposure) for each frame as it is generated; see MockCameraTask
-        self._exposureLogs = {}
-        self._exposureLogsLock = threading.Lock()
+        # the running task's list receiving (time, exposure) of each frame as it is generated, or
+        # None; set and cleared by MockCameraTask
+        self._exposureLog = None
 
         Camera.__init__(self, manager, config, name)  # superclass will call setupCamera when it is ready.
         self.acqBuffer = None
@@ -370,9 +369,10 @@ class MockCamera(Camera):
         if nf == 0:
             return []
         self.lastFrameTime = now + exp
-        with self._exposureLogsLock:
-            for log in self._exposureLogs.values():
-                log.extend((now + i / fps, exp) for i in range(nf))
+        times = [now + i / fps for i in range(nf)]
+        log = self._exposureLog
+        if log is not None:  # before the frames are made, so a DAQ read sees each frame by its time
+            log.extend((t, exp) for t in times)
 
         prof()
         region = self.getParam("region")
@@ -423,7 +423,7 @@ class MockCamera(Camera):
         prof()
 
         self.frameId += 1
-        frames = [{"data": data, "time": now + (i / fps), "id": self.frameId} for i in range(nf)]
+        frames = [{"data": data, "time": t, "id": self.frameId} for t in times]
         prof()
         return frames
 
@@ -605,7 +605,7 @@ class MockCameraTask(CameraTask):
     def getStartOrder(self):
         """Return CameraTask's start order, with the exposure channel's DAQ started after this task.
 
-        start() registers the exposure log, which must exist before the DAQ clock starts.
+        start() sets the camera's exposure log, which must exist before the DAQ clock starts.
         """
         before, after = CameraTask.getStartOrder(self)
         if "exposure" in self._DAQCmd:
@@ -615,55 +615,45 @@ class MockCameraTask(CameraTask):
         return before, after
 
     def start(self):
-        """Register this run's exposure log with the camera, then start the camera task.
+        """Have the camera log this run's frame exposures, then start the camera task.
 
-        Registered here rather than in configure() because only a started task is sure to be stopped,
-        which unregisters it.
+        Set here rather than in configure() because only a started task is sure to be stopped,
+        which clears it. A task reserves its camera, so no other task's log is set meanwhile.
         """
         self._exposures = []
-        with self.dev._exposureLogsLock:
-            self.dev._exposureLogs[self] = self._exposures
+        self.dev._exposureLog = self._exposures
         try:
             CameraTask.start(self)
         except BaseException:
-            self._unregisterExposureLog()
+            self.dev._exposureLog = None
             raise
 
     def stop(self, abort=False):
-        """Stop the camera task, then unregister the exposure log, even if stopping fails."""
+        """Stop the camera task, then stop the camera logging exposures, even if stopping fails."""
         try:
             CameraTask.stop(self, abort=abort)
         finally:
-            self._unregisterExposureLog()
+            self.dev._exposureLog = None
 
-    def _unregisterExposureLog(self):
-        """Stop the camera from logging frames for this task; does nothing if it is not registered."""
-        with self.dev._exposureLogsLock:
-            self.dev._exposureLogs.pop(self, None)
+    def makeExpWave(self, numPts, sampleRate, start, stop, clockStart):
+        """Return samples [start, stop) of a simulated exposure signal: 1 while a frame is exposed.
 
-    def makeExpWave(self, numPts, sampleRate):
-        """Return a simulated exposure signal of *numPts* samples at *sampleRate*: 1 while a frame is exposed.
-
-        The mock DAQ calls this at each read, so a read sees every frame logged so far.
+        A mock DAQ mockFunc: the signal has *numPts* samples at *sampleRate*, sample 0 acquired at
+        time *clockStart*. The mock DAQ asks for samples once they are acquired; frames are logged
+        as they are generated, with times no earlier than that, so each call sees every frame
+        exposed in the samples it covers.
         """
-        data = np.zeros(numPts, dtype=np.uint8)
         if self.fixedFrameCount is None:
-            # sample 0 is when the DAQ clock started, which is before the DAQ's first read
-            start = self.parentTask().tasks[self.dev.getDAQName("exposure")].st.startTime
-            # frames are logged as they are generated, with times no earlier than that, so each read
-            # sees every frame exposed in the samples it covers
-            for t, exp in list(self._exposures):
-                i0 = int((t - start) * sampleRate)
-                i1 = i0 + int((exp - 0.1e-3) * sampleRate)
-                data[max(i0, 0) : max(i1, 0)] = 1
+            # (first sample, length) of each frame's pulse
+            pulses = [(int((t - clockStart) * sampleRate), int((exp - 0.1e-3) * sampleRate)) for t, exp in list(self._exposures)]
         else:
             n = self.fixedFrameCount
-            exp = int((self.dev.getParam("exposure") - 0.1e-3) * sampleRate)
-            minLength = max(numPts - exp, exp * n)
-            for i0 in np.linspace(1, minLength - 2, n, dtype=int):
-                i1 = i0 + exp
-                data[i0:i1] = 1
-
+            length = int((self.dev.getParam("exposure") - 0.1e-3) * sampleRate)
+            minLength = max(numPts - length, length * n)
+            pulses = [(i0, length) for i0 in np.linspace(1, minLength - 2, n, dtype=int)]
+        data = np.zeros(stop - start, dtype=np.uint8)
+        for i0, length in pulses:
+            data[max(i0 - start, 0) : max(i0 + length - start, 0)] = 1
         return data
 
 
