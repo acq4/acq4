@@ -30,9 +30,9 @@ class AnalysisModule(Qt.QWidget):
             {'params', 'cmd', 'result', 'changed'}. 'params', 'cmd' and 'result' are like
             newFrame's, but each device result is a partial result (see
             DeviceTask.partialResult): only its settled part (see its ``settlement``) may be read,
-            and it may be kept and read later. A frame may omit devices. 'changed' is a frozenset
-            of the names of the devices whose partial results changed, as
-            Manager.Task.addPartialResultHandler defines it.
+            it must not be changed, and it may be kept and read later. A frame may omit devices.
+            'changed' is a frozenset of the names of the devices whose partial results changed,
+            as Manager.Task.addPartialResultHandler defines it.
         """
         pass
 
@@ -54,6 +54,7 @@ class AnalysisModule(Qt.QWidget):
         self.stateGroup.setState(state)
         
     def quit(self):
+        """Disconnect from the task runner's signals."""
         try:
             self.pr.sigNewFrame.disconnect(self.newFrame)
         except TypeError:

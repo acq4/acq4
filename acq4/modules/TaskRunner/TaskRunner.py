@@ -69,10 +69,10 @@ class TaskRunner(Module):
     sigTaskPaused = Qt.Signal()
     sigTaskFinished = Qt.Signal()  ## emitted when the task thread exits (end of task, end of sequence, or exit due to error)
     sigNewFrame = Qt.Signal(object)  ## emitted at the end of each individual task
-    sigPartialFrame = Qt.Signal(object)  ## emitted for each partial result while a task runs
+    sigPartialFrame = Qt.Signal(object)  ## a partial frame while a task runs; see AnalysisModule.newPartialFrame
     sigTaskSequenceStarted = Qt.Signal(object)  ## called whenever single task OR task sequence has started
-    ## called at start of EVERY task, including within sequences, before the task executes: a run
-    ## that then fails to start is followed by an error instead of a result
+    ## called at start of EVERY task, including within sequences; its order relative to the run's
+    ## partial frames and result is as TaskThread.runOnce describes
     sigTaskStarted = Qt.Signal(object)
     sigTaskChanged = Qt.Signal(object, object)
 
@@ -118,7 +118,9 @@ class TaskRunner(Module):
         ])
 
         self._failedPartialDocks = set()  # docks whose handlePartialResult() raised this run
-        self._partialRepaints = {}  # {dock name: RepaintThrottle passing it the newest partial}
+        self._pendingPartials = {}  # {dock name: (newest partial result, params)} not yet shown
+        # one throttle for every dock, so the repaint rate is limited for the whole window
+        self._partialRepaint = RepaintThrottle(self._showPendingPartials, parent=self)
         self._acceptPartialFrames = False  # False from clearDocks() until the next run starts
 
         try:
@@ -439,10 +441,7 @@ class TaskRunner(Module):
         # partial frames of the running task already queued to the GUI thread may still arrive;
         # they belong to no dock, so drop them until the next run starts
         self._acceptPartialFrames = False
-        for throttle in self._partialRepaints.values():
-            throttle.cancel()
-            throttle.deleteLater()
-        self._partialRepaints = {}
+        self._dropPendingPartials()
 
         for d in list(self.analysisDocks.keys()):
             self.removeAnalysisDock(d)
@@ -463,7 +462,7 @@ class TaskRunner(Module):
         'continuous': False,
         'duration': 0.2,
         'liveUpdate': False,
-        'liveUpdateInterval': 0.05,
+        'liveUpdateInterval': 1 / MAX_REPAINT_RATE,  # the spin box's lower bound
         'leadTime': 0.01,
         'loop': False,
         'loopCycleTime': 0.3,
@@ -472,6 +471,7 @@ class TaskRunner(Module):
     }
 
     def newTask(self):
+        """Stop any run, clear the docks and start an empty task with the default protocol settings."""
         self.stopSequence()
         self.stopSingle()
 
@@ -490,6 +490,7 @@ class TaskRunner(Module):
         self.updateSeqParams()
 
     def loadTask(self, handle):
+        """Stop any run and load the task file *handle*: its protocol settings (defaults for keys the file lacks), docks and analysis modules."""
         prof = Profiler('TaskRunner.loadTask', disabled=True)
         try:
             Qt.QApplication.setOverrideCursor(Qt.QCursor(Qt.Qt.WaitCursor))
@@ -702,6 +703,11 @@ class TaskRunner(Module):
         return future
 
     def generateTask(self, dh, params=None, progressDlg=None):
+        """Return the Manager task command for one run with sequence parameters *params*, storing into *dh* if not None.
+
+        The protocol's 'liveUpdate' and 'liveUpdateInterval' GUI settings become its
+        'updateInterval' (None when live updates are off).
+        """
         # prof = Profiler("Generate Task: %s" % str(params))
         ## Never put {} in the function signature
         if params is None:
@@ -831,8 +837,7 @@ class TaskRunner(Module):
         # a run is starting and none of its partial frames has been handled yet
         self._acceptPartialFrames = True
         self._failedPartialDocks = set()
-        for throttle in self._partialRepaints.values():
-            throttle.cancel()
+        self._dropPendingPartials()
 
         cur = 'Current iteration:\n'
         plist = self.ui.sequenceParamList.listParams()
@@ -863,8 +868,7 @@ class TaskRunner(Module):
         for d in frame['result']:
             try:
                 if d != 'protocol':
-                    if d in self._partialRepaints:
-                        self._partialRepaints[d].cancel()
+                    self._pendingPartials.pop(d, None)
                     self.docks[d].widget().handleResult(frame['result'][d], frame['params'])
                     prof.mark('finished %s' % d)
             except:
@@ -888,40 +892,40 @@ class TaskRunner(Module):
         """Pass a partial frame's results to the device docks, then emit sigPartialFrame.
 
         Each changed device's dock gets the newest of its partial results, though not necessarily
-        every one. A dock whose handlePartialResult() raises is logged and gets no more partials
-        this run. Frames arriving after clearDocks() and before the next run starts (from a run
-        stopped by loading another task) are dropped.
+        every one; the docks with new partial results are repainted together, at most
+        MAX_REPAINT_RATE times per second for all of them. A dock whose handlePartialResult()
+        raises is logged and gets no more partials this run. Frames arriving after clearDocks()
+        and before the next run starts (from a run stopped by loading another task) are dropped.
 
         Parameters
         ----------
         frame : dict
-            {'params', 'cmd', 'result', 'changed'}, where 'result' holds the running task's partial
-            results and 'changed' names the devices whose partial results changed, as
-            Manager.Task.addPartialResultHandler defines it.
+            A partial frame, as AnalysisModule.newPartialFrame describes it.
         """
         if not self._acceptPartialFrames:
             return
         params = frame['params']
         for d in frame['changed']:
             if d not in self._failedPartialDocks:
-                self._partialRepaintThrottle(d).submit(frame['result'][d], params)
+                self._pendingPartials[d] = (frame['result'][d], params)
+        if self._pendingPartials:
+            self._partialRepaint.submit()
         self.sigPartialFrame.emit(frame)
 
-    def _partialRepaintThrottle(self, d):
-        """Return the RepaintThrottle that passes dock *d* its partial results, creating it on first use."""
-        throttle = self._partialRepaints.get(d)
-        if throttle is None:
-            throttle = RepaintThrottle(functools.partial(self._showPartialResult, d), parent=self)
-            self._partialRepaints[d] = throttle
-        return throttle
+    def _dropPendingPartials(self):
+        """Drop the partial results not yet shown, and the repaint scheduled for them."""
+        self._pendingPartials = {}
+        self._partialRepaint.cancel()
 
-    def _showPartialResult(self, d, result, params):
-        """Pass dock *d* a partial result; if it raises, log it and pass it no more this run."""
-        try:
-            self.docks[d].widget().handlePartialResult(result, params)
-        except Exception:
-            self._failedPartialDocks.add(d)
-            logger.exception(f"Error while handling partial result from device '{d}'; no more this run")
+    def _showPendingPartials(self):
+        """Pass each dock with a pending partial result the newest one, as handlePartialFrame() describes."""
+        pending, self._pendingPartials = self._pendingPartials, {}
+        for d, (result, params) in pending.items():
+            try:
+                self.docks[d].widget().handlePartialResult(result, params)
+            except Exception:
+                self._failedPartialDocks.add(d)
+                logger.exception(f"Error while handling partial result from device '{d}'; no more this run")
 
     def loop(self):
         """Run one iteration when in loop mode"""
@@ -1046,11 +1050,9 @@ class Task:
 class TaskThread(Thread):
     sigPaused = Qt.Signal()
     sigNewFrame = Qt.Signal(object)
-    sigPartialFrame = Qt.Signal(object)  # {'params', 'cmd', 'result', 'changed'}; emitted on a non-GUI thread
+    sigPartialFrame = Qt.Signal(object)  # see AnalysisModule.newPartialFrame; emitted on a non-GUI thread
     sigExitFromError = Qt.Signal()
-    # (params) emitted before each run's execute(), so it precedes the run's partial frames; a run
-    # that then fails to configure or start is followed by an error instead of sigNewFrame
-    sigTaskStarted = Qt.Signal(object)
+    sigTaskStarted = Qt.Signal(object)  # (params); see runOnce
 
     def __init__(self, ui):
         Thread.__init__(self, name="TaskRunner_Thread")
@@ -1123,7 +1125,8 @@ class TaskThread(Thread):
 
         sigTaskStarted is emitted before the task executes, then, if the protocol has an
         updateInterval, sigPartialFrame for each partial-result delivery while it runs, and
-        sigNewFrame with its result once it finishes (not if it is aborted).
+        sigNewFrame with its result once it finishes (not if it is aborted). A run that fails to
+        configure or start is followed by an error instead of sigNewFrame.
         """
         # good time to collect garbage
         if self.ui._reduceMemoryUsage:

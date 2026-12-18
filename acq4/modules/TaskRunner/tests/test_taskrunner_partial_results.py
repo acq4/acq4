@@ -15,6 +15,7 @@ from acq4.modules.TaskRunner.TaskRunner import TaskRunner, TaskThread
 from acq4.modules.TaskRunner.analysisModules.AnalysisModule import AnalysisModule
 from acq4.tests.task_fakes import FakeDevice, FakeManager, Snapshot
 from acq4.util import Qt
+from acq4.util.repaint_throttle import MAX_REPAINT_RATE
 from acq4.Manager import EMITTER_THREAD_PREFIX
 
 taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
@@ -23,7 +24,7 @@ taskRunnerModule = importlib.import_module("acq4.modules.TaskRunner.TaskRunner")
 # ---- stand-ins -------------------------------------------------------------------------------
 
 class _StreamingDeviceTask(DeviceTask):
-    """Acquires nPartials chunks on its own reader thread, notifying its task after each.
+    """Acquires nPartials chunks on its own thread; the task's emitter polls it for them.
 
     Finishes once a partial result with every chunk was collected (or failed), so every run emits.
     """
@@ -47,7 +48,7 @@ class _StreamingDeviceTask(DeviceTask):
         return Snapshot({'ch': n})
 
     def start(self):
-        """Start the reader thread."""
+        """Start the acquiring thread."""
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
 
@@ -61,13 +62,16 @@ class _StreamingDeviceTask(DeviceTask):
             self._collected.wait(5)
 
     def isDone(self):
+        """Return True once the acquiring thread has finished."""
         return not self._reader.is_alive()
 
     def stop(self, abort=False):
+        """Wait for the acquiring thread to finish."""
         if self._reader is not None:
             self._reader.join(5)
 
     def getResult(self):
+        """Return this task's result object."""
         return self.result
 
 
@@ -88,16 +92,19 @@ class _FakeManager(FakeManager):
 
     # TaskRunner / UiState
     def listDevices(self):
+        """Return no devices: the tests add docks by hand."""
         return []
 
     def readConfigFile(self, fileName, missingOk=True):
+        """Return the config written to *fileName*, or {}."""
         return self.files.get(fileName, {})
 
     def writeConfigFile(self, data, fileName):
+        """Keep *data* as *fileName*'s config, in memory."""
         self.files[fileName] = data
 
     def moduleHasQuit(self, mod):
-        pass
+        """Do nothing: no module registry."""
 
 
 class _RecordingTaskGui(TaskGui):
@@ -108,17 +115,22 @@ class _RecordingTaskGui(TaskGui):
         self.cmd = cmd or {}
         self.fail = fail
         self.partials = []
+        self.partialTimes = []  # time.perf_counter() at each handlePartialResult()
         self.results = []
 
     def handlePartialResult(self, result, params):
+        """Record the partial result and its time; raise if *fail*."""
         self.partials.append((result, params))
+        self.partialTimes.append(time.perf_counter())
         if self.fail:
             raise RuntimeError("dock failure")
 
     def handleResult(self, result, params):
+        """Record the final result."""
         self.results.append((result, params))
 
     def generateTask(self, params):
+        """Return a copy of *cmd* as this device's command."""
         return dict(self.cmd)
 
 
@@ -158,6 +170,7 @@ def _runThread(qtbot, manager, cmd):
     rec = SimpleNamespace(partials=[], partialThreads=set(), frames=[])
 
     def onPartial(frame):
+        """Record the partial frame and the thread it was emitted on."""
         rec.partials.append(frame)
         rec.partialThreads.add(threading.current_thread().name)
 
@@ -210,7 +223,7 @@ def test_task_thread_partial_failure_is_logged_and_the_final_frame_arrives(qtbot
     with caplog.at_level(logging.ERROR, logger='acq4'):
         rec = _runThread(qtbot, manager, _cmd({'updateInterval': 0.05}, nPartials=3, failPartial=True))
     (record,) = caplog.records
-    assert record.getMessage() == "Partial results stopped for this run"
+    assert record.getMessage().endswith(": partial results stopped for this run")
     assert str(record.exc_info[1]) == "partial failure"
     assert rec.partials == []
     assert rec.frames[0]['result']['Dev'] is manager.tasks[0].tasks['Dev'].result
@@ -307,6 +320,22 @@ def test_only_the_docks_of_changed_devices_are_repainted(qtbot, runner):
     qtbot.wait(150)
     assert a.partials == [(0, {'i': 0})]
     assert b.partials == [(1, {'i': 1})]
+
+
+def test_docks_share_one_repaint_rate(qtbot, runner):
+    """Docks with new partials are repainted together, at most MAX_REPAINT_RATE times per second in all."""
+    a = _addDock(runner, 'A', _RecordingTaskGui(runner))
+    b = _addDock(runner, 'B', _RecordingTaskGui(runner))
+    runner.taskStarted({})
+    runner.handlePartialFrame(_sigFrame(0, changed={'A'}, A=0, B=0))
+    qtbot.waitUntil(lambda: len(a.partials) == 1, timeout=1000)
+    runner.handlePartialFrame(_sigFrame(1, changed={'B'}, A=0, B=1))
+    runner.handlePartialFrame(_sigFrame(2, changed={'A'}, A=2, B=1))
+    qtbot.waitUntil(lambda: len(a.partials) == 2 and len(b.partials) == 1, timeout=1000)
+    assert a.partials[1] == (2, {'i': 2}) and b.partials == [(1, {'i': 1})]
+    interval = 1 / MAX_REPAINT_RATE
+    assert abs(a.partialTimes[1] - b.partialTimes[0]) < interval / 2  # one repaint for both
+    assert b.partialTimes[0] - a.partialTimes[0] >= interval * 0.9  # not sooner than the rate allows
 
 
 def test_dock_gets_the_newest_of_a_burst_of_partials(qtbot, runner):
@@ -409,10 +438,12 @@ def test_run_single_end_to_end(qtbot, runner, monkeypatch):
     execute = ManagerTask.execute
 
     def emitting(self, *args):
+        """Emit the partial frame as TaskThread does, then signal that the first one was emitted."""
         emitPartialFrame(self, *args)
         firstPartial.set()
 
     def executing(self, *args, **kwargs):
+        """Execute as Manager.Task does, then return only once a partial frame was emitted."""
         execute(self, *args, **kwargs)
         assert firstPartial.wait(5)
 
@@ -447,6 +478,7 @@ class _RecordingAnalysis(AnalysisModule):
         self.partials = []
 
     def newPartialFrame(self, frame):
+        """Record the frame."""
         self.partials.append(frame)
 
 

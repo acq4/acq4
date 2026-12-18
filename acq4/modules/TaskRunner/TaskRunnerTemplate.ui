@@ -239,9 +239,6 @@ the task ends.</string>
        <property name="toolTip">
         <string>Interval between result updates while the task runs.</string>
        </property>
-       <property name="value">
-        <double>0.050000000000000</double>
-       </property>
       </widget>
      </item>
      <item row="3" column="2" colspan="2">

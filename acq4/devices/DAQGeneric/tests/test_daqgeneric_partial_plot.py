@@ -72,6 +72,10 @@ def test_curve_shows_the_settled_data(dock):
         (curve,) = _curves(dock.channels[ch])
         assertShowsSettled(curve, result, ch, n)
         assert pg.mkPen(curve.opts['pen']) == PEN
+        # the live curve redraws the growing record at a cost set by the view, not the record
+        assert curve.opts['autoDownsample'] is True
+        assert curve.opts['downsampleMethod'] == 'peak'
+        assert curve.opts['clipToView'] is True
 
 
 def test_one_curve_shows_the_partials_then_the_final_data(dock):
@@ -105,6 +109,17 @@ def test_live_view_holds_the_record_span_until_the_final_data(dock):
 
     dock.handleResult(run.final(), {})
     assert vb.autoRangeEnabled()[0]
+
+
+def test_a_zoom_during_the_run_is_kept_after_the_final_data(dock):
+    vb = dock.channels['In0'].plot.getViewBox()
+    run = _run(['In0', 'In1'])
+    dock.handlePartialResult(run.partial(In0=100), {})
+    vb.setXRange(0.01, 0.02, padding=0)  # the user zooms while the run is live
+    dock.handlePartialResult(run.partial(In0=500), {})
+    dock.handleResult(run.final(), {})
+    assert not vb.autoRangeEnabled()[0]
+    assert vb.viewRange()[0] == [0.01, 0.02]
 
 
 def test_run_without_a_result_gives_back_x_auto_range(dock):

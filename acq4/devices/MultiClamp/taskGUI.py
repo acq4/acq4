@@ -188,6 +188,7 @@ class MultiClampTaskGui(TaskGui):
         self.runCurve.discard()
         
     def taskStarted(self, params):
+        """Start a run: drop the last run's live curve if it got no result, and draw the run's command waveform in green."""
         self.runCurve.discard()  # left over if the last run ended without a result
         ## Draw green trace for current command waveform
         if self.currentCmdPlot is not None:

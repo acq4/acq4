@@ -27,9 +27,11 @@ class FakeTaskRunner(Qt.QObject):
         self.params = dict(params or {})
 
     def getDevice(self, name):
+        """Return the dock registered as device *name*, or None."""
         return self.devices.get(name)
 
     def getParam(self, name):
+        """Return task parameter *name*."""
         return self.params[name]
 
 
@@ -43,6 +45,7 @@ class FakeDaqDock(Qt.QObject):
         self._state = {'rate': rate, 'numPts': numPts}
 
     def currentState(self):
+        """Return {'rate', 'numPts'} of the record."""
         return dict(self._state)
 
 
@@ -60,12 +63,15 @@ class FakeDaqDevice(Qt.QObject):
         self._DGConfig = config
 
     def name(self):
+        """Return the device name."""
         return self._name
 
     def getDAQName(self, ch):
+        """Return 'DAQ', every channel's DAQ."""
         return 'DAQ'
 
     def getChanHolding(self, ch):
+        """Return 0.0, every channel's holding value."""
         return 0.0
 
 
