@@ -6,7 +6,7 @@ from scipy import stats
 from MetaArray import MetaArray
 from acq4.Manager import getManager
 from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
-from acq4.devices.NiDAQ.nidaq import NiDAQ
+from acq4.devices.NiDAQ.accumulator import downsampleWaveform
 from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
 from acq4.util.HelpfulException import HelpfulException
@@ -837,10 +837,8 @@ class LaserTask(DAQGenericTask):
                 
 
         DAQGenericTask.__init__(self, dev, cmd['daqProtocol'], parentTask)
-        self._laserResult = None
         
     def configure(self):
-        self._laserResult = None
         ##  Get rate: first get name of DAQ, then ask the DAQ task for its rate
         daqName, ch = self.dev.getDAQName()
         if daqName is None:
@@ -908,18 +906,10 @@ class LaserTask(DAQGenericTask):
         DAQGenericTask.configure(self) ## DAQGenericTask will use self.cmd['daqProtocol']
         
     def getResult(self):
-        """Return the DAQ result with the power or switch waveform appended; repeated calls return the same object."""
-        if self._laserResult is None:
-            self._laserResult = self._makeResult()
-        return self._laserResult
+        """Return the DAQ result with the power or switch command waveform appended as a row, and the laser's info.
 
-    def partialResult(self):
-        return None  # getResult() returns a new object, not the DAQ result
-
-    def settleSpecs(self):
-        return {}
-
-    def _makeResult(self):
+        DAQGenericTask gives no partial results to a subclass that changes getResult() like this.
+        """
         ## getResult from DAQGeneric, then add in command waveform
         result = DAQGenericTask.getResult(self)
         if result is None:
@@ -932,13 +922,14 @@ class LaserTask(DAQGenericTask):
         for ch in ['shutter', 'qSwitch', 'pCell']:
             if ch in daqInfo:
                 ds = daqInfo[ch].get('downsampling', 1)
+                chanType = self.dev._DGConfig[ch]['type']  # the appended row is downsampled like this channel
                 break
         
         if 'powerWaveform' in self.cmd:
             ## downsample power waveform to match other channels
             power = self.cmd['powerWaveform']
             if ds > 1:
-                power = NiDAQ.meanResample(power, ds)
+                power = downsampleWaveform(power, chanType, int(ds))
             arr = np.append(arr, power[np.newaxis, :], axis=0)
             
             #result = np.append(result, self.cmd['powerWaveform'][np.newaxis, :], axis=0)
@@ -946,7 +937,7 @@ class LaserTask(DAQGenericTask):
         elif 'switchWaveform' in self.cmd:
             switch = self.cmd['switchWaveform']
             if ds > 1:
-                switch = NiDAQ.meanResample(switch, ds)
+                switch = downsampleWaveform(switch, chanType, int(ds))
             arr = np.append(arr, switch[np.newaxis, :], axis=0)
             #result = np.append(result, self.cmd['switchWaveform'][np.newaxis, :], axis=0)
             result._info[0]['cols'].append({'name': 'switch'})

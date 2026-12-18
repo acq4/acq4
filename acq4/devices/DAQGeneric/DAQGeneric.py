@@ -4,8 +4,8 @@ from typing import Optional
 
 import numpy as np
 
-from MetaArray import MetaArray, axis
-from acq4.devices.DAQGeneric.resultAccumulator import ResultAccumulator, ResultColumn
+from MetaArray import MetaArray
+from acq4.devices.daq_result import ResultAccumulator, ResultColumn
 from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
 from acq4.devices.Device import Device, DeviceTask
 from acq4.util import Qt
@@ -280,6 +280,13 @@ class DAQGeneric(Device):
 
 
 class DAQGenericTask(DeviceTask):
+    """A task that records and drives a DAQGeneric device's channels through its DAQ tasks.
+
+    Subclasses add to the final result's info by extending _resultInfo(). A subclass that
+    overrides getResult() gets no partial results unless it also overrides partialResult() to
+    match.
+    """
+
     def __init__(self, dev, cmd, parentTask):
         DeviceTask.__init__(self, dev, cmd, parentTask)
         self.daqTasks = {}
@@ -287,7 +294,7 @@ class DAQGenericTask(DeviceTask):
         self._DAQCmd = cmd
         ## Stores the list of channels that will generate or acquire buffered samples
         self.bufferedChannels = []
-        self._resultAcc = ResultAccumulator(self._resultColumns, self._resultInfo, dev.logger)
+        self._resultAcc = None  # the task's ResultAccumulator, once _accumulator() built it
 
     def getConfigOrder(self):
         """return lists of devices that should be configured (before, after) this device"""
@@ -295,17 +302,18 @@ class DAQGenericTask(DeviceTask):
         return [], list(daqs)  ## this device should be configured before its DAQs
 
     def configure(self):
+        """Start a run: read the mapping and units, and preset or record channel values."""
         ## Record initial state or set initial value
         ## NOTE:
         ## Subclasses should call this function only _after_ making any changes that will affect the mapping between
         ## physical values and channel voltages.
 
         prof = Profiler('DAQGenericTask.configure', disabled=True)
-        self._resultAcc.reset()
-        self.daqTasks = {}  # createChannels() fills this once per DAQ board
-        self.bufferedChannels = []
         self.mapping = self.dev.getMapping(chans=list(
             self._DAQCmd.keys()))  ## remember the mapping so we can properly translate data after it has been returned
+        ## units of every result column, read here because device overrides of getChanUnits() may access hardware
+        channels = self.dev.listChannels()
+        self._chanUnits = {ch: self.getChanUnits(ch) for ch in self._DAQCmd if ch in channels}
 
         self.initialState = {}
         self.holdingVals = {}
@@ -336,6 +344,10 @@ class DAQGenericTask(DeviceTask):
         prof.finish()
 
     def createChannels(self, daqTask):
+        """Add this device's commanded channels that belong to *daqTask*'s DAQ to it, recording the buffered ones.
+
+        Called once per DAQ task of the run, after configure(); adds to daqTasks and bufferedChannels.
+        """
         ## Is this the correct DAQ device for any of my channels?
         ## create needed channels + info
         ## write waveform to command channel if needed
@@ -377,7 +389,6 @@ class DAQGenericTask(DeviceTask):
                     cmdData[cmdData > 0] = 0xFFFFFFFF
 
                 daqTask.addChannel(chConf['channel'], chConf['type'], **self._DAQCmd[ch].get('lowLevelConf', {}))
-                self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask  ## remember task so we can stop it later on
                 daqTask.setWaveform(chConf['channel'], cmdData)
             elif chConf['type'] == 'ai':
@@ -386,11 +397,9 @@ class DAQGenericTask(DeviceTask):
                 # mode = chConf['channel'][2]
                 daqTask.addChannel(chConf['channel'], chConf['type'], mode=mode,
                                    **self._DAQCmd[ch].get('lowLevelConf', {}))
-                self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask  ## remember task so we can stop it later on
             elif chConf['type'] == 'di':
                 daqTask.addChannel(chConf['channel'], chConf['type'], **self._DAQCmd[ch].get('lowLevelConf', {}))
-                self._resultAcc.track(daqTask, chConf['channel'])
                 self.daqTasks[ch] = daqTask  ## remember task so we can stop it later on
 
     def getChanUnits(self, chan):
@@ -426,57 +435,61 @@ class DAQGenericTask(DeviceTask):
                 prof(f'reset to holding {ch}')
 
     def getResult(self) -> Optional[MetaArray]:
-        """Return the recorded channels as a TaskResultArray, or None if no channels were buffered.
+        """Return the recorded channels as a MetaArray, or None if no channels were buffered.
 
-        Returns the object partialResult() returned, completed; repeated calls return it again.
+        Each call returns a new MetaArray over the run's result buffer, with a complete
+        ``settlement`` (see ResultAccumulator.getResult).
         """
-        return self._resultAcc.getResult()
+        return self._accumulator().getResult(self._resultInfo)
 
     def partialResult(self):
-        return self._resultAcc.partialResult()
+        """Return the recorded channels settled so far as a read-only MetaArray with a ``settlement``.
 
-    def settleSpecs(self):
-        return self._resultAcc.settleSpecs()
+        Returns None if no channels are buffered, or if the task's class overrides getResult() but
+        not partialResult(), as its partial results would not match its final result.
+        """
+        cls = type(self)
+        if cls.getResult is not DAQGenericTask.getResult and cls.partialResult is DAQGenericTask.partialResult:
+            return None
+        return self._accumulator().partialResult()
 
-    def _resultColumns(self, final):
+    def _accumulator(self):
+        """Return the task's ResultAccumulator, building it at the first result call.
+
+        Not built in configure(), which runs before the DAQ tasks are configured (see
+        getConfigOrder), nor in start(), which subclasses may override without calling it.
+        """
+        if self._resultAcc is None:
+            self._resultAcc = ResultAccumulator(self._resultColumns())
+        return self._resultAcc
+
+    def _resultColumns(self):
         """Return a ResultColumn per buffered channel, in result order.
 
-        Unless *final*, units are the configured ones: device getChanUnits() overrides may read hardware.
+        Runs once, at the first result call: with partial results on, on the emitter thread while
+        the devices run, which is why the units are read in configure() rather than here.
         """
-        columns = []
-        for ch in dict.fromkeys(self.bufferedChannels):
-            if final:
-                units = self.getChanUnits(ch)
-            elif 'units' in self._DAQCmd[ch]:
-                units = self._DAQCmd[ch]['units']
-            else:
-                units = DAQGeneric.getChanUnits(self.dev, ch)
-            columns.append(ResultColumn(
+        return [
+            ResultColumn(
                 name=ch,
-                units=units,
+                units=self._chanUnits[ch],
                 daqTask=self.daqTasks[ch],
                 channel=self.dev._DGConfig[ch]['channel'],
-                mapping=functools.partial(self._mapFromDaq, ch),
-            ))
-        return columns
+                mapping=functools.partial(self.mapping.mapFromDaq, ch),  ## scale/offset/invert
+            )
+            for ch in self.bufferedChannels
+        ]
 
-    def _mapFromDaq(self, ch, data):
-        return self.mapping.mapFromDaq(ch, data)  ## scale/offset/invert
+    def _resultInfo(self, infos):
+        """Return the result's metadata (info[-1]), given ResultAccumulator's per-channel DAQ *infos*.
 
-    def _resultInfo(self, result):
-        """Return the result's MetaArray info, given ResultAccumulator's per-channel *result* dict."""
-        meta = result[list(result.keys())[0]]['info']
-        rate = meta['rate']
-        nPts = meta['numPts']
-        ## Create an array of time values
-        timeVals = np.linspace(0, float(nPts - 1) / float(rate), nPts)
-
-        cols = [(x, result[x]['units']) for x in result]
-
+        Runs in getResult(), on whichever thread stops the task, after the devices have stopped;
+        overrides should use state recorded in configure() rather than query hardware.
+        """
         daqState = OrderedDict()
         for ch in self.dev._DGConfig:
-            if ch in result:
-                daqState[ch] = result[ch]['info']
+            if ch in infos:
+                daqState[ch] = infos[ch]
             else:
                 daqState[ch] = {}
 
@@ -484,16 +497,13 @@ class DAQGenericTask(DeviceTask):
             if self.dev._DGConfig[ch]['type'] in ['ao', 'do']:
                 daqState[ch]['holding'] = self.holdingVals[ch]
 
-        info = [axis(name='Channel', cols=cols), axis(name='Time', units='s', values=timeVals)] + [
-            {'DAQ': daqState}]
-
         protInfo = self._DAQCmd.copy()  ## copy everything but the command arrays and low-level configuration info
         for ch in protInfo:
+            protInfo[ch] = protInfo[ch].copy()
             protInfo[ch].pop('command', None)
             protInfo[ch].pop('lowLevelConf', None)
-        info[-1]['Protocol'] = protInfo
 
-        return info
+        return {'DAQ': daqState, 'Protocol': protInfo}
 
     def storeResult(self, dirHandle):
         DeviceTask.storeResult(self, dirHandle)

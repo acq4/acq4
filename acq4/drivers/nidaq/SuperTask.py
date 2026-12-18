@@ -1,24 +1,27 @@
-import logging
-import threading
 from collections import OrderedDict
 
 import numpy as np
 import time
 
 from acq4.util import ptime
-from .base import DAQReadTimeout
 
 try:
     from PyDAQmx import DAQException
 except (NotImplementedError, ImportError):
     DAQException = Exception
 
-logger = logging.getLogger(__name__)
+_READ_TIMEOUT = 10.0  # s; how long read() waits for the samples not yet read, as the driver's read() does
+RAW_DTYPES = {"ai": np.float64, "di": np.uint32}  # input task type -> raw buffer dtype
 
-_READ_TICK = 0.1  # s; reader's read timeout, i.e. how often it checks for a stop request
-_READER_JOIN_TIMEOUT = 5.0  # s; covers one read tick plus one chunk-handler call
-_FINAL_READ_TIMEOUT = 10.0  # s; end-of-task read of samples the reader did not get to
-_RAW_DTYPES = {"ai": np.float64, "di": np.uint32}  # input task type -> raw buffer dtype
+
+class _RawInput:
+    """One input task's raw buffer for a run, and how many of its samples were read into it."""
+
+    __slots__ = ("buffer", "nRead")
+
+    def __init__(self, buffer):
+        self.buffer = buffer  # (nPts, nChans)
+        self.nRead = 0
 
 
 class SuperTask:
@@ -34,14 +37,7 @@ class SuperTask:
         self.triggerChannel = None
         self.result = None
         self.numPts = None
-        self.raw = {}  # input task key -> (nPts, nChans) buffer, filled as samples are read
-        self._samplesRead = {}  # input task key -> samples read into raw this run
-        self._rawUsed = False
-        self._chunkSize = None
-        self._chunkHandler = None
-        self._readerThread = None
-        self._stopReader = threading.Event()
-        self._finishReader = threading.Event()
+        self._inputs = {}  # input task key -> _RawInput, allocated by start()
 
     def absChanName(self, chan):
         parts = chan.lstrip("/").split("/")
@@ -243,57 +239,95 @@ class SuperTask:
                 # print "%s CfgSampClkTiming('', %f, Val_Rising, Val_FiniteSamps, %d)" % (str(k), rate, nPts)
                 self.tasks[k].CfgSampClkTiming("", rate, self.daq.Val_Rising, self.daq.Val_FiniteSamps, nPts)
 
-        self._allocateRaw()
-
     def _inputKeys(self):
-        return [k for k in self.tasks if k[1] in _RAW_DTYPES]
+        """Return the keys (device, type) of the input tasks, the ones read into raw buffers."""
+        return [k for k in self.tasks if k[1] in RAW_DTYPES]
 
     def _allocateRaw(self):
-        self.raw = {}
-        self._samplesRead = {}
+        """Give each input task a new, unread raw buffer of numPts samples."""
+        self._inputs = {}
         for key in self._inputKeys():
-            nChans = len(self.taskInfo[key]["chans"])
-            self.raw[key] = np.empty((self.numPts, nChans), dtype=_RAW_DTYPES[key[1]])
-            self._samplesRead[key] = 0
+            nChans = self.tasks[key].GetTaskNumChans()  # a ranged channel string adds several
+            self._inputs[key] = _RawInput(np.empty((self.numPts, nChans), dtype=RAW_DTYPES[key[1]]))
 
-    def setChunkHandler(self, chunkSize, handler):
-        """Have a reader thread call ``handler(nAcquired)`` each time *chunkSize* more samples are read.
+    def _readTo(self, key, i1, timeout):
+        """Read input task *key*'s samples from the first unread one up to *i1* into its raw buffer.
 
-        *nAcquired* is the number of samples now valid in every input channel's raw buffer.
-        The handler runs on the reader thread; if it raises, the error is logged and it is not
-        called again this run. Call after configureClocks() and before start(); None disables.
+        Each sample is read once: the read count advances only once the read succeeded.
+        *timeout* is the driver read's, in seconds.
         """
-        if handler is not None and int(chunkSize) < 1:
-            raise ValueError(f"chunkSize must be at least 1 (got {chunkSize})")
-        self._chunkSize = None if handler is None else int(chunkSize)
-        self._chunkHandler = handler
+        raw = self._inputs[key]
+        if i1 > raw.nRead:
+            self.tasks[key].readInto(raw.buffer[raw.nRead : i1], raw.nRead, timeout)
+            raw.nRead = i1
+
+    def readAvailable(self):
+        """Read every input sample acquired so far that is not yet read, without waiting for more.
+
+        Call between start() and stop(), one call at a time, not overlapping read(). Reads only
+        samples DAQmx reports as acquired (its TotalSampPerChanAcquired, which does not depend on
+        the read position settings), each sample once.
+
+        Returns
+        -------
+        int
+            The number of samples now valid at the start of every input channel's raw buffer
+            (rawChannelData()); 0 before start().
+        """
+        for key, raw in self._inputs.items():
+            if raw.nRead < self.numPts:
+                acquired = int(self.tasks[key].GetReadTotalSampPerChanAcquired())
+                self._readTo(key, min(acquired, self.numPts), 0.0)  # acquired already, so no wait
+        return min((raw.nRead for raw in self._inputs.values()), default=0)
 
     def rawChannelData(self, chan):
         """Return input channel *chan*'s full-length (nPts) raw buffer as a 1-D view.
 
-        Samples before samplesAcquired() are valid; later ones are written as they are read.
+        The samples before the count readAvailable() last returned are valid, and all of them
+        after read(); the rest are written as they are read. start() allocates the buffers.
+
+        Parameters
+        ----------
+        chan : str
+            An input channel name, as passed to addChannel().
+
+        Returns
+        -------
+        ndarray
+            A view of the buffer, not a copy.
+
+        Raises
+        ------
+        ValueError
+            If *chan* is not an input channel, or the task was not started.
         """
         info = self.channelInfo[self.absChanName(chan)]
-        if info["task"] not in self.raw:
-            raise ValueError(f"{chan} has no raw buffer (not an input channel, or clocks not configured)")
-        return self.raw[info["task"]][:, info["index"]]
+        if info["task"] not in self._inputs:
+            raise ValueError(f"{chan} has no raw buffer (not an input channel, or not started)")
+        return self._inputs[info["task"]].buffer[:, info["index"]]
 
     def outputChannelData(self, chan):
-        """Return the waveform written to output channel *chan* (AO values clipped to +/-10 V).
+        """Return a view of the waveform written to output channel *chan* (AO values clipped to +/-10 V).
 
-        Typed as in getResult(): the common dtype of the waveforms set on the channel's task.
+        Parameters
+        ----------
+        chan : str
+            An output channel name, as passed to addChannel().
+
+        Returns
+        -------
+        ndarray
+            The channel's row of the data written to its task and returned by getResult().
+
+        Raises
+        ------
+        ValueError
+            If no waveform was set for *chan*.
         """
-        chan = self.absChanName(chan)
-        if "data" not in self.channelInfo[chan]:
+        info = self.channelInfo[self.absChanName(chan)]
+        if "data" not in info:
             raise ValueError(f"No waveform set for {chan}")
-        chans = self.taskInfo[self.channelInfo[chan]["task"]]["chans"]
-        waves = [np.asarray(self.channelInfo[c]["data"]) for c in chans if "data" in self.channelInfo[c]]
-        dtype = np.result_type(*waves)
-        return np.asarray(self.channelInfo[chan]["data"], dtype=dtype)
-
-    def samplesAcquired(self):
-        """Return the number of samples read so far this run from every input task."""
-        return min(self._samplesRead.values(), default=0)
+        return self.getTaskData(info["task"])[info["index"]]
 
     def setTrigger(self, trig):
         # self.tasks[self.clockSource].CfgDigEdgeStartTrig(trig, Val_Rising)
@@ -311,13 +345,11 @@ class SuperTask:
         self.triggerChannel = trig
 
     def start(self):
-        self._joinReader()  # a reader left from an unstopped previous run
+        """Write the output waveforms, allocate the raw buffers, and start the tasks."""
         self.writeTaskData()  # Only writes if needed.
 
         self.result = None
-        if self._rawUsed:
-            self._allocateRaw()  # keep the previous run's results intact
-        self._rawUsed = True
+        self._allocateRaw()
         # TODO: Reserve all hardware needed before starting tasks
 
         keys = list(self.tasks.keys())
@@ -343,67 +375,6 @@ class SuperTask:
             # Set up callback to record time when trigger starts
             pass
 
-        if self._chunkHandler is not None and self.raw:
-            self._stopReader = threading.Event()
-            self._finishReader = threading.Event()
-            devs = ", ".join(sorted({k[0] for k in self.raw}))
-            self._readerThread = threading.Thread(
-                target=self._readChunks,
-                args=(self._stopReader, self._finishReader),
-                name=f"NI-DAQ chunk reader ({devs})",
-                daemon=True,
-            )
-            self._readerThread.start()
-
-    def _readChunks(self, stop, finish):
-        """Reader thread: read all input tasks in lockstep, a chunk at a time, calling the chunk handler after each.
-
-        Exits when every sample is read, when *stop* is set, or on a read error (logged).
-        Once *finish* is set, reads all remaining samples as one chunk.
-        """
-        handler = self._chunkHandler
-        try:
-            while not stop.is_set():
-                nRead = self.samplesAcquired()
-                if nRead >= self.numPts:
-                    return
-                target = self.numPts if finish.is_set() else min(nRead + self._chunkSize, self.numPts)
-                for key in self.raw:
-                    while self._samplesRead[key] < target:
-                        if stop.is_set():
-                            return
-                        i0 = self._samplesRead[key]
-                        try:
-                            self.tasks[key].readInto(self.raw[key][i0:target], i0, _READ_TICK)
-                        except DAQReadTimeout:
-                            continue  # not acquired yet, or still awaiting a trigger
-                        self._samplesRead[key] = target
-                if handler is not None:
-                    try:
-                        handler(target)
-                    except Exception:
-                        logger.exception("NI-DAQ chunk handler failed; it will not be called again this run")
-                        handler = None
-        except Exception:
-            logger.exception("Error reading NI-DAQ chunk; chunked reads stopped for this run")
-
-    def _joinReader(self, finish=False):
-        """End the reader thread, waiting at most _READER_JOIN_TIMEOUT; no-op if there is none.
-
-        With *finish*, the reader first reads all remaining samples; otherwise it stops at its next check.
-        """
-        thread = self._readerThread
-        if thread is None:
-            return
-        if thread is threading.current_thread():
-            raise RuntimeError("SuperTask cannot be read or stopped from its own chunk handler")
-        self._readerThread = None
-        (self._finishReader if finish else self._stopReader).set()
-        thread.join(_READER_JOIN_TIMEOUT)
-        if thread.is_alive():
-            self._stopReader.set()
-            logger.error("NI-DAQ chunk reader did not exit within %g s; continuing without it", _READER_JOIN_TIMEOUT)
-
     def isDone(self):
         for t in self.tasks:
             if not self.tasks[t].isDone():
@@ -412,25 +383,28 @@ class SuperTask:
         return True
 
     def read(self):
-        """Read every input sample not yet read; return ``{taskKey: (data, nPts)}``, data (nChans, nPts).
+        """Read every input sample not yet read, waiting for the end of the record, and return all of them.
 
-        Lets a running chunk reader finish first. The data arrays are views of the raw buffers.
+        Returns
+        -------
+        dict
+            ``{taskKey: (data, nPts)}``, data (nChans, nPts) views of the raw buffers.
+
+        Raises
+        ------
+        DAQReadTimeout
+            If the record's last samples are not acquired within _READ_TIMEOUT.
         """
-        self._joinReader(finish=True)
-        for key, raw in self.raw.items():
-            i0 = self._samplesRead[key]
-            if i0 >= self.numPts:
-                continue
-            if i0 == 0:
-                # no chunks were read: same whole-record read as before chunked reads existed
-                buf, _ = self.tasks[key].read()
-                raw[...] = buf.T
-            else:
-                self.tasks[key].readInto(raw[i0:], i0, _FINAL_READ_TIMEOUT)
-            self._samplesRead[key] = self.numPts
-        return {key: (raw.T, self.numPts) for key, raw in self.raw.items()}
+        for key in self._inputs:
+            self._readTo(key, self.numPts, _READ_TIMEOUT)
+        return {key: (raw.buffer.T, self.numPts) for key, raw in self._inputs.items()}
 
     def stop(self, wait=False, abort=False):
+        """Stop the tasks and unreserve the hardware, even if reading fails.
+
+        With *wait*, first wait for the tasks to finish. Unless *abort*, finished tasks' data are
+        read first (getResult()).
+        """
         # print "ST stopping, wait=",wait, " abort:", abort
         # need to be very careful about stopping and unreserving all hardware, even if there is a failure at some point.
         try:
@@ -445,24 +419,27 @@ class SuperTask:
                 self.getResult()
 
         finally:
-            try:
-                self._joinReader()  # before any NI task is stopped or unreserved
-            finally:
-                for t in self.tasks:
-                    try:
-                        # print "  ST Stopping task", t
-                        self.tasks[t].stop()
-                        # print "    ..done"
-                    finally:
-                        # unreserve hardware
-                        self.tasks[t].TaskControl(self.daq.Val_Task_Unreserve)
+            for t in self.tasks:
+                try:
+                    # print "  ST Stopping task", t
+                    self.tasks[t].stop()
+                    # print "    ..done"
+                finally:
+                    # unreserve hardware
+                    self.tasks[t].TaskControl(self.daq.Val_Task_Unreserve)
         # print "ST stop complete."
 
     def getResult(self, channel=None):
+        """Return the run's data, reading it at the first call.
+
+        Without *channel*: {taskKey: {'type', 'data', 'start', 'taskInfo', 'channelInfo'}}; with
+        *channel*: that channel's {'data', 'info'}. If reading fails, nothing is kept, so every
+        call reads again.
+        """
         # print "getresult"
         if self.result is None:
-            self.result = {}
             readData = self.read()
+            self.result = {}
             for k in self.tasks.keys():
                 # print "  ", k
                 if self.tasks[k].isOutputTask():

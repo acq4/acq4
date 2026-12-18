@@ -1,12 +1,7 @@
-import math
-
-import numpy
-
 import acq4.util.Mutex as Mutex
 from acq4.devices.Device import Device, DeviceTask
 from acq4.devices.NiDAQ.accumulator import DaqChannelAccumulator, checkCommand
 from acq4.devices.NiDAQ.taskGUI import NiDAQTask
-from acq4.util.partial_results import SettleSpec
 
 
 class NiDAQ(Device):
@@ -167,19 +162,14 @@ class NiDAQ(Device):
     # p = self.n.listDILines()
     # return [x for x in p if 'PFI' in x]
 
-    @staticmethod
-    def meanResample(data, ds, binary=False):
-        """Resample data by taking mean of ds samples at a time"""
-        newLen = int(data.shape[0] / ds) * ds
-        data = data[:newLen]
-        data.shape = (int(data.shape[0] / ds), ds)
-        if binary:
-            return data.mean(axis=1).round().astype(numpy.byte)
-        else:
-            return data.mean(axis=1)
-
-
 class Task(DeviceTask):
+    """An NI-DAQ device task, running one SuperTask.
+
+    channelLayout(), readAvailable(), settledData() and getData() implement
+    acq4.devices.daq_result.DaqTask, which documents their contract; their docstrings here say
+    only what is specific to NI-DAQ.
+    """
+
     def __init__(self, dev, cmd, parentTask):
         checkCommand(cmd)
         DeviceTask.__init__(self, dev, cmd, parentTask)
@@ -188,14 +178,7 @@ class Task(DeviceTask):
         ## Create supertask from nidaq driver
         self.st = self.dev.n.createSuperTask()
 
-        self._accumulators = {}  # absolute channel name -> DaqChannelAccumulator
-        self._chunkListeners = ()  # replaced, never mutated: read on the reader thread
-        self._disabledAccumulators = set()  # channel names, this run
-        self._reportedFailures = set()  # channel names in _disabledAccumulators reported by getData(), this run
-        self._disabledListeners = set()  # ids of listeners in _chunkListeners, this run
-        self._emitFailed = False
-        self._clocksConfigured = False
-        self._settleSpecs = {}
+        self._accumulators = {}  # absolute channel name -> DaqChannelAccumulator, per addChannel()
 
     def getChanSampleRate(self, ch):
         """Return the sample rate that will be used for ch"""
@@ -203,13 +186,11 @@ class Task(DeviceTask):
         return self.cmd['rate']  ## currently, all channels use the same rate
 
     def configure(self):
-        # defaultAIMode = self.dev.config.get('defaultAIMode', None)
+        """Have the parent task's devices add their channels (each gets a new accumulator), and configure clock and trigger.
 
-        self._settleSpecs = {}
-        self._disabledAccumulators = set()
-        self._reportedFailures = set()
-        self._disabledListeners = set()
-        self._emitFailed = False
+        Output channels are settled here, from their waveforms.
+        """
+        # defaultAIMode = self.dev.config.get('defaultAIMode', None)
 
         ## Request to all devices that they create the channels they use on this task
         tasks = self.parentTask().tasks
@@ -224,7 +205,6 @@ class Task(DeviceTask):
 
         ## Determine the sample clock source, configure tasks
         self.st.configureClocks(rate=self.cmd['rate'], nPts=self.cmd['numPts'])
-        self._clocksConfigured = True
 
         ## Determine how the task will be triggered
         if 'triggerChan' in self.cmd:
@@ -236,92 +216,31 @@ class Task(DeviceTask):
             assert triggerChan is not None, f"Task requests for {tDevName} to trigger {self.dev.name()}, but no trigger channel is configured between these devices."
             self.st.setTrigger(triggerChan)
 
-        for acc in list(self._accumulators.values()):
-            self._prepareAccumulator(acc)
-        self._configureChunks()
-
-    def _prepareAccumulator(self, acc):
-        """Ready *acc* for this run: reset an input channel, settle an output channel from its waveform."""
-        if acc.chanType in ('ao', 'do'):
-            try:
+        for acc in self._accumulators.values():
+            if not acc.isInput:  # outputs are settled before the run starts
                 acc.setOutputWaveform(self.st.outputChannelData(acc.channel))
-            except Exception:
-                self.dev.logger.warning(f"No partial results for output channel {acc.channel}", exc_info=True)
-        else:
-            acc.reset(self.st.rawChannelData(acc.channel).dtype)
 
-    def _configureChunks(self):
-        """Install the chunk handler if the parent task requests partial results."""
-        interval = self.parentTask().updateInterval()
-        if interval is None:
+    def channelLayout(self, channel):
+        """Return *channel*'s layout (DaqTask.channelLayout), from its accumulator."""
+        return self._accumulators[self.st.absChanName(channel)].layout()
+
+    def readAvailable(self):
+        """Read new samples (DaqTask.readAvailable) via SuperTask.readAvailable(); settle input channels."""
+        nRead = self.st.readAvailable()
+        if nRead == 0:
             return
-        rate = self.cmd['rate']
-        nPts = self.cmd['numPts']
-        ds = self.cmd.get('downsample', 1)
-        ds = int(ds) if ds > 1 else 1
-        chunkSize = math.ceil(round(interval * rate / ds, 6)) * ds  # round: float error must not add a bin
-        if chunkSize >= nPts:
-            reason = f"update interval ({interval:g} s) is not shorter than the acquisition ({nPts / rate:g} s)"
-            self._settleSpecs = {'': SettleSpec(math.inf, reason)}
-            self.dev.logger.info(f"No partial results: {reason}")
-            return
-        self.st.setChunkHandler(chunkSize, self._onChunk)
+        for acc in self._accumulators.values():
+            if acc.isInput:
+                acc.update(self.st.rawChannelData(acc.channel), nRead)
 
-    def _onChunk(self, nAcquired):
-        """SuperTask chunk handler (reader thread): update input accumulators, call chunk listeners, then emit.
+    def settledData(self, channel):
+        """Return a view of *channel*'s settled values (DaqTask.settledData).
 
-        A failing accumulator or listener is logged and skipped for the rest of the run; nothing raises.
+        Output channels are settled after configure(); input channels by readAvailable() and
+        getData().
         """
-        for acc in list(self._accumulators.values()):
-            if acc.chanType not in ('ai', 'di') or acc.channel in self._disabledAccumulators:
-                continue
-            try:
-                acc.update(self.st.rawChannelData(acc.channel), nAcquired)
-            except Exception:
-                self._disabledAccumulators.add(acc.channel)
-                self.dev.logger.exception(f"Partial results for {acc.channel} failed; disabled for this run")
-        for fn in self._chunkListeners:
-            if id(fn) in self._disabledListeners:
-                continue
-            try:
-                fn()
-            except Exception:
-                self._disabledListeners.add(id(fn))
-                self.dev.logger.exception(f"DAQ chunk listener {fn!r} failed; disabled for this run")
-        try:
-            self.parentTask().emitPartialResults()
-        except Exception:
-            if not self._emitFailed:
-                self._emitFailed = True
-                self.dev.logger.exception("Error emitting partial task results")
-
-    def channelAccumulator(self, channel):
-        """Return the DaqChannelAccumulator for *channel*, creating it if needed.
-
-        *channel* must already have been added with addChannel(); may be called from createChannels().
-        """
-        chan = self.st.absChanName(channel)
-        acc = self._accumulators.get(chan)
-        if acc is None:
-            info = self.st.channelInfo.get(chan)
-            if info is None or 'task' not in info:
-                raise ValueError(f"Channel {channel} has not been added to this DAQ task")
-            acc = DaqChannelAccumulator(chan, info['task'][1], self.cmd, logger=self.dev.logger)
-            if self._clocksConfigured:
-                self._prepareAccumulator(acc)
-            self._accumulators[chan] = acc
-        return acc
-
-    def addChunkListener(self, fn):
-        """Call fn() on the DAQ reader thread after each chunk, once every accumulator has been updated.
-
-        A listener that raises is logged and not called again this run.
-        """
-        self._chunkListeners = self._chunkListeners + (fn,)
-
-    def settleSpecs(self):
-        """Return {'': SettleSpec} if partial results were requested but cannot run, else {}."""
-        return dict(self._settleSpecs)
+        acc = self._accumulators[self.st.absChanName(channel)]
+        return acc.output[: acc.nSettled]
 
     def getStartOrder(self):
         before = []
@@ -331,6 +250,10 @@ class Task(DeviceTask):
         return before, after
 
     def addChannel(self, channel, type, mode=None, **kwargs):
+        """Add *channel* of *type* ('ai', 'ao', 'di', 'do') to the task, with this device's default mode and range.
+
+        Also creates the channel's accumulator for this run, which getData() and settledData() read.
+        """
         ## set default channel mode before adding
         if type == 'ai':
             if mode is None:
@@ -341,7 +264,9 @@ class Task(DeviceTask):
             if 'vRange' not in kwargs:
                 kwargs['vRange'] = self.dev._defaultAORange
 
-        return self.st.addChannel(channel, type, mode, **kwargs)
+        self.st.addChannel(channel, type, mode, **kwargs)
+        chan = self.st.absChanName(channel)
+        self._accumulators[chan] = DaqChannelAccumulator(chan, type, self.cmd)
 
     def setWaveform(self, *args, **kwargs):
         return self.st.setWaveform(*args, **kwargs)
@@ -368,24 +293,12 @@ class Task(DeviceTask):
         pass
 
     def getData(self, channel):
-        """Return {'data': ndarray, 'info': {'rate': ..., 'numPts': ..., ...}} for *channel*.
+        """Return *channel*'s data (DaqTask.getData); 'info' holds 'rate', 'numPts', ...
 
-        Completes the channel's accumulator: values it already settled are returned unchanged. If its
-        partial results failed during the run, info gets 'partialsFailed': True and the parent task's
-        partialResultErrors a message.
+        Values already settled are returned unchanged.
         """
         res = self.st.getResult(channel)
-        acc = self.channelAccumulator(channel)
-        res = acc.finalize(res)
-        if acc.channel in self._disabledAccumulators:
-            res['info']['partialsFailed'] = True
-            if acc.channel not in self._reportedFailures:
-                self._reportedFailures.add(acc.channel)
-                self.parentTask().partialResultErrors.append(
-                    f"Partial results for DAQ channel {acc.channel} failed during the run; "
-                    "its final values were completed from the raw buffer"
-                )
-        return res
+        return self._accumulators[self.st.absChanName(channel)].settleAndFill(res)
 
     def devName(self):
         return self.dev.name()
