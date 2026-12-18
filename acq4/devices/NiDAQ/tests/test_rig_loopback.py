@@ -11,9 +11,8 @@ import numpy as np
 import pytest
 
 LOOPBACK = os.environ.get('ACQ4_RIG_LOOPBACK')  # e.g. '/Dev1/ao0:/Dev1/ai0'
-DIGITAL_LOOPBACK = os.environ.get(
-    'ACQ4_RIG_DIGITAL_LOOPBACK'
-)  # e.g. '/Dev1/port0/line0:/Dev1/port0/line1'
+# e.g. '/Dev1/port0/line0:/Dev1/port0/line1'
+DIGITAL_LOOPBACK = os.environ.get('ACQ4_RIG_DIGITAL_LOOPBACK')
 if not LOOPBACK:
     pytest.skip("ACQ4_RIG_LOOPBACK is not set (see rig_loopback.md)", allow_module_level=True)
 try:
@@ -34,9 +33,8 @@ from acq4.tests.task_fakes import FakeManager
 RATE = 20_000.0
 NPTS = 40_000  # 2 s, long enough for many partial results
 INTERVAL = 0.05
-ANALOG_TOLERANCE = (
-    0.05  # V; loopback noise and AO/AI gain error, well below the waveform's 2 V amplitude
-)
+# V; loopback noise and AO/AI gain error, well below the waveform's 2 V amplitude
+ANALOG_TOLERANCE = 0.05
 
 
 def _channels(spec):

@@ -139,9 +139,8 @@ def test_polled_run_settles_prefixes_and_final_is_the_downsampled_signal(daq, cm
     daqTask, rec = makeTasks(daq, **cmd)
     daqTask.configure()
     layout = daqTask.channelLayout(AO)
-    assert (
-        len(daqTask.settledData(AO)) == layout.numOutput
-    )  # outputs are settled before the run starts
+    # outputs are settled before the run starts
+    assert len(daqTask.settledData(AO)) == layout.numOutput
     run(daqTask, rec.snapshot)
     assert len(rec.snapshots) >= 2
 
@@ -151,9 +150,8 @@ def test_polled_run_settles_prefixes_and_final_is_the_downsampled_signal(daq, cm
         assertSameChannelResult(result, expectedResult(daqTask, ch, cmd.get('downsample', 1)))
         finals[ch] = result['data'].copy()
         assert np.array_equal(daqTask.settledData(ch), finals[ch])
-    assert finals[AO].shape == (
-        layout.numOutput,
-    )  # the clipped waveform, processed like every channel
+    # the clipped waveform, processed like every channel
+    assert finals[AO].shape == (layout.numOutput,)
     assert daqTask.getData(AO)['info']['startTime'] == daqTask.st.startTime is not None
 
     for ch in (AI, AI2, DI, AO):
@@ -250,9 +248,8 @@ def test_output_channels_of_mixed_dtypes_settle_as_their_final_values(daq):
     run(daqTask)
     for ch in waves:
         result = daqTask.getData(ch)
-        wave = np.clip(waves[ch](NPTS), -10, 10).astype(
-            np.float32
-        )  # the channels' common raw dtype
+        # the channels' common raw dtype
+        wave = np.clip(waves[ch](NPTS), -10, 10).astype(np.float32)
         assertSameChannelResult(result, expectedResult(daqTask, ch, 4, wave))
         assert settled[ch].dtype == np.float32
         np.testing.assert_array_equal(settled[ch], result['data'])

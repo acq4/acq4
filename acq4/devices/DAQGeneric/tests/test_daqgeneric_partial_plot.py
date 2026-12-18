@@ -155,9 +155,8 @@ def test_final_without_a_channel_removes_its_live_curve(dock):
 
 
 def test_run_that_ended_without_a_result_leaves_no_live_curve_in_the_next(dock):
-    dock.handlePartialResult(
-        _run(['In0', 'In1']).partial(In0=800, In1=800), {}
-    )  # then the run is stopped
+    # then the run is stopped
+    dock.handlePartialResult(_run(['In0', 'In1']).partial(In0=800, In1=800), {})
     dock.taskStarted({})
     for ch in ('In0', 'In1'):
         assert _curves(dock.channels[ch]) == []

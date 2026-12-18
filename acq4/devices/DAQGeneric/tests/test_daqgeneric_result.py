@@ -236,9 +236,8 @@ def test_channel_subsets(rig, channels):
     inputs = [ch for ch in channels if CHANNELS[ch]['type'] in ('ai', 'di')]
     if inputs:
         checkPartials(rec, final, outputs=[ch for ch in channels if ch not in inputs])
-    dtype = (
-        np.uint32 if channels == ('Dig', 'DOut') else np.float64
-    )  # digital columns alone stay uint32
+    # digital columns alone stay uint32
+    dtype = np.uint32 if channels == ('Dig', 'DOut') else np.float64
     assertGenResult(final, genTask, channels, dtype=dtype)
 
 

@@ -182,9 +182,8 @@ def test_readAvailable_reads_only_acquired_samples_without_waiting():
 
 def test_readAvailable_before_the_clock_starts_reads_nothing():
     daq = MockNIDAQ()
-    daq.startClock = (
-        lambda clock, duration: None
-    )  # clock never runs, as for a task awaiting its trigger
+    # clock never runs, as for a task awaiting its trigger
+    daq.startClock = lambda clock, duration: None
     st = makeSuperTask(5000, daq)
     reads = recordReads(st)
     assert st.readAvailable() == 0  # before start(): no buffers yet

@@ -283,9 +283,8 @@ def test_mock_clamp_partials_and_result(dm, interval):
         assert rec.calls == []
     else:
         checkPartials(rec, final, outputs=['command'])
-    (job,) = (
-        clamp.simulator.jobs
-    )  # one simulation per run; the mock DAQ reads its result at each read
+    # one simulation per run; the mock DAQ reads its result at each read
+    (job,) = clamp.simulator.jobs
     assert job.resultThreads
     cmd = command['Clamp1']['command']
     assertMockClampResult(final, clampTask, cmd)

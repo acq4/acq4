@@ -389,9 +389,8 @@ def test_docks_share_one_repaint_rate(qtbot, runner):
     assert a.partials[1] == (2, {'i': 2}) and b.partials == [(1, {'i': 2})]  # the newest frame's
     interval = 1 / MAX_REPAINT_RATE
     assert abs(a.partialTimes[1] - b.partialTimes[0]) < interval / 2  # one repaint for both
-    assert (
-        b.partialTimes[0] - a.partialTimes[0] >= interval * 0.9
-    )  # not sooner than the rate allows
+    # not sooner than the rate allows
+    assert b.partialTimes[0] - a.partialTimes[0] >= interval * 0.9
 
 
 def test_docks_and_analysis_modules_get_the_newest_of_a_burst_of_partials(qtbot, runner):

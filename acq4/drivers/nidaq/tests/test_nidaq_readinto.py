@@ -54,9 +54,8 @@ except ImportError:
         from acq4.drivers.nidaq.nidaq import DAQMX_ERROR_SAMPLES_NOT_YET_AVAILABLE, Task
     finally:
         del sys.modules["PyDAQmx"]
-        sys.modules.pop(
-            "acq4.drivers.nidaq.nidaq", None
-        )  # later imports must not get the stand-in driver
+        # later imports must not get the stand-in driver
+        sys.modules.pop("acq4.drivers.nidaq.nidaq", None)
 
 
 class _RecordingDriver:

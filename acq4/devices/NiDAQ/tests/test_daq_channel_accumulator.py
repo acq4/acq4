@@ -257,9 +257,8 @@ def test_output_waveform_settles_up_front(typ, ds, expected):
     acc = DaqChannelAccumulator('/Dev1/ao0', typ, cmd)
     acc.setOutputWaveform(wave)
     assert acc.nSettled == acc.numOutput
-    assert np.shares_memory(acc.output, wave) == (
-        typ == 'do' or ds == 1
-    )  # only mean-binning copies
+    # only mean-binning copies
+    assert np.shares_memory(acc.output, wave) == (typ == 'do' or ds == 1)
     settled = acc.output.copy()
 
     task = makeTask(cmd, typ, wave)

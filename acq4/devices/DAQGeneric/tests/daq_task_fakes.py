@@ -36,9 +36,13 @@ class _WaveTask(NiDAQTask):
     def addChannel(self, channel, type, mode=None, **kwargs):
         """Add *channel* as NiDAQTask does, with its wave as mockFunc unless the caller gave one."""
         if channel in self.dev.waves and 'mockFunc' not in kwargs:
-            kwargs['mockFunc'] = lambda nPts, rate, start, stop, clockStart, wave=self.dev.waves[
-                channel
-            ]: wave(nPts, rate)[start:stop]
+            wave = self.dev.waves[channel]
+
+            def mockFunc(nPts, rate, start, stop, clockStart):
+                """Return samples *start*:*stop* of the channel's wave."""
+                return wave(nPts, rate)[start:stop]
+
+            kwargs['mockFunc'] = mockFunc
         return NiDAQTask.addChannel(self, channel, type, mode, **kwargs)
 
 
