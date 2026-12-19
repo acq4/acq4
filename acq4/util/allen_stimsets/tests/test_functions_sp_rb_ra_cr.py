@@ -67,7 +67,6 @@ def context(target=TARGET_V):
         autobiasTarget=lambda: target,
         holding=lambda: 0.0,
         commandLimit=COMMAND_LIMIT,
-        stimsets=lambda name: None,
     )
 
 
@@ -135,6 +134,19 @@ def spikingAbove(threshold, base=TARGET_V, spikeAt=None):
         return v
 
     return response
+
+
+@pytest.mark.parametrize('cls', [SquarePulse, Rheobase, Ramp, Chirp])
+def test_missingAsyncQCChannelsAbortsSet(cls):
+    st = squareStimset('S', 50, 3, 100)
+    st = dataclasses.replace(
+        st, params={k: v for k, v in st.params.items() if k != 'AsyncQCChannels'}
+    )
+    fn = makeFunction(cls, st)
+    driver = SetDriver(fn)
+    assert driver.preSet() is None
+    assert fn.setRecord.values[Keys.SET_QC] is False
+    assert 'AsyncQCChannels' in driver.outcome.abort.reason
 
 
 # --- SquarePulse ----------------------------------------------------------------------------------
@@ -511,6 +523,27 @@ def test_chirp_boundsAdjustAndPass():
     assert cell.log[1][1][-1][0] > fn.chunks[1].end
 
 
+def test_chirp_boundsIgnorePreChirpDip():
+    """Deliberate deviation D2: bounds are evaluated over the chirp cycles only, so a brief dip in
+    the baseline before the chirp does not count (MIES's window from 500 ms before the chirp read
+    it as below the outer band, '__BB', and decreased DAScale)."""
+    # 20 pA x 0.2 mV/pA = 4 mV trough: inside the 3..5 mV band
+    fn = makeFunction(Chirp, chirpStimset(), chirpNotebook(resistance=200.0))
+    passive = chirpResponse(0.2)
+
+    def response(dascale, t, command):
+        v = passive(dascale, t, command)
+        on = t[np.flatnonzero(command != 0)[0]]
+        v[(t >= on - 250.0) & (t < on - 249.0)] -= 6.0  # 1 ms, 6 mV below the baseline
+        return v
+
+    cell = SyntheticCell(fn, response, chunk=200.0).run(numSweeps=1)
+    rec = fn.notebook.sweeps('CR')[0]
+    assert rec.values[Keys.BASELINE_QC] and rec.values[INSIDE_BOUNDS]
+    assert rec.values['BoundsState'] == '__BA'
+    assert cell.dascales == [20] and fn.nextDascale == 20
+
+
 def test_chirp_spikeModifierAppliedOnce():
     holder = []
     fn = makeFunction(Chirp, chirpStimset(), chirpNotebook(resistance=200.0))
@@ -603,7 +636,7 @@ def detailMismatches(rec, cmp, notebook):
 
     stepSoFar = None
     for s in cmp.sweeps:
-        if s.stoppedByUser:
+        if s.miesStoppedByUser:
             continue
         v = notebook.sweep(s.sweep).values
         sw = s.sweep
@@ -630,8 +663,8 @@ def detailMismatches(rec, cmp, notebook):
             ):
                 out.append(f"sweep {sw}: spike positions {ours} != MIES {miesPos}")
             miesZero = miesZeroTime(rec, sw)
-            if (s.zeroCommandAt is None) != (miesZero is None):
-                out.append(f"sweep {sw}: zero command at {s.zeroCommandAt}, MIES at {miesZero}")
+            if (s.run.zeroCommandAt is None) != (miesZero is None):
+                out.append(f"sweep {sw}: zero command at {s.run.zeroCommandAt}, MIES at {miesZero}")
         elif func == 'PSQ_Chirp':
             check(sw, 'stimset QC', b(v.get('StimsetQC')), m('stimset QC'))
             check(sw, 'spike QC', b(v.get(SPIKE_PASS)), m('spike QC'))
@@ -648,10 +681,10 @@ def detailMismatches(rec, cmp, notebook):
             check(sw, 'oor', b(v.get('DAScaleOutOfRange')), m('DAScale out of range'))
             check(sw, 'pulse', v.get(Keys.PULSE_DURATION), m('Pulse duration'), 1e-6)
     first = cmp.mset.sweeps[0]
-    sv = cmp.setRecord.values
-    if cmp.sweeps and cmp.sweeps[-1].stoppedByUser:
+    sv = cmp.run.function.setRecord.values
+    if cmp.sweeps and cmp.sweeps[-1].miesStoppedByUser:
         return [f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): {x}" for x in out]
-    if func == 'PSQ_Chirp' and cmp.setConfig is not None:
+    if func == 'PSQ_Chirp' and cmp.run.setConfig is not None:
         check(
             first,
             'initial',
@@ -666,7 +699,7 @@ def detailMismatches(rec, cmp, notebook):
             _mies(rec, first, func, 'input resistance', 1e-6),
             1e-6,
         )
-    if func == 'PSQ_Rheobase' and cmp.result is not None:
+    if func == 'PSQ_Rheobase' and cmp.run.abort is None:
         last = cmp.mset.sweeps[-1]
         check(
             last,
@@ -718,13 +751,13 @@ def zeroCommandMismatches(rec, result, notebook):
             continue
         for s in cmp.sweeps:
             text = _mies(rec, s.sweep, 'PSQ_Ramp', 'spike positions')
-            if s.zeroCommandAt is None or not text or s.stoppedByUser:
+            if s.run.zeroCommandAt is None or not text or s.miesStoppedByUser:
                 continue
             last = [float(x) for x in text.split(';') if x][-1]
-            if not last <= s.zeroCommandAt <= last + CHUNK:
+            if not last <= s.run.zeroCommandAt <= last + CHUNK:
                 out.append(
                     f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): sweep {s.sweep}: zero command at "
-                    f"{s.zeroCommandAt:g} ms, last spike {last:g} ms"
+                    f"{s.run.zeroCommandAt:g} ms, last spike {last:g} ms"
                 )
     return out
 
@@ -748,29 +781,20 @@ def replayCell(cell):
         return res, mm, res.report()
 
 
-# Differences from MIES that are expected, by cell: exact mismatch text -> reason.
+# Differences from MIES that are expected, by cell: exact mismatch text -> the deliberate deviation
+# it shows (``functions`` DEVIATIONS describes each, with the cells and sweeps where it fires).
 CHIRPB = "C2CHIRPB180503_DA_0 (SCI 4309349): "
-BOUNDS_WINDOW_FIX = (
-    "bounds window: MIES evaluated from the spike window start (500 ms of pre-chirp baseline "
-    "included, a -72 mV dip there gave __BB); the port uses the chirp cycles only"
-)
 EXPECTED = {
     '1544261931': {
-        "C2CHIRPA180503_DA_0 (SCI 9215): sweep 71: early stop at 23600.0 ms, MIES no": (
-            "MIES passed post-pulse chunk 1 (ends 23581.5 ms) but acquired the sweep to its end"
-        ),
-        "C2CHIRPB180503_DA_0 (SCI 4309349): sweep 72: oor 0.0 != MIES None": (
-            "MIES skipped the limit check: its last-sweep test read the previous set's sweep count"
-        ),
-        CHIRPB + "sweep 81: early stop no, MIES at 7459.1 ms": BOUNDS_WINDOW_FIX,
-        CHIRPB + "sweep 81: inside bounds 1.0 != MIES 0.0": BOUNDS_WINDOW_FIX,
-        CHIRPB + "sweep 81: bounds action 1 != MIES 2.0": BOUNDS_WINDOW_FIX,
-        CHIRPB + "sweep 81: bounds state __BA != MIES __BB": BOUNDS_WINDOW_FIX,
-        CHIRPB + "sweep 81: oor None != MIES 0.0": BOUNDS_WINDOW_FIX,
-        CHIRPB + "sweep 82: DAScale 30 != MIES 16": BOUNDS_WINDOW_FIX,
-        "C2CHIRPB180503_DA_0 (SCI 4309349): sweep 82: pulse 19999.12 != MIES 19998.399999999998": (
-            "follows sweep 81: DAC rounding of a different DAScale moves the chirp onset"
-        ),
+        "C2CHIRPA180503_DA_0 (SCI 9215): sweep 71: early stop at 23600.0 ms, MIES no": 'D4',
+        CHIRPB + "sweep 72: oor 0.0 != MIES None": 'D3',
+        CHIRPB + "sweep 81: early stop no, MIES at 7459.1 ms": 'D2',
+        CHIRPB + "sweep 81: inside bounds 1.0 != MIES 0.0": 'D2',
+        CHIRPB + "sweep 81: bounds action 1 != MIES 2.0": 'D2',
+        CHIRPB + "sweep 81: bounds state __BA != MIES __BB": 'D2',
+        CHIRPB + "sweep 81: oor None != MIES 0.0": 'D2',
+        CHIRPB + "sweep 82: DAScale 30 != MIES 16": 'D2',
+        CHIRPB + "sweep 82: pulse 19999.12 != MIES 19998.399999999998": 'D2',
     },
 }
 
@@ -794,10 +818,10 @@ def userStoppedAfterBaselineFailure(rec, result):
     for cmp in result.sets:
         for s in cmp.sweeps:
             bl = _mies(rec, s.sweep, cmp.miesName, 'BL QC')
-            if s.stoppedByUser and s.earlyStop is not None and bl == 0:
+            if s.miesStoppedByUser and s.run.earlyStop is not None and bl == 0:
                 out.add(
                     f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): sweep {s.sweep}: "
-                    f"early stop at {s.earlyStopAt:.1f} ms, MIES no"
+                    f"early stop at {s.run.earlyStopAt:.1f} ms, MIES no"
                 )
     return out
 

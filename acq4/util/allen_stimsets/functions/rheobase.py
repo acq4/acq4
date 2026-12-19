@@ -43,7 +43,8 @@ class Rheobase(PatchSeqIC):
     DAScale. Per sweep it writes ``STEP_SIZE``, ``Keys.SAMPLING_QC``, ``Keys.ASYNC_QC``, ``Keys.BASELINE_QC``,
     ``Keys.PULSE_DURATION`` (ms), ``Keys.AP_CROSSINGS`` and, for sweeps passing baseline QC,
     ``Keys.SPIKE_DETECT`` and ``Keys.DASCALE_OUT_OF_RANGE``. Set values: ``INITIAL_SCALE``,
-    ``Keys.PULSE_DURATION``, ``Keys.SET_QC``, ``DASCALE_EXCEEDED``, ``LIMITED_RESOLUTION``.
+    ``Keys.PULSE_DURATION``, ``DASCALE_EXCEEDED``, ``LIMITED_RESOLUTION`` (and the driver's
+    ``Keys.SET_QC``).
     ``SweepDecision.sweepPassed`` is baseline and sampling QC (MIES writes no Sweep QC).
     """
 
@@ -136,7 +137,7 @@ class Rheobase(PatchSeqIC):
         if diff > MAX_DASCALE_DIFF or isClose(diff, MAX_DASCALE_DIFF):
             self.exceeded = True
             return self._end(usable, False, 'abort', f"DAScale {x:g} pA exceeds the allowed range")
-        oor = self.outOfRange(x)
+        oor = self.outOfRange(x, self.sweepIndex)
         if oor is not None:
             values[Keys.DASCALE_OUT_OF_RANGE] = oor
         if oor:
@@ -145,7 +146,7 @@ class Rheobase(PatchSeqIC):
         return self._continue(usable, f"spike {int(cur)}, next {x:g} pA")
 
     def _continue(self, usable: bool, reason: str) -> SweepDecision:
-        if self.isLastSweep():
+        if self.isLastSweep(self.sweepIndex):
             return self._end(usable, False, 'abort', f"{reason}; no sweep left")
         return SweepDecision(usable, 'continue', reason=reason)
 
@@ -154,12 +155,7 @@ class Rheobase(PatchSeqIC):
         return SweepDecision(usable, action, reason=reason)
 
     def postSet(self) -> SetResult:
-        passed = bool(self.setPassed)
-        self.setRecord.values.update(
-            {
-                Keys.SET_QC: passed,
-                DASCALE_EXCEEDED: self.exceeded,
-                LIMITED_RESOLUTION: self.limitedResolution,
-            }
+        return SetResult(
+            bool(self.setPassed),
+            values={DASCALE_EXCEEDED: self.exceeded, LIMITED_RESOLUTION: self.limitedResolution},
         )
-        return SetResult(passed)

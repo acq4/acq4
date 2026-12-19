@@ -92,8 +92,8 @@ class MiesPreSetDAScale(DAScale):
         return done
 
 
-# AdaptiveSupra SCIs whose RhSuAd data meet the negative-slope criterion at preSet: the port
-# measures the fill-in MIES drops (MiesPreSetDAScale), so the DAScales and the set end differ.
+# Deliberate deviation D1 (``functions`` DEVIATIONS): the AdaptiveSupra SCIs where the port
+# measures the fill-in MIES drops at preSet (MiesPreSetDAScale replays MIES's behavior).
 LOST_FILLIN_SETS = {('1539885953', 4750219), ('1544222282', 7122419), ('1544221355', 5162498)}
 # f-I maximum slope differs (decisions do not): RhSuAd slopes are paired with their DAScale-sorted
 # right point; MIES pairs them with the chronological one.
@@ -112,7 +112,7 @@ def _expected(cell, rec, cmp, sc, msg) -> bool:
         return True
     if sc is None:
         return False
-    if 'MIES no' in msg and sc.stoppedByUser:
+    if 'MIES no' in msg and sc.miesStoppedByUser:
         # replay ignores MIES early stops on sweeps after which the DAQ button was pressed
         return True
     if msg.startswith('action continue, MIES ended') and _externallyStopped(rec, sc.sweep):
@@ -145,12 +145,12 @@ def test_replayDecisions(replayed):
                 if not _expected(cell, rec, c, s, m):
                     unexpected.append(f"{c.mset.stimset} sweep {s.sweep}: {m}")
         if (
-            c.result is not None
+            c.run.abort is None
             and c.miesSetPassed is not None
-            and c.result.passed != c.miesSetPassed
+            and c.run.result.passed != c.miesSetPassed
             and not _expected(cell, rec, c, None, 'set QC')
         ):
-            unexpected.append(f"{c.mset.stimset} SCI {c.mset.sci}: set QC {c.result.passed}")
+            unexpected.append(f"{c.mset.stimset} SCI {c.mset.sci}: set QC {c.run.result.passed}")
     assert not unexpected, '\n'.join(unexpected)
 
 
@@ -162,10 +162,10 @@ def test_lostFillinIsTheOnlyAdaptiveDifference(cell, sci):
         recorded = rec.setting(
             ours.mset.sweeps[0], userKey(DAScale.miesName, 'DAScale values left'), None, None
         )
-    future = ours.setRecord.values[da.FUTURE_DASCALES]
+    future = ours.run.function.setRecord.values[da.FUTURE_DASCALES]
     assert future[0].startswith('FillinPosNegSlopeRhSuAd:')
     assert future[1] + ';' == recorded
-    assert ours.setRecord.values[da.NEG_SLOPE_FILLIN]
+    assert ours.run.function.setRecord.values[da.NEG_SLOPE_FILLIN]
     assert mies.mismatches() == []
 
 
@@ -231,13 +231,13 @@ def test_daValues(replayed):
                         ('max slope', v[da.MAX_SLOPE], lbn(sw, 'f-I maximum slope'), 1e-9)
                     )
                 recorded = lbn(sw, 'DAScale values left')
-                if recorded is not None and not s.stoppedByUser:
+                if recorded is not None and not s.miesStoppedByUser:
                     checks.append(('future', ';'.join(v[da.FUTURE_DASCALES]) + ';', recorded, None))
             for name, ours, mies, tol in checks:
                 if not (ours == mies if tol is None else _same(ours, mies, tol)):
                     bad.append(f"{c.mset.stimset} sweep {sw} {name}: {ours} != MIES {mies}")
         if mode == 'AdaptiveSupra':
-            sv, sw0 = c.setRecord.values, c.mset.sweeps[0]
+            sv, sw0 = c.run.function.setRecord.values, c.mset.sweeps[0]
             for key, name in (
                 (da.MIN_DASCALE_NORM, 'Min. norm. DAScale step'),
                 (da.MAX_DASCALE_NORM, 'Max. norm. DAScale step'),
@@ -261,7 +261,7 @@ def test_vmValues(replayed):
             continue
         hs = c.mset.headstage
         for s in c.sweeps:
-            if s.stoppedByUser:
+            if s.miesStoppedByUser:
                 continue
             v = nb.sweep(s.sweep).values
 
@@ -274,13 +274,15 @@ def test_vmValues(replayed):
             mies = {ep.name: ep for ep in rec.epochs(s.sweep, hs)}
             dt = rec.sweep(s.sweep, hs).sampleInterval
             # MIES starts at the unrounded onset delay and clips U_BLS1 to the last sample
-            for ep in s.sweepConfig.userEpochs:
+            for ep in s.run.planned.config.userEpochs:
                 assert abs(ep.start - mies[ep.name].start) <= dt + 1e-9
                 assert abs(ep.end - mies[ep.name].end) <= dt + 1e-9
-        if c.result is not None and c.result.passed:
-            assert c.result.runAmplifier.autobiasEnabled
-            assert c.result.runAmplifier.autobiasTarget == c.result.values[Keys.FULL_AVERAGE]
-            assert c.result.nextStimset == c.mset.params['NextStimSetName']
+        if c.run.abort is None and c.run.result.passed:
+            assert c.run.result.runAmplifier.autobiasEnabled
+            assert (
+                c.run.result.runAmplifier.autobiasTarget == c.run.result.values[Keys.FULL_AVERAGE]
+            )
+            assert c.run.result.nextStimset == c.mset.params['NextStimSetName']
 
 
 # ---- synthetic sweeps
@@ -318,7 +320,6 @@ def makeContext(target=TARGET_V, limit=1e6) -> RunContext:
         autobiasTarget=lambda: target,
         holding=lambda: 0.0,
         commandLimit=limit,
-        stimsets=lambda name: None,
     )
 
 

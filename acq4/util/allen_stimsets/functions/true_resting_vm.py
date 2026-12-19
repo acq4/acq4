@@ -194,7 +194,7 @@ class TrueRestingMembranePotential(AnalysisFunction):
 
     def postSet(self) -> SetResult:
         passed = self.passingSweepCount() >= REQUIRED_PASSES
-        values = {Keys.SET_QC: passed}
+        values = {}
         amp = AmplifierSettings()
         if passed:
             full = self.notebook.sweep(self.setRecord.sweeps[-1]).values[Keys.FULL_AVERAGE]
@@ -202,5 +202,4 @@ class TrueRestingMembranePotential(AnalysisFunction):
             amp = AmplifierSettings(autobiasEnabled=True, autobiasTarget=full)
         elif self._spikeFailTarget is not None:
             amp = AmplifierSettings(autobiasEnabled=True, autobiasTarget=self._spikeFailTarget)
-        self.setRecord.values.update(values)
         return self.nextStimsetResult(passed, runAmplifier=amp, values=values)

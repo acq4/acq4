@@ -17,17 +17,18 @@ The sequence for one set:
    - acquisition: ``midSweep`` each time more data has settled, on growing partial data. EarlyStop
      stops acquiring and keeps what was acquired; ZeroCommand (IC only) zeroes the command while
      recording continues; a stop request stops the sweep early. Only the first ZeroCommand of a sweep
-     is carried out;
+     is carried out. Once the source reports that acquisition ended, an action returned on data
+     still arriving is recorded but not carried out (the sweep is over);
    - ``midSweep`` once more on the complete data, unless an EarlyStop was taken or the sweep was cut
-     short; an action returned then is recorded but not carried out (the sweep is over);
+     short; an action returned then is likewise recorded only;
    - the notebook sweep record (with the function's DAScale), ``postSweep``, then ``SweepQC`` filled
      from the decision if the function did not write it;
    - the decision: 'continue' plays the next sweep, 'endSetPassed'/'endSetFailed' end the set,
      'abort' ends the set and the chain. A sweep stopped by a stop request also ends the set.
 
-3. ``postSet``; its ``values`` are merged into the set record. After a stop request the result fails
-   and ``SetQC`` is False; otherwise ``SetQC`` is filled from the result if the function did not
-   write it.
+3. ``postSet``. If a stop request ended the set (``SetRun.stopped``), the result fails. The driver
+   owns the post-set writes: ``SetResult.values`` are merged into the set record, then ``SetQC`` is
+   set from the result.
 """
 
 from __future__ import annotations
@@ -97,7 +98,8 @@ class SweepSource(Protocol):
         """Return the stimset and test-pulse epochs of set sweep *setSweepIndex* at DAScale 1."""
 
     def plan(self, setSweepIndex: int, config: SweepConfig) -> PlannedSweep:
-        """Return the sweep to acquire with *config*; may block until it can start (e.g. the ITI)."""
+        """Return set sweep *setSweepIndex* to acquire with *config*; may block until it can start
+        (e.g. the ITI)."""
 
     def acquire(self, sweep: PlannedSweep) -> ContextManager[Acquisition]:
         """Start acquiring *sweep*; leaving the context on an exception abandons the acquisition."""
@@ -135,14 +137,38 @@ class SweepRun:
     stoppedEarly: bool = False  # acquisition was cut short
     commandZeroedAt: Optional[float] = None  # ms, from Acquisition.zeroCommand
     midSweepCalls: int = 0
-    actions: list[MidSweepResult] = field(default_factory=list)
-    earlyStop: Optional[EarlyStop] = None  # the EarlyStop carried out
-    earlyStopAt: Optional[float] = None  # ms of acquired data when it was returned
-    zeroCommand: Optional[ZeroCommand] = None  # the ZeroCommand carried out
-    zeroCommandAt: Optional[float] = None  # ms of acquired data when it was returned
+    actions: list[MidSweepResult] = field(default_factory=list)  # every non-None midSweep result
     stoppedByUser: bool = False  # a stop request stopped this sweep
     record: Optional[SweepRecord] = None
     decision: Optional[SweepDecision] = None
+
+    def taken(self, kind: type[EarlyStop | ZeroCommand]) -> Optional[MidSweepResult]:
+        """Return the *kind* action carried out in this sweep (at most one of each), or None."""
+        return next((a for a in self.actions if a.taken and isinstance(a.action, kind)), None)
+
+    @property
+    def earlyStop(self) -> Optional[EarlyStop]:
+        """The EarlyStop carried out."""
+        a = self.taken(EarlyStop)
+        return None if a is None else a.action
+
+    @property
+    def earlyStopAt(self) -> Optional[float]:
+        """ms of acquired data when the carried-out EarlyStop was returned."""
+        a = self.taken(EarlyStop)
+        return None if a is None else a.at
+
+    @property
+    def zeroCommand(self) -> Optional[ZeroCommand]:
+        """The ZeroCommand carried out."""
+        a = self.taken(ZeroCommand)
+        return None if a is None else a.action
+
+    @property
+    def zeroCommandAt(self) -> Optional[float]:
+        """ms of acquired data when the carried-out ZeroCommand was returned."""
+        a = self.taken(ZeroCommand)
+        return None if a is None else a.at
 
     def sweepData(self) -> SweepData:
         p = self.planned
@@ -183,7 +209,7 @@ class SetRun:
     result: Optional[SetResult] = None  # None until the set ended normally or by AbortSet
     endChain: bool = False  # 'abort' decision or AbortSet
     abort: Optional[SetAbort] = None
-    stopped: bool = False  # a stop request ended the set
+    stopped: bool = False  # a stop request ended the sweep loop (the result then fails)
 
 
 def bindFunction(
@@ -241,6 +267,7 @@ class SetDriver:
         out = self.outcome
         for i in range(source.numSweeps):
             if self.stop():
+                out.stopped = True
                 break
             try:
                 config = self.fn.preSweep(i, source.layout(i))
@@ -249,11 +276,13 @@ class SetDriver:
                 return out
             planned = source.plan(i, config)
             if self.stop():
+                out.stopped = True
                 break
             planned.epochs.add(*config.userEpochs)
             sweep = self._sweep(source, planned)
             out.sweeps.append(sweep)
             source.sweepFinished(sweep)
+            out.stopped = sweep.stoppedByUser
             if sweep.decision.action == 'abort':
                 out.endChain = True
                 break
@@ -275,7 +304,8 @@ class SetDriver:
                     break
                 if lastCalled < sweep.numValid < n:
                     lastCalled = sweep.numValid
-                    if self._midSweep(sweep, acq):
+                    # once acquisition ended, actions are recorded only
+                    if self._midSweep(sweep, None if done else acq):
                         break
                 if done:
                     break
@@ -305,7 +335,6 @@ class SetDriver:
             sweep.actions.append(MidSweepResult(action, at, False, 'sweep complete'))
             return False
         if isinstance(action, EarlyStop):
-            sweep.earlyStop, sweep.earlyStopAt = action, at
             sweep.actions.append(MidSweepResult(action, at, True))
             acq.stopEarly(action)
             return True
@@ -314,21 +343,18 @@ class SetDriver:
             return False
         if sweep.planned.clampMode != 'IC':
             raise ValueError(f"ZeroCommand requires IC, not {sweep.planned.clampMode}")
-        sweep.zeroCommand, sweep.zeroCommandAt = action, at
         sweep.commandZeroedAt = acq.zeroCommand(action)
         sweep.actions.append(MidSweepResult(action, at, True))
         return False
 
     def _postSet(self) -> None:
         out = self.outcome
-        values = self.fn.setRecord.values
         result = self.fn.postSet()
-        values.update(result.values)
-        out.stopped = self.stop()
         if out.stopped:
             result = dataclasses.replace(result, passed=False)
-            values[Keys.SET_QC] = False
-        values.setdefault(Keys.SET_QC, bool(result.passed))
+        values = self.fn.setRecord.values
+        values.update(result.values)
+        values[Keys.SET_QC] = bool(result.passed)
         out.result = result
 
     def _abort(self, event: str, setSweepIndex: Optional[int], exc: AbortSet) -> None:

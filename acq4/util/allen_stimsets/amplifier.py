@@ -72,8 +72,8 @@ class AmplifierControl:
         """Apply *settings* with the clamp in *mode*, recording originals in *scope* before each change.
 
         The auto pipette offset calibration is not recorded: it is kept. Raises RuntimeError if the
-        clamp is not in *mode*; ValueError for settings that do not exist in *mode*, that conflict,
-        or for holdingEnabled=True (only False is supported).
+        clamp is not in *mode*; ValueError for settings that do not exist in *mode*, or for
+        holdingEnabled=True (only False is supported).
         """
         changes = settings.changes()
         if not changes:
@@ -90,15 +90,11 @@ class AmplifierControl:
         if settings.holdingEnabled is True:
             # ACQ4 holding always applies; re-enabling MCC holding is not implemented
             raise ValueError("holdingEnabled=True is not supported; only False (or None)")
-        if settings.holdingEnabled is False and settings.holding is not None:
-            raise ValueError("holdingEnabled=False conflicts with a holding value")
 
         if settings.holdingEnabled is False:
             if self.clamp.getParam('HoldingEnable'):
                 self._setMcc('HoldingEnable', False, mode, scope)
             self._setHolding(mode, 0.0, scope)
-        if settings.holding is not None:
-            self._setHolding(mode, settings.holding * siPerMiesUnit(mode, 'command'), scope)
 
         for name, param in _SETTING_PARAMS.items():
             value = changes.get(name)

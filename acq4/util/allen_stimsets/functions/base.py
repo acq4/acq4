@@ -41,17 +41,20 @@ class RunContext:
     autobiasTarget: Callable[[], Optional[float]]  # mV, also while autobias is off; None if unknown
     holding: Callable[[], float]  # pA (IC) or mV (VC), holding command in the function's mode
     commandLimit: float  # largest |command| the DA channel can output, pA (IC) / mV (VC)
-    stimsets: Callable[
-        [str], 'StimsetDef'
-    ]  # look up another stimset by name (e.g. NextStimSetName)
 
 
 class AnalysisFunction:
     """One MIES patch-seq analysis function bound to one set (one pass through one stimset).
 
-    The runner calls, in order: ``preSet`` once; for each sweep ``preSweep``, ``midSweep`` zero or more
-    times on growing partial data, ``postSweep`` once; then ``postSet`` once (also after an abort). A
-    function never touches hardware or the notebook's other sets except through return values and reads.
+    `setdriver.SetDriver` calls, in order: ``preSet`` once; for each sweep ``preSweep``, ``midSweep``
+    zero or more times on growing partial data, ``postSweep`` once; then ``postSet`` once, also after
+    a sweep decision of 'abort'. An AbortSet from ``preSet`` or ``preSweep`` ends the set without
+    ``postSet`` (see `setdriver`). A function never touches hardware or the notebook's other sets
+    except through return values and reads.
+
+    The set record: ``preSet`` and ``postSweep`` may write it directly; ``postSet`` returns its set
+    values in ``SetResult.values``, which the driver merges into the record, and the driver writes
+    ``SET_QC`` from ``SetResult.passed`` (False after a stop or AbortSet).
 
     Subclasses set ``miesName`` (e.g. 'PSQ_DAScale'), ``analysisType`` (MIES prefix, e.g. 'DA') and
     ``clampMode`` ('VC' or 'IC': every sweep of the set is played in it), and register with
@@ -107,7 +110,7 @@ class AnalysisFunction:
         return sampling
 
     def sweepValues(self, data: SweepData) -> dict[str, Any]:
-        """Return the notebook values of the sweep being post-processed (added by the runner)."""
+        """Return the notebook values of the sweep being post-processed (added by the set driver)."""
         return self.notebook.sweep(data.sweep).values
 
     def setSweeps(self) -> list[SweepRecord]:
@@ -118,7 +121,12 @@ class AnalysisFunction:
         return [self.notebook.sweep(sw) for sw in self.setRecord.sweeps]
 
     def passingSweepCount(self) -> int:
-        """Return how many of this set's sweeps have a true ``SWEEP_QC`` in the notebook."""
+        """Return how many of this set's sweeps have a true ``SWEEP_QC`` in the notebook.
+
+        Every sweep must have ``SWEEP_QC`` written (KeyError otherwise). In ``postSweep``, write the
+        current sweep's ``SWEEP_QC`` before calling this: the driver fills it in only after
+        ``postSweep`` returns.
+        """
         return sum(bool(r.values[Keys.SWEEP_QC]) for r in self.setSweeps())
 
     def nextStimsetResult(self, passed: bool, **kwargs) -> SetResult:
@@ -152,6 +160,21 @@ class AnalysisFunction:
         return qc.dascaleOutOfRange(
             dascale, lo, hi, self.context.commandLimit, self.context.holding()
         )
+
+    def isLastSweep(self, setSweepIndex: int) -> bool:
+        """Return whether *setSweepIndex* is the stimset's last sweep."""
+        return setSweepIndex >= self.stimset.numSweeps - 1
+
+    def outOfRange(self, dascale: float, setSweepIndex: int) -> Optional[bool]:
+        """Return whether *dascale* fails the limit check for the sweep after *setSweepIndex*.
+
+        Returns None (not checked) when *setSweepIndex* is the stimset's last sweep, as MIES does.
+        For Chirp this is a deliberate deviation (``functions`` DEVIATIONS D3): MIES's last-sweep
+        test there reads the previous set's sweep count.
+        """
+        if self.isLastSweep(setSweepIndex):
+            return None
+        return self.dascaleOutOfRange(dascale, setSweepIndex + 1)
 
     def baselineQC(self, **thresholds) -> qc.BaselineQC:
         """Return a BaselineQC with the ``BaselineRMS*Threshold`` and ``BaselineTargetVThreshold``

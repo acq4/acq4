@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import queue
-import threading
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 _PRIMARY_UNITS = {'VC': 'A', 'IC': 'V'}
 
-# Longest wait on the stop event before the stop check is polled again during an ITI, s.
+# Longest sleep before the stop check is polled again during an ITI, s.
 _STOP_POLL_INTERVAL = 0.05
 
 
@@ -53,6 +53,7 @@ class _Run:
     pendingIti: float = 0.0  # s, from the end of the last sweep's data to the next sweep
     pendingExtra: float = 0.0  # s added to the next wait
     sets: list = field(default_factory=list)
+    stopped: bool = False  # a stop request ended the run before it finished on its own
 
 
 class _PartialCopier:
@@ -91,23 +92,14 @@ class StimsetRunner:
     be the GUI thread. Each set is driven by `setdriver.SetDriver`, with this runner's DAQ acquisition
     as its sweep source.
 
-    Amplifier settings an analysis function requests are undone automatically, at the end of one of
-    two scopes:
+    Amplifier settings an analysis function requests are restored at the end of their scope: set
+    scope (``SetConfig.amplifier``) when the set ends, run scope (``SetConfig.runAmplifier`` and
+    ``SetResult.runAmplifier``, e.g. VM's autobias target) when the run ends. Sets that must share a
+    run-scope setting have to be in one run: use `runChains`. Why, and what this means for
+    protocols: ``acq4.experiment.actions.stimsets`` module docstring. The auto pipette offset
+    calibration (``pipetteOffset='auto'``) is never undone.
 
-    - set scope (``SetConfig.amplifier``): applied before the set's first sweep, restored when the set
-      ends. E.g. PipetteInBath's holding off, Chirp's Bessel filter.
-    - run scope (``SetConfig.runAmplifier`` and ``SetResult.runAmplifier``): kept for the following
-      sets of the same run and restored when the run ends, i.e. when the ``runSet``/``runChain``/
-      ``runChains`` call returns. MIES keeps these for the rest of the cell; the main one is the
-      autobias target VM measures (``SetResult.runAmplifier.autobiasTarget``), which later IC sets
-      (Rheobase, Ramp, Chirp, ...) hold the cell at and check their baseline against.
-
-    Run-scope settings end with the run because each ACQ4 patch state, entered between runs (e.g.
-    by reseal), sets the amplifier up as it needs and expects to find it as it left it. So sets that
-    must share a run-scope setting have to be in one run: use `runChains` to play several chains in
-    one run (the Autopatch ``run_stimset_chain(..., then=[...])`` action does this, so the chirps
-    after X0NRMP..X7RampN3 run at the autobias target VM measured). Auto calibrations (``'auto'``
-    pipette offset and bridge balance) are never undone.
+    A stop request (*stopCheck*) stops the current sweep early, fails its set and ends the run.
 
     Parameters
     ----------
@@ -116,7 +108,8 @@ class StimsetRunner:
     stimsets : dict
         {name: StimsetDef}; also the name list used for indexing.
     notebook : Notebook
-        Per-cell notebook; saved after every sweep and set.
+        Per-cell notebook; saved after every set. A set cut short by a crash is recorded in its
+        sweeps' ``.index`` (``'notebook'``).
     storageDir : DirHandle or None
         Cell directory to create run directories in.
     testPulse : TestPulseSettings, optional
@@ -132,8 +125,8 @@ class StimsetRunner:
     testPulseDuringIti : bool
         Run the clamp's test pulse (and its autobias) between sweeps of sets that allow it.
     stopCheck : callable, optional
-        Polled on the runner's thread during sweeps and ITIs; returning True has the same effect as
-        `stop`. Lets the caller stop a run from its own thread without a second thread.
+        Returns True once the run should stop. Polled on the runner's thread between sets, during
+        sweeps and, every ``_STOP_POLL_INTERVAL``, during ITIs. Default: never stop.
     """
 
     def __init__(
@@ -149,7 +142,7 @@ class StimsetRunner:
         functions: Optional[dict[str, type[AnalysisFunction]]] = None,
         updateInterval: float = 0.1,
         testPulseDuringIti: bool = True,
-        stopCheck: Optional[Callable[[], bool]] = None,
+        stopCheck: Callable[[], bool] = lambda: False,
     ):
         if manager is None:
             from acq4.Manager import getManager
@@ -168,19 +161,8 @@ class StimsetRunner:
         self.testPulseDuringIti = testPulseDuringIti
         self.stopCheck = stopCheck
         self.amp = AmplifierControl(self.clamp, logger)
-        self._stopEvent = threading.Event()
-        self._running = threading.Lock()
 
     # ------------------------------------------------------------------ public API
-
-    def stop(self) -> None:
-        """Request the run to end: the current sweep stops early, then the set ends. Thread-safe."""
-        self._stopEvent.set()
-
-    @property
-    def stopRequested(self) -> bool:
-        """Whether `stop` was called during this run or *stopCheck* returns True."""
-        return self._stopEvent.is_set() or (self.stopCheck is not None and self.stopCheck())
 
     def runSet(self, name: str) -> SetResult:
         """Run stimset *name* as a run of its own and return its SetResult. Blocks."""
@@ -191,11 +173,11 @@ class StimsetRunner:
     def runChain(self, start: str, end: Optional[str] = None) -> list[tuple[str, SetResult]]:
         """Run *start*, then follow indexing and NextStimSetName on each pass, up to and including *end*.
 
-        Stops after a failed set, an abort, ``stop()``, *end*, or a set that names no next stimset.
-        Indexing plays the stimsets up to an indexing end in case-insensitive name order. It starts
-        from a set's NextIndexingEndStimSetName, or from the start when *end* sorts after *start*
-        (what MIES does after EXTPBREAKN names X0NRMP and indexing end X7RampN3). Stimset names
-        match case-insensitively, as in MIES. Blocks.
+        Stops after a failed set, an abort, a stop request, *end*, or a set that names no next
+        stimset. Indexing plays the stimsets up to an indexing end in case-insensitive name order.
+        It starts from a set's NextIndexingEndStimSetName, or from the start when *end* sorts after
+        *start* (what MIES does after EXTPBREAKN names X0NRMP and indexing end X7RampN3). Stimset
+        names match case-insensitively, as in MIES. Blocks.
         """
         return self.runChains([(start, end)])
 
@@ -203,7 +185,8 @@ class StimsetRunner:
         """Run several chains, each as `runChain` does, in one run, and return all results in order.
 
         Run-scope settings (e.g. VM's autobias target) carry over between chains and are restored
-        at the end. A chain that ends on a failed set does not stop later chains; ``stop()`` does.
+        at the end. A chain that ends on a failed set does not stop later chains; a stop request
+        does.
         """
         chains = [
             (self._stimsetName(s), None if e is None else self._stimsetName(e)) for s, e in chains
@@ -211,8 +194,6 @@ class StimsetRunner:
         results = []
         with self._runScope(start=chains[0][0], end=chains[-1][1]) as run:
             for start, end in chains:
-                if self.stopRequested:
-                    break
                 results += self._chain(start, end, run)
         return results
 
@@ -220,70 +201,69 @@ class StimsetRunner:
         results = []
         name = start
         indexEnd = end if end is not None and start.lower() < end.lower() else None
-        while True:
+        while not self._stopRequested(run):
             outcome = self._runSet(name, run)
             results.append((name, outcome.result))
-            if outcome.endChain or self.stopRequested or not outcome.result.passed or name == end:
+            if outcome.endChain or not outcome.result.passed or name == end:
                 break
             name, indexEnd = self._nextStimset(name, outcome.result, indexEnd)
             if name is None:
                 break
         return results
 
+    def _stopRequested(self, run: _Run) -> bool:
+        """Poll the stop check between sets; once a stop ended the run, stay True."""
+        run.stopped = run.stopped or self.stopCheck()
+        return run.stopped
+
     # ------------------------------------------------------------------ run / set
 
     @contextmanager
     def _runScope(self, start: str, end: Optional[str]):
         _requireWorkerThread()
-        if not self._running.acquire(blocking=False):
-            raise RuntimeError("StimsetRunner is already running")
+        if self.testPulse is not None:
+            testPulse, tpSource = self.testPulse, 'given'
+        else:
+            testPulse, tpSource = testPulseFromClamp(self.clamp)
+        runDir = None
+        if self.storageDir is not None:
+            runDir = self.storageDir.mkdir(
+                'AllenStimsets',
+                autoIncrement=True,
+                info={
+                    'dirType': 'StimsetRun',
+                    'start': start,
+                    'end': end,
+                    'clamp': self.clamp.name(),
+                    'testPulse': _plain(testPulse),
+                    'testPulseSource': tpSource,
+                    'paramOverrides': _plain(self.paramOverrides),
+                    'testPulseDuringIti': self.testPulseDuringIti,
+                    'updateInterval': self.updateInterval,
+                    'asyncQC': ASYNC_QC_SKIPPED,
+                },
+            )
+        run = _Run(dir=runDir, scope=AmplifierScope('run'), testPulse=testPulse)
+        tpWasEnabled = self.clamp.testPulseEnabled()
+        if self.testPulseDuringIti and not tpWasEnabled:
+            self.clamp.enableTestPulse(True)
         try:
-            self._stopEvent.clear()
-            if self.testPulse is not None:
-                testPulse, tpSource = self.testPulse, 'given'
-            else:
-                testPulse, tpSource = testPulseFromClamp(self.clamp)
-            runDir = None
-            if self.storageDir is not None:
-                runDir = self.storageDir.mkdir(
-                    'AllenStimsets',
-                    autoIncrement=True,
-                    info={
-                        'dirType': 'StimsetRun',
-                        'start': start,
-                        'end': end,
-                        'clamp': self.clamp.name(),
-                        'testPulse': _plain(testPulse),
-                        'testPulseSource': tpSource,
-                        'paramOverrides': _plain(self.paramOverrides),
-                        'testPulseDuringIti': self.testPulseDuringIti,
-                        'updateInterval': self.updateInterval,
-                        'asyncQC': ASYNC_QC_SKIPPED,
-                    },
-                )
-            run = _Run(dir=runDir, scope=AmplifierScope('run'), testPulse=testPulse)
-            tpWasEnabled = self.clamp.testPulseEnabled()
-            if self.testPulseDuringIti and not tpWasEnabled:
-                self.clamp.enableTestPulse(True)
-            try:
-                yield run
-            finally:
-                try:
-                    with self._exclusive('restoreRun'):
-                        self.amp.restore(run.scope)
-                finally:
-                    if self.testPulseDuringIti and not tpWasEnabled:
-                        # pause first so a pulse in progress finishes cleanly before the thread stops
-                        with self.clamp.testPulsePaused():
-                            self.clamp.enableTestPulse(False, block=True)
-                    if runDir is not None:
-                        runDir.setInfo(
-                            sets=run.sets,
-                            stopped=self.stopRequested,
-                            runAmplifierChanges=_plain(run.scope.applied),
-                        )
+            yield run
         finally:
-            self._running.release()
+            try:
+                with _exclusive(self.manager, self.clamp, 'restoreRun'):
+                    self.amp.restore(run.scope)
+            finally:
+                if self.testPulseDuringIti and not tpWasEnabled:
+                    # pause first so a pulse in progress finishes cleanly before the thread stops
+                    with self.clamp.testPulsePaused():
+                        self.clamp.enableTestPulse(False, block=True)
+                if runDir is not None:
+                    runDir.setInfo(
+                        sets=run.sets,
+                        stopped=run.stopped,
+                        runAmplifierChanges=_plain(run.scope.applied),
+                    )
 
     def _nextStimset(self, name: str, result: SetResult, indexEnd: Optional[str]):
         if indexEnd is not None and name.lower() < indexEnd.lower():
@@ -325,11 +305,10 @@ class StimsetRunner:
             autobiasTarget=self.amp.autobiasTarget,
             holding=lambda: self.amp.holding(mode),
             commandLimit=commandLimit(self.clamp, mode),
-            stimsets=self.stimsets.__getitem__,
         )
         fn = bindFunction(cls, stimset, params, self.notebook, context, name)
         setRecord = fn.setRecord
-        driver = SetDriver(fn, stop=lambda: self.stopRequested)
+        driver = SetDriver(fn, stop=self.stopCheck)
         setDir = None
         setInfo = {
             'dirType': 'StimsetSet',
@@ -347,7 +326,7 @@ class StimsetRunner:
             setConfig = driver.preSet()
             if setConfig is not None:
                 setInfo['setConfig'] = _plain(setConfig)
-                with self._exclusive('preSet'):
+                with _exclusive(self.manager, self.clamp, 'preSet'):
                     self.clamp.setMode(mode)
                     self.amp.apply(setConfig.runAmplifier, mode, run.scope)
                     self.amp.apply(setConfig.amplifier, mode, setScope)
@@ -361,11 +340,12 @@ class StimsetRunner:
             raise
         finally:
             outcome = driver.outcome
+            run.stopped = run.stopped or outcome.stopped
             try:
-                with self._exclusive('restoreSet'):
+                with _exclusive(self.manager, self.clamp, 'restoreSet'):
                     self.amp.restore(setScope)
                 if outcome.result is not None and outcome.result.runAmplifier.changes():
-                    with self._exclusive('postSet'):
+                    with _exclusive(self.manager, self.clamp, 'postSet'):
                         self.amp.apply(outcome.result.runAmplifier, mode, run.scope)
             finally:
                 setInfo['amplifierChanges'] = _plain(setScope.applied)
@@ -378,7 +358,7 @@ class StimsetRunner:
                     setInfo['result'] = _plain(outcome.result)
                     setInfo['endChain'] = outcome.endChain
                 setInfo['sweeps'] = list(setRecord.sweeps)
-                setInfo['stopped'] = self.stopRequested
+                setInfo['stopped'] = outcome.stopped
                 if setDir is not None:
                     setDir.setInfo(setInfo)
                 self.notebook.save()
@@ -390,55 +370,15 @@ class StimsetRunner:
                     }
                 )
 
-    # ------------------------------------------------------------------ helpers
 
-    def _waitIti(self, run: _Run, itiOverride: Optional[float]) -> dict:
-        """Wait ITI + extra from the end of the last sweep's acquired data, or until a stop request.
-
-        The ITI is *itiOverride*, else the last SweepDecision.iti, else the stimset ITI. Return
-        ``{'iti', 'extra', 'waited'}`` in s, stored in the sweep's metadata.
-        """
-        iti = itiOverride if itiOverride is not None else run.pendingIti
-        extra = run.pendingExtra
-        run.pendingExtra = 0.0
-        if run.lastSweepEnd is None:
-            return {'iti': iti, 'extra': extra, 'waited': 0.0}
-        start = ptime.time()
-        deadline = run.lastSweepEnd + iti + extra
-        while not self.stopRequested:
-            remaining = deadline - ptime.time()
-            if remaining <= 0:
-                break
-            # stop() sets the event at once; stopCheck is polled at this interval
-            self._stopEvent.wait(min(remaining, _STOP_POLL_INTERVAL))
-        return {'iti': iti, 'extra': extra, 'waited': ptime.time() - start}
-
-    def _taskCommand(
-        self, command: np.ndarray, mode: str, dt: float, holding: float, sweepDir
-    ) -> dict:
-        n = len(command)
-        protocol = {'duration': n * dt * 1e-3, 'updateInterval': self.updateInterval}
-        if sweepDir is not None:
-            protocol.update(storeData=True, storageDir=sweepDir)
-        return {
-            'protocol': protocol,
-            self.daqName: {'rate': 1e3 / dt, 'numPts': n, 'downsample': 1},
-            self.clamp.name(): {
-                'mode': mode,
-                'command': command * siPerMiesUnit(mode, 'command') + holding,
-                'recordSecondary': False,
-                'recordState': True,
-            },
-        }
-
-    @contextmanager
-    def _exclusive(self, label: str):
-        """Pause the test pulse (waits for a pulse in progress) and reserve the clamp and DAQ."""
-        with self.clamp.testPulsePaused():
-            with self.manager.reserveDevices(
-                [self.clamp, self.daqName], reserver=f"StimsetRunner.{label}"
-            ):
-                yield
+@contextmanager
+def _exclusive(manager, clamp, label: str):
+    """Pause the test pulse (waits for a pulse in progress) and reserve the clamp and its DAQ."""
+    with clamp.testPulsePaused():
+        with manager.reserveDevices(
+            [clamp, clamp.getDAQName('primary')], reserver=f"StimsetRunner.{label}"
+        ):
+            yield
 
 
 @dataclass
@@ -446,7 +386,7 @@ class _DaqSweep(PlannedSweep):
     """A planned sweep plus what the DAQ source stores in its ``.index`` info."""
 
     stimsetStart: float = 0.0  # ms
-    iti: Optional[dict] = None  # StimsetRunner._waitIti
+    iti: Optional[dict] = None  # _DaqSource._waitIti
     sweepDir: Any = None  # DirHandle or None
     holding: Optional[float] = None  # mV (VC) / pA (IC)
     earlyStopInfo: Optional[dict] = None
@@ -487,7 +427,6 @@ class _DaqSource:
             self.mode,
             self.testPulse,
             cfg.userOnsetDelay,
-            cfg.terminationDelay,
         )
 
     def layout(self, setSweepIndex: int) -> EpochTable:
@@ -497,7 +436,7 @@ class _DaqSource:
         """Build the sweep, then wait for its ITI."""
         built = self._build(setSweepIndex, config.dascale)
         command = built.command  # a new float array, zeroed in place by a ZeroCommand
-        iti = self.runner._waitIti(self.run, config.iti)
+        iti = self._waitIti()
         return _DaqSweep(
             setSweepIndex=setSweepIndex,
             config=config,
@@ -512,6 +451,46 @@ class _DaqSource:
             iti=iti,
         )
 
+    def _waitIti(self) -> dict:
+        """Wait ITI + extra from the end of the last sweep's acquired data, or until a stop request.
+
+        `sweepFinished` sets both: the ITI is the last SweepDecision.iti, else the stimset ITI; the
+        extra is the extraIti of the last sweep's carried-out EarlyStop. Return
+        ``{'iti', 'extra', 'waited'}`` in s, stored in the sweep's metadata.
+        """
+        run = self.run
+        iti, extra = run.pendingIti, run.pendingExtra
+        run.pendingExtra = 0.0
+        if run.lastSweepEnd is None:
+            return {'iti': iti, 'extra': extra, 'waited': 0.0}
+        start = ptime.time()
+        deadline = run.lastSweepEnd + iti + extra
+        stop = self.runner.stopCheck
+        while not stop():
+            remaining = deadline - ptime.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, _STOP_POLL_INTERVAL))
+        return {'iti': iti, 'extra': extra, 'waited': ptime.time() - start}
+
+    def _taskCommand(self, sweep: _DaqSweep, holding: float) -> dict:
+        runner = self.runner
+        n = len(sweep.command)
+        dt = sweep.sampleInterval
+        protocol = {'duration': n * dt * 1e-3, 'updateInterval': runner.updateInterval}
+        if sweep.sweepDir is not None:
+            protocol.update(storeData=True, storageDir=sweep.sweepDir)
+        return {
+            'protocol': protocol,
+            runner.daqName: {'rate': 1e3 / dt, 'numPts': n, 'downsample': 1},
+            runner.clamp.name(): {
+                'mode': sweep.clampMode,
+                'command': sweep.command * siPerMiesUnit(sweep.clampMode, 'command') + holding,
+                'recordSecondary': False,
+                'recordState': True,
+            },
+        }
+
     @contextmanager
     def acquire(self, sweep: _DaqSweep):
         runner = self.runner
@@ -519,14 +498,10 @@ class _DaqSource:
         mode = sweep.clampMode
         if self.setDir is not None:
             sweep.sweepDir = self.setDir.mkdir('sweep', autoIncrement=True)
-        with runner._exclusive('sweep'):
+        with _exclusive(runner.manager, clamp, 'sweep'):
             holding = clamp.getHolding(mode)
             sweep.holding = holding / siPerMiesUnit(mode, 'command')
-            task = runner.manager.createTask(
-                runner._taskCommand(
-                    sweep.command, mode, sweep.sampleInterval, holding, sweep.sweepDir
-                )
-            )
+            task = runner.manager.createTask(self._taskCommand(sweep, holding))
             acq = _DaqAcquisition(runner, sweep, task)
             task.addPartialResultHandler(_PartialCopier(clamp.name(), acq.queue))
             try:
@@ -537,7 +512,7 @@ class _DaqSource:
                     task.stop(abort=True)
                 raise
             finally:
-                if sweep.commandZeroInfo is not None:
+                if acq.zeroed:
                     clamp.setMode(mode)
 
     def sweepFinished(self, sweep: SweepRun) -> None:
@@ -546,9 +521,7 @@ class _DaqSource:
         run = self.run
         run.lastSweepEnd = planned.endTime
         run.pendingIti = decision.iti if decision.iti is not None else self.stimset.iti
-        run.pendingExtra += decision.extraIti
-        if sweep.earlyStop is not None:
-            run.pendingExtra += sweep.earlyStop.extraIti
+        run.pendingExtra = 0.0 if sweep.earlyStop is None else sweep.earlyStop.extraIti
         info = {
             'dirType': 'StimsetSweep',
             'stimset': self.name,
@@ -571,7 +544,6 @@ class _DaqSource:
             'stoppedByUser': sweep.stoppedByUser,
             'notebook': _plain(sweep.record.values),
         }
-        self.runner.notebook.save()
         if planned.sweepDir is not None:
             planned.sweepDir.setInfo(info)
 
@@ -588,6 +560,7 @@ class _DaqAcquisition:
         self.numValid = 0
         self.result = None
         self.stoppedEarly = False
+        self.zeroed = False  # the clamp was switched to I=0; acquire switches it back
 
     def poll(self) -> tuple[int, bool]:
         """Block until the next partial result (at most one update interval), then copy it in."""
@@ -625,6 +598,7 @@ class _DaqAcquisition:
         task = self.task
         sweep = self.sweep
         requested = ptime.time()
+        self.zeroed = True  # before the switch, so a failed switch still gets the mode restored
         effective = self.runner.clamp.switchToZeroCurrent()
         zeroedAt = (effective - task.startTime) * 1e3
         sweep.command[min(int(zeroedAt / sweep.sampleInterval), len(sweep.command)) :] = 0.0

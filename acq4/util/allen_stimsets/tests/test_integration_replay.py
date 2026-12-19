@@ -69,8 +69,8 @@ def chain(request):
 def _vmdaReason(cell, cmp, sc, msg) -> str:
     """Name the test_functions_vm_da expected difference that *msg* is."""
     if (cell, cmp.mset.sci) in vmdaTests.LOST_FILLIN_SETS:
-        return "AdaptiveSupra: MIES drops the negative-slope fill-in found at preSet"
-    if sc is not None and sc.stoppedByUser:
+        return 'D1'  # functions DEVIATIONS
+    if sc is not None and sc.miesStoppedByUser:
         return "MIES DAQ stopped by the user; its early stop is not compared"
     if msg.startswith('action continue'):
         return "MIES acquisition stopped externally (e.g. operator changed stimset)"
@@ -149,13 +149,15 @@ def test_chainInputsComeFromPortedSets(chain):
     cell, rec, res = chain
     nb = res.notebook
     for c in res.sets:
-        if c.result is None:
+        if c.run.abort is not None:
             continue
-        sv = c.setRecord.values
+        sv = c.run.function.setRecord.values
         if c.miesName == 'PSQ_Rheobase':
             assert sv[Keys.PULSE_DURATION] > 0
-            assert all(Keys.AP_CROSSINGS in nb.sweep(sw).values for sw in c.setRecord.sweeps)
-        if c.miesName == 'PSQ_DAScale' and sv[Keys.OPERATION_MODE] == 'Sub' and c.result.passed:
+            assert all(
+                Keys.AP_CROSSINGS in nb.sweep(sw).values for sw in c.run.function.setRecord.sweeps
+            )
+        if c.miesName == 'PSQ_DAScale' and sv[Keys.OPERATION_MODE] == 'Sub' and c.run.result.passed:
             assert sv[Keys.RESISTANCE_FROM_FIT] > 0  # MOhm, read by Chirp
-        if c.miesName == 'PSQ_TrueRestingMembranePotential' and c.result.passed:
+        if c.miesName == 'PSQ_TrueRestingMembranePotential' and c.run.result.passed:
             assert -100 < sv[Keys.FULL_AVERAGE] < 0  # mV, read by Chirp and autobias

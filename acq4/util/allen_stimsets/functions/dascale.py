@@ -26,7 +26,7 @@ from .base import AnalysisFunction, register
 
 # --- notebook keys (MIES units) -------------------------------------------------------------------
 # Sweep values written by DA; RB sweeps must provide Keys.BASELINE_QC, Keys.SPIKE_DETECT and
-# Keys.AP_CROSSINGS, RB sets Keys.SET_QC and Keys.PULSE_DURATION.
+# Keys.AP_CROSSINGS, RB sets Keys.SET_QC (written by the set driver) and Keys.PULSE_DURATION.
 CHUNK0_QC = 'BaselineChunk0QC'  # bool, pre-pulse chunk
 PULSE_EPOCH = 'PulseEpoch'  # [start, end] ms of stimset epoch E1 (sweep axis)
 AUTOBIAS_TARGET = 'AutobiasTarget'  # mV at the sweep
@@ -364,14 +364,13 @@ class DAScale(AnalysisFunction):
             )
             if math.isfinite(finalSlope):
                 passed = passed and any(r.values.get(FI_SLOPE_REACHED_QC) for r in self.setSweeps())
-        values = {Keys.SET_QC: passed, Keys.OPERATION_MODE: self.mode}
+        values = {Keys.OPERATION_MODE: self.mode}
         if self.mode == SUB and self._resistance is not None:
             values[Keys.RESISTANCE_FROM_FIT] = self._resistance[0]
             values[RESISTANCE_FROM_FIT_ERR] = self._resistance[1]
         if self.mode == ADAPTIVE:
             values[FUTURE_DASCALES] = list(self._future)
             values[NEG_SLOPE_FILLIN] = self._negSlopeFillin
-        self.setRecord.values.update(values)
         return SetResult(passed=passed, values=values)
 
     # --- sweep -----------------------------------------------------------------------------------
@@ -422,8 +421,7 @@ class DAScale(AnalysisFunction):
         else:
             sweepPassed, action = self._subSupraPostSweep(data, values, blPassed, samplingPassed)
 
-        lastInSet = self._setSweepIndex >= self.stimset.numSweeps - 1
-        self._setDAScale(limitCheck=not lastInSet)
+        self._setDAScale(limitCheck=True)
         values[Keys.DASCALE_OUT_OF_RANGE] = self._oor
         if self.mode == ADAPTIVE and self._endAtPreSet and action == 'continue':
             action = 'endSetPassed'
@@ -434,7 +432,11 @@ class DAScale(AnalysisFunction):
         )
 
     def _setDAScale(self, limitCheck: bool) -> None:
-        """Set the next sweep's DAScale from the list entry at the current index."""
+        """Set the next sweep's DAScale from the list entry at the current index.
+
+        With *limitCheck*, a DAScale out of range for the next stimset sweep sets ``_oor`` instead
+        (not checked after the stimset's last sweep, `outOfRange`).
+        """
         if self.mode == ADAPTIVE:
             values = [parseFuture(e)[1] for e in self._future]
         else:
@@ -443,10 +445,9 @@ class DAScale(AnalysisFunction):
             return
         v = values[self._index] * (1 + self._modifier)
         dascale = v + self._offset if self._operator == '+' else v * self._offset
-        if limitCheck:
-            if self.dascaleOutOfRange(dascale, self._setSweepIndex + 1):
-                self._oor = True
-                return
+        if limitCheck and self.outOfRange(dascale, self._setSweepIndex):
+            self._oor = True
+            return
         self._dascale = float(dascale)
 
     def _subSupraPostSweep(

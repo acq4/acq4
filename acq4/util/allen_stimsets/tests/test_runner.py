@@ -1,7 +1,6 @@
 """StimsetRunner on the mock NiDAQ with a fake MultiClamp and scripted analysis functions."""
 
 import logging
-import threading
 import time
 from contextlib import contextmanager
 
@@ -219,7 +218,6 @@ def fakeBuildSweep(
     clampMode,
     testPulse,
     userOnsetDelay=0.0,
-    terminationDelay=0.0,
 ):
     """Square epochs after an 'ST' epoch with NaN amplitude, no test pulse; amplitude x DAScale."""
     epochs = EpochTable([Epoch('ST', 0.0, sum(ep.duration for ep in stimset.epochs))])
@@ -476,6 +474,39 @@ def test_early_stop_truncates_and_extends_iti(rig):
     assert elapsed < 3.0
 
 
+def test_early_stop_on_a_finished_task_is_recorded_untruncated(rig, monkeypatch):
+    """An EarlyStop the task can no longer carry out (it finished first) keeps the full sweep."""
+    dm, clamp, storage, notebook = rig
+    n = int(400 / DT)
+    stopEarly = ManagerTask.stopEarly
+
+    def lateStopEarly(task):
+        waitUntil(task.isDone)
+        return stopEarly(task)
+
+    monkeypatch.setattr(ManagerTask, 'stopEarly', lateStopEarly)
+
+    def mid(self, data):
+        if data.numValid > n // 5 and not getattr(self, 'stopped', False):
+            self.stopped = True
+            return EarlyStop('baseline passed')
+
+    fn = scripted('VC', mid=mid)
+    stim = makeStimset('S', numSweeps=1, duration=400.0)
+    result = makeRunner(rig, {'S': stim}, {'S': fn}).runSet('S')
+
+    assert result.passed
+    data = calls(fn, 'postSweep')[0][1]
+    assert data.complete and not data.stoppedEarly
+    # the carried-out EarlyStop ends the midSweep calls: no final call on the full data
+    assert not any(m[1] == n for m in calls(fn, 'midSweep'))
+    info = storage['AllenStimsets_000']['S_000']['sweep_000'].info()
+    early = info['earlyStop']
+    assert early['truncated'] is False
+    assert early['stoppedAt'] is None and early['numPtsAcquired'] is None
+    assert info['midSweep'][0]['taken'] is True and info['numValid'] == n
+
+
 def test_zero_command_switches_to_i0_and_restores_ic(rig):
     dm, clamp, storage, notebook = rig
     n = int(400 / DT)
@@ -515,30 +546,27 @@ def test_zero_command_in_vc_raises_and_releases(rig):
     assert 'error' in storage['AllenStimsets_000']['S_000'].info()
 
 
-def test_iti_override_and_extra(rig):
+def test_decision_iti_replaces_the_stimset_iti(rig):
     dm, clamp, storage, notebook = rig
 
     def post(self, data):
-        return SweepDecision(sweepPassed=True, action='continue', iti=0.6, extraIti=0.1)
+        return SweepDecision(
+            sweepPassed=True, action='continue', iti=0.6 if data.sweep == 0 else None
+        )
 
-    def preSweep(self, i):
-        return SweepConfig(dascale=1.0, iti=0.9 if i == 2 else None)
-
-    fn = scripted('VC', post=post, preSweep=preSweep)
+    fn = scripted('VC', post=post)
     runner = makeRunner(
-        rig, {'S': makeStimset('S', numSweeps=3, iti=5.0, duration=100.0)}, {'S': fn}
+        rig, {'S': makeStimset('S', numSweeps=3, iti=0.3, duration=100.0)}, {'S': fn}
     )
     runner.runSet('S')
     sweeps = storage['AllenStimsets_000']['S_000']
     starts = [sweeps[f'sweep_00{i}']['Clamp1.ma'].read()._info[-1]['startTime'] for i in range(3)]
     i1, i2 = sweeps['sweep_001'].info()['iti'], sweeps['sweep_002'].info()['iti']
-    assert i1['iti'] == 0.6 and i1['extra'] == pytest.approx(
-        0.1
-    )  # decision.iti replaces the stimset's 5 s
-    assert i2['iti'] == 0.9  # SweepConfig.iti wins over decision.iti
-    # ITI + extra after each 100 ms sweep
-    assert starts[1] - starts[0] == pytest.approx(0.8, abs=0.15)
-    assert starts[2] - starts[1] == pytest.approx(1.1, abs=0.15)
+    assert i1['iti'] == 0.6 and i1['extra'] == 0.0  # decision.iti replaces the stimset's 0.3 s
+    assert i2['iti'] == 0.3  # no decision.iti: the stimset's
+    # ITI after each 100 ms sweep
+    assert starts[1] - starts[0] == pytest.approx(0.7, abs=0.15)
+    assert starts[2] - starts[1] == pytest.approx(0.4, abs=0.15)
 
 
 def test_set_end_and_chain(rig):
@@ -653,17 +681,12 @@ def test_abort_set_in_pre_set(rig):
     assert notebook.set(0).values[Keys.SET_QC] is False
 
 
-@pytest.mark.parametrize('how', ['stop', 'stopCheck'])
-def test_stop_ends_sweep_early_and_run(rig, how):
+def test_stop_ends_sweep_early_and_run(rig):
     dm, clamp, storage, notebook = rig
     fn = scripted('VC')
     stimsets = {'S': makeStimset('S', numSweeps=3, duration=2000.0)}
     t0 = time.time()
-    if how == 'stop':
-        runner = makeRunner(rig, stimsets, {'S': fn})
-        threading.Timer(0.5, runner.stop).start()
-    else:
-        runner = makeRunner(rig, stimsets, {'S': fn}, stopCheck=lambda: time.time() - t0 > 0.5)
+    runner = makeRunner(rig, stimsets, {'S': fn}, stopCheck=lambda: time.time() - t0 > 0.5)
     result = runner.runSet('S')
     assert time.time() - t0 < 1.8
     assert result.passed is False and notebook.set(0).values[Keys.SET_QC] is False
@@ -672,6 +695,27 @@ def test_stop_ends_sweep_early_and_run(rig, how):
     assert calls(fn, 'postSet')
     info = storage['AllenStimsets_000']['S_000']['sweep_000'].info()
     assert info['stoppedByUser'] is True and info['earlyStop']['reason'] == 'stopped by user'
+    assert storage['AllenStimsets_000']['S_000'].info()['stopped'] is True
+    assert storage['AllenStimsets_000'].info()['stopped'] is True
+
+
+def test_stop_during_iti_ends_the_wait(rig):
+    dm, clamp, storage, notebook = rig
+    fn = scripted('VC')
+    stimsets = {'S': makeStimset('S', numSweeps=2, iti=5.0, duration=60.0)}
+    t0 = time.time()
+    runner = makeRunner(rig, stimsets, {'S': fn}, stopCheck=lambda: time.time() - t0 > 0.3)
+    result = runner.runSet('S')
+    assert time.time() - t0 < 1.0
+    assert result.passed is False
+    posts = calls(fn, 'postSweep')
+    assert len(posts) == 1 and not posts[0][1].stoppedEarly  # stopped between sweeps
+    assert calls(fn, 'postSet')
+    assert [r.sweep for r in notebook.sweeps()] == [0]
+    assert notebook.set(0).values[Keys.SET_QC] is False
+    setDir = storage['AllenStimsets_000']['S_000']
+    assert setDir.exists('sweep_000') and not setDir.exists('sweep_001')
+    assert setDir.info()['stopped'] is True
     assert storage['AllenStimsets_000'].info()['stopped'] is True
 
 
@@ -802,10 +846,8 @@ def test_restore_switches_mode_for_other_mode_params(rig):
     clamp.mode = 'VC'
     control = AmplifierControl(clamp)
     scope = AmplifierScope('test')
-    control.apply(AmplifierSettings(besselFilter=2000.0, holding=-50.0), 'VC', scope)
-    assert clamp.params['VC']['PrimarySignalLPF'] == 2000.0 and clamp.holding[
-        'VC'
-    ] == pytest.approx(-0.05)
+    control.apply(AmplifierSettings(besselFilter=2000.0, holdingEnabled=False), 'VC', scope)
+    assert clamp.params['VC']['PrimarySignalLPF'] == 2000.0 and clamp.holding['VC'] == 0.0
     clamp.setMode('IC')
     control.restore(scope)
     assert clamp.params['VC']['PrimarySignalLPF'] == 10e3 and clamp.holding['VC'] == pytest.approx(

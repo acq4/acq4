@@ -36,8 +36,7 @@ def lastSetValue(setRecord: SetRecord, notebook, key: str) -> Any:
 
 
 class PatchSeqIC(AnalysisFunction):
-    """Base for SP, RB, RA, CR: parameter checks, DAScale limit check, planned command, pulse
-    duration, notebook access.
+    """Base for SP, RB, RA, CR: parameter checks, planned command, pulse duration, notebook access.
 
     Subclasses call ``checkCommonParams`` in ``preSet`` and set ``self.sweepIndex`` and
     ``self.dascale`` (pA) in ``preSweep``.
@@ -54,20 +53,6 @@ class PatchSeqIC(AnalysisFunction):
         """Raise AbortSet when ``AsyncQCChannels`` is missing (MIES requires it; the async QC
         itself is skipped)."""
         self.param('AsyncQCChannels')
-
-    def isLastSweep(self) -> bool:
-        return self.sweepIndex >= self.stimset.numSweeps - 1
-
-    def outOfRange(self, dascale: float) -> Optional[bool]:
-        """Return whether *dascale* (pA) fails the limit check for the next stimset sweep.
-
-        Returns None (not checked) on the stimset's last sweep, as MIES does. For Chirp this is a
-        deliberate deviation (``functions`` DEVIATIONS D3): MIES's last-sweep test there reads the
-        previous set's sweep count.
-        """
-        if self.isLastSweep():
-            return None
-        return self.dascaleOutOfRange(dascale, self.sweepIndex + 1)
 
     def plannedCommand(
         self, epochs: EpochTable, length: int, dt: float, zeroedAt=None
@@ -118,9 +103,9 @@ class PatchSeqIC(AnalysisFunction):
         return cached[1]
 
     def lastPassingSet(self, analysisType: str, where=None) -> Optional[SetRecord]:
-        """Return the newest set of *analysisType* with a true ``SET_QC`` that matches *where*."""
+        """Return the newest set of *analysisType* with a true set value ``SET_QC`` that matches
+        *where*."""
         return self.notebook.lastSet(
             analysisType,
-            where=lambda s: bool(lastSetValue(s, self.notebook, Keys.SET_QC))
-            and (where is None or where(s)),
+            where=lambda s: bool(s.values.get(Keys.SET_QC)) and (where is None or where(s)),
         )

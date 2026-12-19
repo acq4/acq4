@@ -163,7 +163,7 @@ def run(man, clampName='Clamp1', storageDir=None, icDascale=20.0, vcIti=2.0, icI
         'VC',
         0.005,
         numSweeps=2,
-        amplifier=AmplifierSettings(besselFilter=5000.0, holding=-20.0),
+        amplifier=AmplifierSettings(besselFilter=5000.0, holdingEnabled=False),
         iti=vcIti,
     )
     ic = passThrough(

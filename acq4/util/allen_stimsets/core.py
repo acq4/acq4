@@ -161,7 +161,6 @@ class AmplifierSettings:
     """
 
     holdingEnabled: Optional[bool] = None
-    holding: Optional[float] = None  # pA (IC) or mV (VC)
     bridgeBalanceEnabled: Optional[bool] = None  # IC only
     capNeutralizationEnabled: Optional[bool] = None  # IC only
     pipetteOffset: Optional[Literal['auto']] = None
@@ -188,7 +187,6 @@ class SetConfig:
     insertTestPulse: bool = True
     testPulseDuringIti: bool = True  # MIES "TP during ITI"
     userOnsetDelay: float = 0.0  # ms, before the stimset (after the inserted TP)
-    terminationDelay: float = 0.0  # ms, after the stimset
     amplifier: AmplifierSettings = field(default_factory=AmplifierSettings)  # restored at set end
     runAmplifier: AmplifierSettings = field(
         default_factory=AmplifierSettings
@@ -201,7 +199,6 @@ class SweepConfig:
 
     dascale: float  # pA (IC) or mV (VC) per stimset unit
     userEpochs: list[Epoch] = field(default_factory=list)
-    iti: Optional[float] = None  # s before this sweep; None uses the stimset ITI
 
 
 @dataclass(frozen=True)
@@ -236,8 +233,7 @@ class SweepDecision:
 
     sweepPassed: bool
     action: SetAction
-    extraIti: float = 0.0  # s
-    iti: Optional[float] = None  # s; replaces the ITI before the next sweep
+    iti: Optional[float] = None  # s; replaces the stimset ITI before the next sweep
     reason: str = ''
 
 

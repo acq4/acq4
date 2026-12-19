@@ -29,6 +29,7 @@ from ._patchseq import (
     lastSetValue,
 )
 from .base import register
+from .dascale import lastPassingDAScaleSet
 
 # notebook values
 RESISTANCE = 'InputResistance'  # MOhm, set: DA Sub resistance the initial DAScale comes from
@@ -159,10 +160,11 @@ class Chirp(PatchSeqIC):
 
     The set passes once 3 passing sweeps share a DAScale. A spike in the chirp (SpikeCheck) applies
     DAScaleModifier once and stops the sweep. Set values: ``RESISTANCE``, ``INITIAL_SCALE`` (pA),
-    ``SPIKE_CHECK``, ``Keys.SET_QC``. Per sweep: ``STIMSET_QC``, ``SPIKE_PASS``, ``INSIDE_BOUNDS``,
-    ``BOUNDS_ACTION``, ``BOUNDS_STATE``, ``BOUNDS_LOWER``, ``BOUNDS_UPPER``, ``Keys.BASELINE_QC``,
-    ``Keys.DASCALE_OUT_OF_RANGE``, ``Keys.PULSE_DURATION``, ``Keys.SAMPLING_QC``, ``Keys.ASYNC_QC``,
-    ``Keys.SWEEP_QC`` (entries stay absent where MIES leaves them unset).
+    ``SPIKE_CHECK`` (and the driver's ``Keys.SET_QC``). Per sweep: ``STIMSET_QC``, ``SPIKE_PASS``,
+    ``INSIDE_BOUNDS``, ``BOUNDS_ACTION``, ``BOUNDS_STATE``, ``BOUNDS_LOWER``, ``BOUNDS_UPPER``,
+    ``Keys.BASELINE_QC``, ``Keys.DASCALE_OUT_OF_RANGE``, ``Keys.PULSE_DURATION``,
+    ``Keys.SAMPLING_QC``, ``Keys.ASYNC_QC``, ``Keys.SWEEP_QC`` (entries stay absent where MIES leaves
+    them unset).
     """
 
     miesName = 'PSQ_Chirp'
@@ -200,9 +202,7 @@ class Chirp(PatchSeqIC):
             if self.operator not in ('+', '*'):
                 raise AbortSet(f"{self.miesName}: DAScaleOperator {self.operator!r} not '+' or '*'")
 
-        sub = self.lastPassingSet(
-            'DA', where=lambda s: lastSetValue(s, self.notebook, Keys.OPERATION_MODE) == 'Sub'
-        )
+        sub = lastPassingDAScaleSet(self.notebook, 'Sub')
         resistance = (
             None if sub is None else lastSetValue(sub, self.notebook, Keys.RESISTANCE_FROM_FIT)
         )
@@ -266,7 +266,7 @@ class Chirp(PatchSeqIC):
     def _setNext(self, dascale: float) -> bool:
         """Make *dascale* (pA, rounded) the next sweep's DAScale unless it fails the limit check."""
         new = float(igorRound(dascale))
-        self.oor = self.outOfRange(new)
+        self.oor = self.outOfRange(new, self.sweepIndex)
         if not self.oor:
             self.nextDascale = new
         return not self.oor
@@ -401,7 +401,6 @@ class Chirp(PatchSeqIC):
 
     def postSet(self) -> SetResult:
         passed, _ = setHasPassed(self._passedAndScales())
-        self.setRecord.values[Keys.SET_QC] = passed
         result = SetResult(passed)
         if passed:
             target = None

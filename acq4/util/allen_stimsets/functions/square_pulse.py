@@ -77,7 +77,7 @@ class SquarePulse(PatchSeqIC):
                 self.step = STEP_UP_SMALL
             newScale = x + self.step
 
-        oor = None if newScale is None else self.outOfRange(newScale)
+        oor = None if newScale is None else self.outOfRange(newScale, self.sweepIndex)
         if newScale is not None and not oor:
             self.nextDascale = newScale
         if oor:
@@ -85,7 +85,7 @@ class SquarePulse(PatchSeqIC):
             action = 'abort'
         if not sampling:
             action = 'abort'
-        if action == 'continue' and self.isLastSweep():
+        if action == 'continue' and self.isLastSweep(self.sweepIndex):
             action = 'abort'  # no sweep left: the set fails, which aborts the chain
         values.update({STEP_SIZE: self.step, Keys.SWEEP_QC: passed})
         if oor is not None:
@@ -95,6 +95,4 @@ class SquarePulse(PatchSeqIC):
         )
 
     def postSet(self) -> SetResult:
-        passed = self.passingSweepCount() >= 1
-        self.setRecord.values[Keys.SET_QC] = passed
-        return SetResult(passed)
+        return SetResult(self.passingSweepCount() >= 1)

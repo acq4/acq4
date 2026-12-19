@@ -133,6 +133,4 @@ class Ramp(PatchSeqIC):
         return SweepDecision(passed, action, reason=f"{passes}/{self.required} passing sweeps")
 
     def postSet(self) -> SetResult:
-        passed = self.passingSweepCount() >= self.required
-        self.setRecord.values[Keys.SET_QC] = passed
-        return SetResult(passed)
+        return SetResult(self.passingSweepCount() >= self.required)

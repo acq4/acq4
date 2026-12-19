@@ -12,7 +12,7 @@ import pytest
 from scipy.signal import lfilter
 
 from acq4.util.allen_stimsets import core, qc
-from acq4.util.allen_stimsets.core import MIN_SAMPLE_INTERVAL, EarlyStop, SweepData
+from acq4.util.allen_stimsets.core import MIN_SAMPLE_INTERVAL, EarlyStop
 from acq4.util.allen_stimsets.functions import _vc_common as vc
 from acq4.util.allen_stimsets.functions.access_resistance_smoke import AccessResistanceSmoke
 from acq4.util.allen_stimsets.functions.base import RunContext, functionFor
@@ -20,7 +20,7 @@ from acq4.util.allen_stimsets.functions.pipette_in_bath import PipetteInBath
 from acq4.util.allen_stimsets.functions.seal_evaluation import SealEvaluation
 from acq4.util.allen_stimsets.tools.mies_nwb import UNKNOWN_MODE, MiesRecording, userKey
 from acq4.util.allen_stimsets.notebook import ASYNC_QC_SKIPPED, Keys, Notebook
-from acq4.util.allen_stimsets.setdriver import SetDriver, bindFunction
+from acq4.util.allen_stimsets.setdriver import SetDriver, SetRun, bindFunction
 from acq4.util.allen_stimsets.tools.replay import replayRecording
 from acq4.util.allen_stimsets.stimset import buildSweep, loadProductionStimsets
 
@@ -153,13 +153,8 @@ def prod():
     return loadProductionStimsets()
 
 
-def _context(stimsets):
-    return RunContext(
-        autobiasTarget=lambda: None,
-        holding=lambda: 0.0,
-        commandLimit=1000.0,
-        stimsets=stimsets.__getitem__,
-    )
+def _context():
+    return RunContext(autobiasTarget=lambda: None, holding=lambda: 0.0, commandLimit=1000.0)
 
 
 def resistor(r, offset=0.0, noise=0.0, seed=0):
@@ -200,31 +195,14 @@ def piecewise(t, before, after):
     return response
 
 
-@dataclasses.dataclass
-class SweepRun:
-    data: SweepData
-    earlyStop: object
-    decision: object
-    values: dict
-
-
-@dataclasses.dataclass
-class SetRun:
-    fn: object
-    setConfig: object
-    sweeps: list
-    result: object
-    notebook: Notebook
-    abort: object  # setdriver.SetAbort or None
-
-
-def runSet(cls, stimset, params, response, chunk=50.0, stopAfter=None):
+def runSet(cls, stimset, params, response, chunk=50.0, stopAfter=None) -> SetRun:
     """Play *stimset* through *cls* with the runner's set driver on synthetic sweeps.
 
     *response* gives the AD trace (pA) per sweep; *stopAfter* (ms) truncates acquisition (user stop).
+    Returns the driver's outcome (the bound function is ``function``).
     """
     nb = Notebook()
-    fn = bindFunction(cls, stimset, params, nb, _context({stimset.name: stimset}))
+    fn = bindFunction(cls, stimset, params, nb, _context())
     driver = SetDriver(fn)
     cfg = driver.preSet()
     if cfg is not None:
@@ -239,9 +217,7 @@ def runSet(cls, stimset, params, response, chunk=50.0, stopAfter=None):
 
         source = SyntheticSource(nb, stimset.numSweeps, 'VC', dt, build, respond, chunk, stopAfter)
         driver.runSweeps(source)
-    run = driver.outcome
-    sweeps = [SweepRun(s.sweepData(), s.earlyStop, s.decision, s.record.values) for s in run.sweeps]
-    return SetRun(fn, cfg, sweeps, run.result, nb, run.abort)
+    return driver.outcome
 
 
 def _replaceEpoch(stimset, i, **changes):
@@ -282,21 +258,24 @@ def test_pbPasses(pbStimset):
     assert run.setConfig.runAmplifier.changes() == {}
     (s,) = run.sweeps
     assert s.earlyStop is None
-    assert s.values['PipetteResistance'] == pytest.approx(7.0, rel=1e-2)
-    assert s.values['PipetteResistanceQC'] and s.values[Keys.BASELINE_QC]
-    assert s.values[Keys.ASYNC_QC] == ASYNC_QC_SKIPPED
+    assert s.record.values['PipetteResistance'] == pytest.approx(7.0, rel=1e-2)
+    assert s.record.values['PipetteResistanceQC'] and s.record.values[Keys.BASELINE_QC]
+    assert s.record.values[Keys.ASYNC_QC] == ASYNC_QC_SKIPPED
     assert s.decision.sweepPassed and s.decision.action == 'endSetPassed'
     assert run.result.passed and run.result.nextStimset == 'EXTPCllATT180424_DA_0'
     assert run.result.nextIndexingEnd is None
     assert run.result.runAmplifier.changes() == {}
-    assert run.notebook.set(0).values[Keys.SET_QC] is True
-    assert run.notebook.set(0).values['PipetteResistance'] == s.values['PipetteResistance']
+    assert run.function.notebook.set(0).values[Keys.SET_QC] is True
+    assert (
+        run.function.notebook.set(0).values['PipetteResistance']
+        == s.record.values['PipetteResistance']
+    )
 
 
 def test_pbResistanceOutOfRange(pbStimset):
     run = runSet(PipetteInBath, pbStimset, dict(pbStimset.params), resistor(15.0))
     (s,) = run.sweeps
-    assert s.values[Keys.BASELINE_QC] and not s.values['PipetteResistanceQC']
+    assert s.record.values[Keys.BASELINE_QC] and not s.record.values['PipetteResistanceQC']
     assert s.decision.action == 'abort' and not s.decision.sweepPassed
     assert not run.result.passed and run.result.nextStimset is None
 
@@ -305,14 +284,14 @@ def test_pbLeakFailStopsEarlyAndRequestsPipetteOffset(pbStimset):
     run = runSet(PipetteInBath, pbStimset, dict(pbStimset.params), resistor(7.0, offset=150.0))
     (s,) = run.sweeps
     assert isinstance(s.earlyStop, EarlyStop)
-    assert s.data.acquiredDuration == pytest.approx(
+    assert s.sweepData().acquiredDuration == pytest.approx(
         600.0
     )  # end of the 500 ms chunk after 100 ms TP
-    assert s.values['Chk0LeakCurrent'] == pytest.approx(150.0)
-    assert s.values['Chk0LeakCurrentQC'] == qc.QC_FAILED
-    assert s.values['Chk0RMSShortQC'] == qc.QC_PASSED
-    assert not s.values[Keys.BASELINE_QC] and s.values['AutoPipetteOffset']
-    assert math.isnan(s.values['PipetteResistance'])
+    assert s.record.values['Chk0LeakCurrent'] == pytest.approx(150.0)
+    assert s.record.values['Chk0LeakCurrentQC'] == qc.QC_FAILED
+    assert s.record.values['Chk0RMSShortQC'] == qc.QC_PASSED
+    assert not s.record.values[Keys.BASELINE_QC] and s.record.values['AutoPipetteOffset']
+    assert math.isnan(s.record.values['PipetteResistance'])
     assert not run.result.passed
     assert run.result.runAmplifier.changes() == {'pipetteOffset': 'auto'}
 
@@ -321,9 +300,9 @@ def test_pbRmsFailStopsEarly(pbStimset):
     run = runSet(PipetteInBath, pbStimset, dict(pbStimset.params), resistor(7.0, noise=30.0))
     (s,) = run.sweeps
     assert isinstance(s.earlyStop, EarlyStop)
-    assert s.values['Chk0RMSShortQC'] == qc.QC_FAILED
-    assert math.isnan(s.values['Chk0LeakCurrentQC'])  # not reached
-    assert not s.values['AutoPipetteOffset']
+    assert s.record.values['Chk0RMSShortQC'] == qc.QC_FAILED
+    assert math.isnan(s.record.values['Chk0LeakCurrentQC'])  # not reached
+    assert not s.record.values['AutoPipetteOffset']
     assert run.result.runAmplifier.changes() == {}
 
 
@@ -343,13 +322,13 @@ def test_pbSamplingMultiplier(pbStimset):
     params = dict(pbStimset.params, SamplingMultiplier=4, SamplingFrequency=50)
     run = runSet(PipetteInBath, pbStimset, params, resistor(7.0))
     assert run.setConfig.sampleInterval == pytest.approx(0.02)
-    assert run.sweeps[0].values[Keys.SAMPLING_QC] and run.result.passed
+    assert run.sweeps[0].record.values[Keys.SAMPLING_QC] and run.result.passed
 
     # 4x slower than the expected 200 kHz fails sampling QC and ends the set
     params = dict(pbStimset.params, SamplingMultiplier=4, NumberOfFailedSweeps=4)
     run = runSet(PipetteInBath, pbStimset, params, resistor(7.0))
     (s,) = run.sweeps
-    assert not s.values[Keys.SAMPLING_QC] and s.decision.action == 'abort'
+    assert not s.record.values[Keys.SAMPLING_QC] and s.decision.action == 'abort'
 
 
 @pytest.mark.parametrize(
@@ -401,16 +380,16 @@ def test_pbTwoTestpulses(pbStimset):
     run = runSet(
         PipetteInBath, pbStimset, dict(pbStimset.params, NumberOfTestpulses=2), resistor(7.0)
     )
-    eps = {ep.name: ep for ep in run.sweeps[0].data.epochs}
+    eps = {ep.name: ep for ep in run.sweeps[0].sweepData().epochs}
     assert eps['U_TP1_P'].start == eps['E5'].start
-    assert run.sweeps[0].values['PipetteResistance'] == pytest.approx(7.0, rel=1e-3)
+    assert run.sweeps[0].record.values['PipetteResistance'] == pytest.approx(7.0, rel=1e-3)
 
 
 def test_pbStoppedByUserBeforeChunk(pbStimset):
     run = runSet(PipetteInBath, pbStimset, dict(pbStimset.params), resistor(7.0), stopAfter=300.0)
     (s,) = run.sweeps
-    assert s.earlyStop is None and not s.values[Keys.BASELINE_QC]
-    assert 'Chk0QC' not in s.values
+    assert s.earlyStop is None and not s.record.values[Keys.BASELINE_QC]
+    assert 'Chk0QC' not in s.record.values
 
 
 # ---- SE
@@ -421,14 +400,18 @@ def test_seBothOneGroupSuffices(seStimset):
     response = piecewise(t11, resistor(2000.0), resistor(500.0))
     run = runSet(SealEvaluation, seStimset, dict(seStimset.params), response)
     (s,) = run.sweeps
-    names = [ep.name for ep in s.data.epochs if ep.name.startswith('U_')]
+    names = [ep.name for ep in s.sweepData().epochs if ep.name.startswith('U_')]
     assert {'U_BLS0', 'U_BLS1', 'U_TP5_B1'} <= set(names) and len(names) == 2 + 6 * 4
-    assert s.data.epochs.get('U_BLS1').start == pytest.approx(t11)
-    assert s.values['SealResistanceA'] == pytest.approx(2000.0, rel=1e-3)
-    assert s.values['SealResistanceB'] == pytest.approx(500.0, rel=1e-3)
-    assert s.values['SealResistanceMax'] == s.values['SealResistanceA']
-    assert s.values['SealResistanceQC'] and s.values['Chk1QC'] and s.values[Keys.BASELINE_QC]
-    assert s.values['TestPulseGroup'] == 'Both'
+    assert s.sweepData().epochs.get('U_BLS1').start == pytest.approx(t11)
+    assert s.record.values['SealResistanceA'] == pytest.approx(2000.0, rel=1e-3)
+    assert s.record.values['SealResistanceB'] == pytest.approx(500.0, rel=1e-3)
+    assert s.record.values['SealResistanceMax'] == s.record.values['SealResistanceA']
+    assert (
+        s.record.values['SealResistanceQC']
+        and s.record.values['Chk1QC']
+        and s.record.values[Keys.BASELINE_QC]
+    )
+    assert s.record.values['TestPulseGroup'] == 'Both'
     assert run.result.passed and run.result.nextStimset == 'EXTPBREAKN180424_DA_0'
 
 
@@ -438,8 +421,12 @@ def test_seBothNeedsBothBaselines(seStimset):
     run = runSet(SealEvaluation, seStimset, dict(seStimset.params), response)
     (s,) = run.sweeps
     assert s.earlyStop is None  # no mid-sweep QC
-    assert s.values['Chk0QC'] and not s.values['Chk1QC'] and not s.values[Keys.BASELINE_QC]
-    assert s.values['SealResistanceQC'] and not s.decision.sweepPassed
+    assert (
+        s.record.values['Chk0QC']
+        and not s.record.values['Chk1QC']
+        and not s.record.values[Keys.BASELINE_QC]
+    )
+    assert s.record.values['SealResistanceQC'] and not s.decision.sweepPassed
     assert not run.result.passed
 
 
@@ -450,18 +437,18 @@ def test_seSingleGroup(seStimset, group, expected):
     params = dict(seStimset.params, TestPulseGroupSelector=group)
     run = runSet(SealEvaluation, seStimset, params, response)
     (s,) = run.sweeps
-    epochs = s.data.epochs
+    epochs = s.sweepData().epochs
     names = [ep.name for ep in epochs if ep.name.startswith('U_')]
     assert len(names) == 1 + 3 * 4 and 'U_BLS1' not in names and 'U_TP3' not in names
     groupStart = 100.0 if group == 'First' else t11
     assert epochs.get('U_BLS0').start == pytest.approx(groupStart)
     assert epochs.get('U_TP0').start == pytest.approx(groupStart + 500.0)
     own, other = ('A', 'B') if group == 'First' else ('B', 'A')
-    assert s.values[f'SealResistance{own}'] == pytest.approx(expected, rel=1e-3)
-    assert math.isnan(s.values[f'SealResistance{other}'])
-    assert s.values['SealResistanceMax'] == s.values[f'SealResistance{own}']
-    assert 'Chk1QC' not in s.values and s.values[Keys.BASELINE_QC]
-    assert s.values['SealResistanceQC'] == (expected >= 1000.0)
+    assert s.record.values[f'SealResistance{own}'] == pytest.approx(expected, rel=1e-3)
+    assert math.isnan(s.record.values[f'SealResistance{other}'])
+    assert s.record.values['SealResistanceMax'] == s.record.values[f'SealResistance{own}']
+    assert 'Chk1QC' not in s.record.values and s.record.values[Keys.BASELINE_QC]
+    assert s.record.values['SealResistanceQC'] == (expected >= 1000.0)
     assert run.result.passed == (expected >= 1000.0)
 
 
@@ -470,8 +457,8 @@ def test_seUnacquiredChunkFails(seStimset):
         SealEvaluation, seStimset, dict(seStimset.params), resistor(2000.0), stopAfter=800.0
     )
     (s,) = run.sweeps
-    assert s.values['Chk0QC'] and 'Chk1QC' not in s.values
-    assert not s.values[Keys.BASELINE_QC] and math.isnan(s.values['SealResistanceB'])
+    assert s.record.values['Chk0QC'] and 'Chk1QC' not in s.record.values
+    assert not s.record.values[Keys.BASELINE_QC] and math.isnan(s.record.values['SealResistanceB'])
     assert not s.decision.sweepPassed
 
 
@@ -512,30 +499,33 @@ def test_arBreakInPasses(arStimset):
     run = runSet(AccessResistanceSmoke, arStimset, dict(arStimset.params), cell(10.0, 300.0, 0.05))
     (s,) = run.sweeps
     assert s.earlyStop is None
-    assert 10.0 < s.values['AccessResistance'] < 14.0
-    assert s.values['SteadyStateResistance'] == pytest.approx(310.0, rel=1e-2)
-    assert s.values['AccessToSteadyStateRatio'] == pytest.approx(
-        s.values['AccessResistance'] / s.values['SteadyStateResistance']
+    assert 10.0 < s.record.values['AccessResistance'] < 14.0
+    assert s.record.values['SteadyStateResistance'] == pytest.approx(310.0, rel=1e-2)
+    assert s.record.values['AccessToSteadyStateRatio'] == pytest.approx(
+        s.record.values['AccessResistance'] / s.record.values['SteadyStateResistance']
     )
-    assert s.values['AccessResistanceQC'] and s.values['ResistanceRatioQC']
-    assert {ep.name for ep in s.data.epochs if ep.name.startswith('U_BLS')} == {'U_BLS0'}
+    assert s.record.values['AccessResistanceQC'] and s.record.values['ResistanceRatioQC']
+    assert {ep.name for ep in s.sweepData().epochs if ep.name.startswith('U_BLS')} == {'U_BLS0'}
     assert run.setConfig.amplifier.changes() == run.setConfig.runAmplifier.changes() == {}
     assert run.result.passed and run.result.nextStimset == 'X0NRMP_DA_0'
     assert run.result.nextIndexingEnd == 'X7RampN3_DA_0'
-    assert run.notebook.set(0).values['AccessResistance'] == s.values['AccessResistance']
+    assert (
+        run.function.notebook.set(0).values['AccessResistance']
+        == s.record.values['AccessResistance']
+    )
 
 
 def test_arHighAccessTriesAllSweeps(arStimset):
     run = runSet(AccessResistanceSmoke, arStimset, dict(arStimset.params), cell(30.0, 300.0, 0.05))
     assert [s.decision.action for s in run.sweeps] == ['continue', 'continue', 'abort']
-    assert not run.sweeps[0].values['AccessResistanceQC']
+    assert not run.sweeps[0].record.values['AccessResistanceQC']
     assert not run.result.passed and run.result.nextStimset is None
 
 
 def test_arRatioFails(arStimset):
     run = runSet(AccessResistanceSmoke, arStimset, dict(arStimset.params), cell(15.0, 40.0, 0.05))
     s = run.sweeps[0]
-    assert s.values['AccessResistanceQC'] and not s.values['ResistanceRatioQC']
+    assert s.record.values['AccessResistanceQC'] and not s.record.values['ResistanceRatioQC']
 
 
 def test_arLeakFailStopsEarly(arStimset):
@@ -543,9 +533,15 @@ def test_arLeakFailStopsEarly(arStimset):
     run = runSet(AccessResistanceSmoke, arStimset, dict(arStimset.params), response)
     s = run.sweeps[0]
     assert isinstance(s.earlyStop, EarlyStop)
-    assert s.data.acquiredDuration == pytest.approx(600.0)
-    assert s.values['Chk0LeakCurrentQC'] == qc.QC_FAILED and not s.values[Keys.BASELINE_QC]
-    assert math.isnan(s.values['AccessResistance']) and not s.values['AccessResistanceQC']
+    assert s.sweepData().acquiredDuration == pytest.approx(600.0)
+    assert (
+        s.record.values['Chk0LeakCurrentQC'] == qc.QC_FAILED
+        and not s.record.values[Keys.BASELINE_QC]
+    )
+    assert (
+        math.isnan(s.record.values['AccessResistance'])
+        and not s.record.values['AccessResistanceQC']
+    )
     assert len(run.sweeps) == 3 and not run.result.passed
 
 
@@ -554,7 +550,7 @@ def test_arSmokeTestInfiniteLimits(prod):
     noise = resistor(math.inf, noise=2.0)  # open circuit: noise only
     run = runSet(AccessResistanceSmoke, stimset, dict(stimset.params), noise)
     (s,) = run.sweeps
-    assert s.values['AccessResistanceQC'] and s.values['ResistanceRatioQC']
+    assert s.record.values['AccessResistanceQC'] and s.record.values['ResistanceRatioQC']
     assert run.result.passed and run.result.nextStimset == 'EXTPINBATH180424_DA_0'
 
 
@@ -563,8 +559,8 @@ def test_arNegativeResistanceFailsFiniteLimit(arStimset):
     response = lambda *a: -cell(10.0, 300.0, 0.05)(*a)  # noqa: E731
     run = runSet(AccessResistanceSmoke, arStimset, dict(arStimset.params), response)
     s = run.sweeps[0]
-    assert s.values['AccessResistance'] < 0 and s.values['SteadyStateResistance'] < 0
-    assert not s.values['AccessResistanceQC'] and not s.decision.sweepPassed
+    assert s.record.values['AccessResistance'] < 0 and s.record.values['SteadyStateResistance'] < 0
+    assert not s.record.values['AccessResistanceQC'] and not s.decision.sweepPassed
 
 
 def test_arRatioParam(arStimset):

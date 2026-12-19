@@ -84,10 +84,10 @@ class DummyDA(AnalysisFunction):
 def test_midSweepGetsGrowingPartialData(rec):
     mset = setOf(rec, 'X1PS_SubThresh_DA_0')
     cmp = replaySet(rec, mset, DummyDA, stimsets='labnotebook', chunk=100.0)
-    fn = cmp.function
+    fn = cmp.run.function
     first = rec.sweep(mset.sweeps[0])
     step = int(round(100.0 / first.sampleInterval))
-    counts = [c[0] for c in fn.calls[: cmp.sweeps[0].midSweepCalls]]
+    counts = [c[0] for c in fn.calls[: cmp.sweeps[0].run.midSweepCalls]]
     assert counts[:3] == [step, 2 * step, 3 * step]
     assert (
         counts[-1] == first.numValid
@@ -114,8 +114,8 @@ def test_comparisonAgainstLabnotebook(rec):
 
     cmp = replaySet(rec, mset, StopsLikeMies, stimsets='labnotebook')
     assert [s.dascale for s in cmp.sweeps] == [-30, -50, -70, -90, -110]
-    assert all(s.earlyStopAt == pytest.approx(2500.0, abs=100) for s in cmp.sweeps)
-    assert cmp.miesSetPassed is True and cmp.result.passed
+    assert all(s.run.earlyStopAt == pytest.approx(2500.0, abs=100) for s in cmp.sweeps)
+    assert cmp.miesSetPassed is True and cmp.run.result.passed
     # U_X0 is not a MIES epoch; everything else matches
     assert all(m.endswith('user epoch U_X0 not in MIES') for m in cmp.mismatches())
 
@@ -163,10 +163,12 @@ def test_zeroCommandRecorded(rec):
 
     cmp = replaySet(rec, mset, Zeroes, stimsets='labnotebook')
     s = cmp.sweeps[0]
-    assert isinstance(s.zeroCommand, ZeroCommand) and s.zeroCommandAt == pytest.approx(1000.0)
-    calls = cmp.function.calls[: s.midSweepCalls]
+    assert isinstance(s.run.zeroCommand, ZeroCommand) and s.run.zeroCommandAt == pytest.approx(
+        1000.0
+    )
+    calls = cmp.run.function.calls[: s.run.midSweepCalls]
     assert calls[9][2] is None and calls[10][2] == pytest.approx(1000.0)
-    assert cmp.function.posts[0].commandZeroedAt == pytest.approx(1000.0)
+    assert cmp.run.function.posts[0].commandZeroedAt == pytest.approx(1000.0)
 
 
 def test_abortInPreSet(rec):
@@ -204,7 +206,7 @@ def test_replayRecordingFillsNotebookInOrder(rec):
         notebook=nb,
         stimsets='labnotebook',
     )
-    order = [(c.mset.stimset, c.setRecord.sci) for c in res.sets]
+    order = [(c.mset.stimset, c.run.function.setRecord.sci) for c in res.sets]
     assert order[0] == ('X1PS_SubThresh_DA_0', 0)
     assert [st for st, _ in order[:3]] == [
         'X1PS_SubThresh_DA_0',
@@ -221,7 +223,7 @@ def test_replayRecordingFillsNotebookInOrder(rec):
     assert skipped['EXTPEXPEND180424_DA_0'] == 'no analysis function'
     # sweep 95: MIES DAQ was stopped by the user, so its early stop is not a mismatch
     user = [s for c in res.sets for s in c.sweeps if s.sweep == 95][0]
-    assert user.stoppedByUser and not any('early stop' in m for m in user.mismatches())
+    assert user.miesStoppedByUser and not any('early stop' in m for m in user.mismatches())
 
 
 def test_runContextFromLabnotebook(rec):

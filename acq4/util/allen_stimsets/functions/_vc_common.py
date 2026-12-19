@@ -2,7 +2,7 @@
 
 Units follow MIES: ms, pA, mV, MOhm. Notebook keys written by every function here:
 
-- ``Keys.BASELINE_QC``, ``Keys.SWEEP_QC`` (sweep), ``Keys.SET_QC`` (set): bool.
+- ``Keys.BASELINE_QC``, ``Keys.SWEEP_QC`` (sweep): bool. The set driver writes ``Keys.SET_QC``.
 - ``Chk<k>RMSShort``, ``Chk<k>RMSLong``, ``Chk<k>LeakCurrent``: pA, NaN when not computed.
 - ``Chk<k>RMSShortQC``, ``Chk<k>RMSLongQC``, ``Chk<k>LeakCurrentQC``: labnotebook encoding
   (1 pass, 0 fail, -1 not applicable, NaN not reached); ``Chk<k>QC``: bool.
@@ -150,11 +150,10 @@ class VCQCFunction(AnalysisFunction):
     def postSet(self) -> SetResult:
         """Set QC = at least one passing sweep; on pass, return NextStimSetName / -IndexingEnd."""
         passed = self.passingSweepCount() >= 1
-        values: dict[str, Any] = {Keys.SET_QC: passed}
+        values: dict[str, Any] = {}
         if self.setRecord.sweeps:
             last = self.notebook.sweep(self.setRecord.sweeps[-1]).values
             values.update({k: last[k] for k in self.setValueKeys if k in last})
-        self.setRecord.values.update(values)
         return self.nextStimsetResult(passed, runAmplifier=self.postSetAmplifier(), values=values)
 
     def postSetAmplifier(self) -> AmplifierSettings:
