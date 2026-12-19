@@ -237,7 +237,7 @@ def test_chirp_cycle_epochs():
         'C_DA_0',
         [(0, {0: 100}, {}), (3, {0: 1000, 2: 1, 6: 2, 24: 20, 43: 1}, {}), (0, {0: 100}, {})],
     )
-    table = s.epochTable(0, 0.0, 0.08)
+    table = buildSweep(s, 0, 1.0, 0.08, 'IC', None).epochs
     cycles = table.withPrefix('E1_TG_C')
     full = [e for e in cycles if '_H' not in e.name]
     assert full[0].name == 'E1_TG_C0' and full[0].start == pytest.approx(100.0, abs=0.08)

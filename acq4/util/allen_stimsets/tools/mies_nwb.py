@@ -21,7 +21,15 @@ import h5py
 import numpy as np
 
 from ..core import ClampMode, Epoch, EpochTable, SweepData
-from ..stimset import EpochDef, StimsetDef, decodeParams, decodeText, igorNum, loadStimsets
+from ..stimset import (
+    EpochDef,
+    StimsetDef,
+    buildSweep,
+    decodeParams,
+    decodeText,
+    igorNum,
+    loadStimsets,
+)
 
 NUM_HEADSTAGES = 8
 INDEP = 8  # labnotebook layer for headstage-independent entries
@@ -345,7 +353,7 @@ class MiesRecording:
         """Return a ``StimsetDef`` built from the sweep's labnotebook (stim wave note, ITI, function).
 
         ``epochs`` are those of stimset sweep 0. Carries no WP/WPT detail, so its ``wave`` and
-        ``epochTable`` may not match the embedded stimset; use `stimsets` when those are needed.
+        epochs may not match the embedded stimset; use `stimsets` when those are needed.
         """
         hs = self._headstage(sweep, headstage)
         note = self.stimWaveNote(sweep, hs)
@@ -574,7 +582,7 @@ class MiesRecording:
 
         Drops ``UA`` and (unless *user*) user epochs. For early-stopped sweeps, the stimset epochs
         ``ST``, ``E<i>`` and their chirp cycle sub-epochs that MIES cut or removed are rebuilt with
-        the runner's builder (``StimsetDef.epochTable`` of the embedded stimset, see
+        the runner's builder (``stimset.buildSweep`` of the embedded stimset, see
         `_stimsetEpochs`); rebuilt epochs carry the tag ``Reconstructed=True``. Other epochs below
         ``E<i>`` (e.g. pulse-train pulses) are not rebuilt.
         """
@@ -602,9 +610,11 @@ class MiesRecording:
     def _stimsetEpochs(self, rec: MiesSweep) -> list[Epoch]:
         """Rebuild ``ST``, ``E<i>`` and the chirp cycle sub-epochs of *rec* as MIES records them.
 
-        Built by ``StimsetDef.epochTable`` (the runner's layout) from the recorded onset delays;
-        amplitudes have the sweep's DAScale applied, times are rounded to 0.1 µs, and every epoch
-        ends at the latest one sample before the stimset end, as in MIES's epoch records.
+        The ``E<i>`` epochs are ``stimset.buildSweep``'s (the runner's layout, which rounds the onset
+        to whole samples as MIES does), built with the recorded onset delays as user onset delay and
+        no inserted test pulse; amplitudes have the sweep's DAScale applied, times are rounded to
+        0.1 µs, and every epoch ends at the latest one sample before the stimset end, as in MIES's
+        epoch records.
         """
         hs = rec.headstage
         delay = self.setting(rec.sweep, 'Delay onset auto', hs) + self.setting(
@@ -613,12 +623,21 @@ class MiesRecording:
         oodDAQ = self.setting(rec.sweep, 'Delay onset oodDAQ', hs)  # absent in older files
         delay += 0.0 if oodDAQ is None else oodDAQ
         dt = rec.sampleInterval
-        table = self.stimsets()[rec.stimset].epochTable(rec.setSweepIndex, delay, dt)
+        built = buildSweep(
+            self.stimsets()[rec.stimset],
+            rec.setSweepIndex,
+            1.0,
+            dt,
+            rec.clampMode,
+            None,
+            userOnsetDelay=delay,
+        )
+        table = [ep for ep in built.epochs if ep.name.startswith('E')]
         stEnd = round(max(ep.end for ep in table) - dt, 4)
         out = [
             Epoch(
                 'ST',
-                round(delay, 4),
+                round(built.stimsetStart, 4),
                 stEnd,
                 tags={'Type': 'Stimset', 'TreeLevel': '0', 'Reconstructed': 'True'},
             )

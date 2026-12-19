@@ -136,19 +136,6 @@ class StimsetDef:
             self._gridCache['wave'] = cached
         return cached
 
-    def epochTable(
-        self, setSweepIndex: int, offset: float, sampleInterval: float = MIN_SAMPLE_INTERVAL
-    ) -> EpochTable:
-        """Return ``E<i>`` epochs (and chirp cycle sub-epochs) for one sweep, DAScale 1.
-
-        Times in ms, shifted to start at *offset*, at the DAQ boundaries for *sampleInterval*.
-        """
-        self._checkSupported(setSweepIndex)
-        gridLength = sum(_segmentLength(self, ep) for ep in self.epochs)
-        n = _decimatedLength(gridLength, _decimationFactor(sampleInterval))
-        entries = _stimsetEpochs(self, offset, offset + n * sampleInterval, sampleInterval, 1.0)
-        return EpochTable(_sortedEpochs(entries))
-
     def _checkSupported(self, setSweepIndex: int) -> None:
         if not 0 <= setSweepIndex < self.numSweeps:
             raise IndexError(
