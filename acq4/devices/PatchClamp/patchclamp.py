@@ -9,7 +9,7 @@ from acq4.devices.PatchClamp.gui import PatchClampDeviceGui
 from acq4.devices.PatchClamp.testpulse import TestPulseThread
 from acq4.filetypes.MultiPatchLog import TEST_PULSE_NUMPY_DTYPE
 from acq4.util import Qt
-from neuroanalysis.stimuli import SquarePulse
+from neuroanalysis.stimuli import Offset, SquarePulse, Stimulus
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
 
@@ -159,12 +159,15 @@ class PatchClamp(Device):
         total = pad + duration + pad
         numPts = int(total * sampleRate)
         square = SquarePulse(start_time=pad, duration=duration, amplitude=amplitude)
-        cmdData = square.eval(n_pts=numPts, t0=0, sample_rate=sampleRate).data + self.getHolding(mode)
+        holding = self.getHolding(mode)
+        cmdData = square.eval(n_pts=numPts, t0=0, sample_rate=sampleRate).data + holding
+        items = ([Offset(float(holding))] if holding != 0 else []) + [square]
+        stimulus = Stimulus(description='zap', units='V' if mode == 'VC' else 'A', items=items)
         daqName = self.getDAQName("primary")
         cmd = {
             'protocol': {'duration': total},
             daqName: {'rate': sampleRate, 'numPts': numPts, 'downsample': 1},
-            self.name(): {'mode': mode, 'command': cmdData, 'stimulus': square},
+            self.name(): {'mode': mode, 'command': cmdData, 'stimulus': stimulus},
         }
         task = getManager().createTask(cmd)
         task.reserveDevices(reserver=f"{self.name()}.zap")
