@@ -127,7 +127,8 @@ class SweepData:
     ``data`` and ``command`` always have the full planned length; only ``data[:numValid]`` is acquired
     and settled, the rest is NaN. ``command`` is what was output (stimset x DAScale plus inserted TP),
     excluding holding, after any mid-sweep zeroing. Successive ``midSweep`` calls may receive the same
-    arrays filled in place; copy anything kept across calls.
+    arrays filled in place; copy anything kept across calls. Both arrays are read-only for
+    functions: they may be shared (replay hands over the recording's cached traces).
     """
 
     sweep: int  # experiment-wide sweep number

@@ -384,9 +384,13 @@ class _RecordedAcquisition:
         self.pos = 0
 
     def poll(self) -> tuple[int, bool]:
-        """Report the end only on a poll that brings no new data: on the rig, data arriving is never
-        known to be the last, so a function's EarlyStop on the chunk where MIES's own early stop cut
-        the recording is carried out, as MIES's was."""
+        """Report the end only on a poll that brings no new data.
+
+        A recording MIES stopped early ends at the chunk on which MIES's function stopped it, while
+        MIES was still acquiring, so a matching EarlyStop on that chunk must reach a live acquisition
+        to be carried out, as MIES's was. (The rig's DAQ source can instead report done on a poll
+        that still brings the final data; SetDriver's record-only midSweep rule exists for that.)
+        """
         new = min(self.pos + self.step, self.ms.numValid)
         if new == self.pos:
             return new, True

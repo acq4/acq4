@@ -60,7 +60,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PlannedSweep:
-    """A sweep a source is about to acquire, with the buffers acquisition fills in place."""
+    """A sweep a source is about to acquire, with the buffers acquisition fills.
+
+    A source may replace ``data`` at ``finish`` (replay hands over the recording's cached trace),
+    so read ``data`` after ``finish``. Functions must not write into ``data``/``command``.
+    """
 
     setSweepIndex: int
     config: SweepConfig  # what preSweep returned
@@ -74,7 +78,8 @@ class PlannedSweep:
 
 
 class Acquisition(Protocol):
-    """One sweep being acquired. Writes into ``PlannedSweep.data``/``command`` in place."""
+    """One sweep being acquired. Fills ``PlannedSweep.data``/``command``; ``finish`` may replace
+    ``data``."""
 
     def poll(self) -> tuple[int, bool]:
         """Wait briefly for more data; return (settled sample count, whether acquisition ended)."""
@@ -86,7 +91,8 @@ class Acquisition(Protocol):
         """Stop stimulating for the rest of the sweep; return when that took effect, ms."""
 
     def finish(self) -> tuple[int, bool]:
-        """Write the final data; return (settled sample count, whether the sweep was cut short)."""
+        """Write or replace the final ``PlannedSweep.data``; return (settled sample count, whether
+        the sweep was cut short)."""
 
 
 class SweepSource(Protocol):
