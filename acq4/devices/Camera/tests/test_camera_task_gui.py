@@ -7,11 +7,15 @@ from acq4.devices.Camera.Camera import CameraTaskResult
 from acq4.devices.Camera.taskGUI import CameraTaskGui
 from acq4.devices.Camera.tests.camera_fakes import (
     NORMAL,
+    PRECISE,
     NPTS,
+    RATE,
+    FakeFixedFuture,
     FakeFuture,
     SyntheticDaq,
     makeFrames,
     makeTask,
+    pulseTrace,
 )
 from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeTaskRunner, assertShowsSettled, disposeDock
 
@@ -103,21 +107,37 @@ def test_run_that_ended_without_a_result_does_not_hold_back_the_next(dock, monke
 
 def _recordSetImage(monkeypatch, gui):
     """Replace the dock's ImageView.setImage with a recorder; return the list of (image, kwargs)
-    calls.
+    calls, so a test can check which image was shown and whether it autoranged.
     """
-    # MetaArray lacks .size, which this pyqtgraph's ImageView.setImage requires; record the calls
-    # instead
     calls = []
     monkeypatch.setattr(gui.ui.imageView, 'setImage', lambda img, **kw: calls.append((img, kw)))
     return calls
 
 
-def test_final_result_display_unchanged(dock, monkeypatch):
-    calls = _recordSetImage(monkeypatch, dock)
+def _finalResult(pulses):
+    """Return a final result of 3 frames from a task whose exposure trace has *pulses*."""
+    frames = makeFrames(3)
+    task = makeTask(PRECISE, SyntheticDaq(pulseTrace(pulses)), FakeFixedFuture(frames))
+    return task.getResult()
+
+
+def test_final_result_shows_stack_on_frame_times(dock):
     final = CameraTaskResult(makeFrames(3), None)
     dock.handleResult(final, {})
-    assert len(calls) == 1 and calls[0][0] is final.asArray()
-    assert np.array_equal(calls[0][1]['xvals'], final.frameTimes()[0])
+    times, precise = final.frameTimes()
+    assert not precise
+    assert dock.ui.imageView.image is final.asArray()
+    assert np.array_equal(dock.ui.imageView.tVals, times)
+
+
+def test_final_result_shows_stack_on_exposure_times(dock):
+    final = _finalResult([(200, 300), (700, 800), (1200, 1300)])
+    dock.handleResult(final, {})
+    times, precise = final.frameTimes()
+    assert precise
+    np.testing.assert_allclose(times, np.array([200, 700, 1200]) / RATE)
+    assert dock.ui.imageView.image is final.asArray()
+    assert np.array_equal(dock.ui.imageView.tVals, times)
 
 
 def test_none_final_drops_live_image_and_curves(dock):

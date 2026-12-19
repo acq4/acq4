@@ -944,7 +944,6 @@ class CameraTaskResult:
                 arr = self.asArray()
                 if arr is not None:
                     times, precise = self.frameTimes()
-                    times = times[: arr.shape[0]]
                     info = [
                         axis(name="Time", units="s", values=times),
                         axis(name="x"),
@@ -960,7 +959,7 @@ class CameraTaskResult:
         return self._daqResult
 
     def frameTimes(self):
-        """Return (times, precise), or (None, False) if there are no frames.
+        """Return (times, precise), or (None, False) if there are no frames. *times* has one time per frame.
 
         With exposure timing and at least one rising edge, *precise* is True and *times* are on the
         DAQ record's time axis (seconds from the record's first sample): frames with an edge get

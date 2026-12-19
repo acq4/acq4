@@ -43,9 +43,6 @@ class CameraTaskGui(DAQGenericTaskGui):
             self.vLines.append(l)
             self.plots['exposure'].addItem(l)
             
-        self.frameTicks = pg.VTickGroup()
-        self.frameTicks.setYRange([0.8, 1.0])
-        
         self.ui.imageView.sigTimeChanged.connect(self.timeChanged)
         
         self.taskRunner.sigTaskPaused.connect(self.taskPaused)
@@ -144,10 +141,8 @@ class CameraTaskGui(DAQGenericTaskGui):
                 self.ui.imageView.clear()
             else:
                 frames = result.asArray()
-                frameTimes, precise = result.frameTimes()
-                self.ui.imageView.setImage(frames, xvals=frameTimes[:len(frames)])
-                if precise:
-                    self.frameTicks.setXVals(frameTimes)
+                frameTimes, _ = result.frameTimes()
+                self.ui.imageView.setImage(frames, xvals=frameTimes)
                 
         DAQGenericTaskGui.handleResult(self, None if result is None else result.daqResult(), params)
         
