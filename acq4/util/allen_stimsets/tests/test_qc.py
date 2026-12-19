@@ -1,3 +1,9 @@
+"""Tests for the patch-seq QC helpers (``qc``): synthetic cases and recorded cells.
+
+The recorded-cell tests need the Allen share (``//allen/programs/celltypes/production/...``) and
+skip outside the Allen network; the rest run anywhere.
+"""
+
 import math
 
 import numpy as np

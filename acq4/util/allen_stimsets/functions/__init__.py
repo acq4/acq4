@@ -3,8 +3,10 @@
 The port reproduces MIES's per-sweep and per-set decisions, with the MIES bugs found while porting
 fixed. Most fixes change only stored values or sample alignment. The four below change a decision
 (pass/fail, DAScale, early stop or set end); they are deliberate deviations. The cells are the
-recorded cells the replay tests compare against (``tests/test_functions_vm_da.py``
-``LOST_FILLIN_SETS``, ``tests/test_functions_sp_rb_ra_cr.py`` ``EXPECTED``).
+recorded cells the replay tests compare against; their expected-difference tables
+(``tests/test_functions_vm_da.py`` ``LOST_FILLIN_SETS``, ``tests/test_functions_sp_rb_ra_cr.py``
+``EXPECTED``) name the deviation (D1..D4) each difference shows, and fail when one goes stale:
+update the entry here when they change.
 
 DEVIATIONS
 ----------
@@ -23,10 +25,11 @@ D2. Chirp evaluates bounds over the chirp cycles only (``chirp.Chirp.midSweep``)
     last evaluated cycle (``U_CR_CE``). Why: the bounds rate the chirp response; a baseline dip
     before the chirp should not rescale DAScale. Fires in cell 1544261931, C2CHIRPB180503_DA_0
     (SCI 4309349): sweep 81 is inside bounds (``__BA``, pass, no early stop) where MIES saw
-    ``__BB`` (decrease, early stop at 7459.1 ms), so sweep 82 plays 30 pA instead of MIES's 16 pA.
+    ``__BB`` (decrease, early stop at 7459.1 ms), so sweep 82 plays 30 pA instead of MIES's 16 pA
+    (and its pulse duration differs by DAC rounding of that DAScale).
 
 D3. Chirp runs the DAScale limit check on every sweep but the stimset's last
-    (``_patchseq.PatchSeqIC.outOfRange``). MIES: the last-sweep test reads the previous set's
+    (``base.AnalysisFunction.outOfRange``). MIES: the last-sweep test reads the previous set's
     sweep count, so it can skip the check on a sweep that is not the last. Port: uses this set's
     stimset sweep index. Why: a DAScale beyond the DAC range must not be played. Fires in cell
     1544261931, C2CHIRPB180503_DA_0 (SCI 4309349), sweep 72: checked (in range) where MIES did
