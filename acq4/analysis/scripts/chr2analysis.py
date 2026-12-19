@@ -18,7 +18,7 @@ def ledPulseDurKey(info):
     for key in LED_PULSE_DUR_KEYS:
         if key in info:
             return key
-    raise KeyError(LED_PULSE_DUR_KEYS[0])
+    raise KeyError(f"none of {LED_PULSE_DUR_KEYS} in sequence info")
 
 #initialized = False
 #
