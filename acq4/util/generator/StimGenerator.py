@@ -4,9 +4,10 @@ StimGenerator.py -  Stimulus waveform generator + Qt widget
 Copyright 2010  Luke Campagnola
 Distributed under MIT/X11 license. See license.txt for more infomation.
 
-The StimGenerator class is a Qt widget that provides a text box for 
-entering python code used to generate waveforms. Functions available
-for evaluation are provided in waveforms.py.
+The StimGenerator class is a Qt widget that provides a text box for
+entering python code used to generate waveforms. The code can call the
+functions in waveforms.py, and stim() with the neuroanalysis stimulus
+classes in STIMULUS_CLASSES (see the generator's Help page).
 """
 
 from collections import OrderedDict
