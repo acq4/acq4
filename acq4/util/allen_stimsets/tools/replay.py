@@ -32,8 +32,7 @@ class SweepComparison:
 
     run: SweepRun
     sweep: int
-    setSweepIndex: int  # MIES's stimset sweep index
-    clampMode: str  # MIES's
+    miesSetSweepIndex: int  # MIES's stimset sweep index
     miesDascale: float
     miesStoppedEarly: bool
     miesAcquired: float  # ms
@@ -99,7 +98,6 @@ class SetComparison:
     unreplayed: list[int] = field(
         default_factory=list
     )  # MIES sweeps after the function ended the set
-    notes: list[str] = field(default_factory=list)
 
     @property
     def aborted(self) -> Optional[str]:
@@ -262,8 +260,7 @@ def replaySet(
         comp = SweepComparison(
             run=sweep,
             sweep=ms.sweep,
-            setSweepIndex=ms.setSweepIndex,
-            clampMode=ms.clampMode,
+            miesSetSweepIndex=ms.setSweepIndex,
             miesDascale=ms.dascale,
             miesStoppedEarly=ms.stoppedEarly,
             miesAcquired=ms.acquiredDuration,
@@ -356,7 +353,7 @@ class _RecordedSource:
             self._plannedEpochs(setSweepIndex), self.recorded(setSweepIndex).dascale
         )
 
-    def plan(self, setSweepIndex: int, config: SweepConfig) -> PlannedSweep:
+    def plan(self, setSweepIndex: int, config: SweepConfig, stop) -> PlannedSweep:
         ms = self.recorded(setSweepIndex)
         return PlannedSweep(
             setSweepIndex=setSweepIndex,
@@ -365,7 +362,7 @@ class _RecordedSource:
             clampMode=ms.clampMode,
             sampleInterval=ms.sampleInterval,
             data=np.full(ms.numPoints, np.nan),
-            command=ms.command.copy(),
+            command=ms.command,  # read-only here: zeroCommand leaves the recorded command as is
             epochs=self._plannedEpochs(setSweepIndex).copy(),
             dascale=ms.dascale,
         )
@@ -389,10 +386,15 @@ class _RecordedAcquisition:
         self.pos = 0
 
     def poll(self) -> tuple[int, bool]:
+        """Report the end only on a poll that brings no new data: on the rig, data arriving is never
+        known to be the last, so a function's EarlyStop on the chunk where MIES's own early stop cut
+        the recording is carried out, as MIES's was."""
         new = min(self.pos + self.step, self.ms.numValid)
+        if new == self.pos:
+            return new, True
         self.sweep.data[self.pos : new] = self.recorded[self.pos : new]
         self.pos = new
-        return new, new >= self.ms.numValid
+        return new, False
 
     def stopEarly(self, action: EarlyStop) -> None:
         pass  # the recording is what it is; the request is compared with MIES's
@@ -401,9 +403,10 @@ class _RecordedAcquisition:
         return self.pos * self.ms.sampleInterval
 
     def finish(self) -> tuple[int, bool]:
-        n = self.ms.numValid
-        self.sweep.data[:n] = self.recorded[:n]
-        return n, self.ms.stoppedEarly
+        # the recording's cached trace (planned length, NaN after the last acquired sample) replaces
+        # the acquisition buffer, so a kept comparison holds no copy of it
+        self.sweep.data = self.recorded
+        return self.ms.numValid, self.ms.stoppedEarly
 
 
 def _userEpochDiffs(
@@ -478,7 +481,7 @@ def formatReport(sets: Sequence[SetComparison], skipped: Sequence[tuple[MiesSet,
             miesNext = 'cont' if s.miesContinued else ('user' if s.miesStoppedByUser else 'end')
             decision = s.run.decision
             row = (
-                f"  {s.sweep:>5} {s.setSweepIndex:>3} {_fmt(s.dascale):>9} / {_fmt(s.miesDascale):<8} "
+                f"  {s.sweep:>5} {s.miesSetSweepIndex:>3} {_fmt(s.dascale):>9} / {_fmt(s.miesDascale):<8} "
                 f"{ourStop:>9} / {miesStop:<9} {_fmt(decision.sweepPassed)}/{_fmt(s.miesSweepPassed)}   "
                 f"{decision.action:>14} {miesNext:>5}"
             )

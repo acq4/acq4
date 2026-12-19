@@ -1,8 +1,12 @@
 """Tests for the offline replay (``tools.replay``) of analysis functions over recorded MIES cells.
 
 Needs the recorded cells on the Allen share (``//allen/programs/celltypes/production/...``):
-outside the Allen network these tests skip, except `test_unscaledLayout`.
+outside the Allen network these tests skip, except `test_unscaledLayout` and
+`test_earlyStopOnTheChunkMiesStoppedAtIsTaken` (a fake recording).
 """
+
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,16 +16,25 @@ from acq4.util.allen_stimsets.core import (
     AbortSet,
     EarlyStop,
     Epoch,
+    EpochTable,
     SetConfig,
     SetResult,
     SweepConfig,
     SweepDecision,
     ZeroCommand,
 )
-from acq4.util.allen_stimsets.functions.base import AnalysisFunction
-from acq4.util.allen_stimsets.tools.mies_nwb import MiesRecording
+from acq4.util.allen_stimsets.functions.base import AnalysisFunction, RunContext
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
-from acq4.util.allen_stimsets.tools.replay import replayRecording, replaySet, unscaledLayout
+from acq4.util.allen_stimsets.setdriver import PlannedSweep, SetDriver, bindFunction
+from acq4.util.allen_stimsets.stimset import EpochDef, StimsetDef
+from acq4.util.allen_stimsets.tools.mies_nwb import MiesRecording
+from acq4.util.allen_stimsets.tools.replay import (
+    SweepComparison,
+    _RecordedAcquisition,
+    replayRecording,
+    replaySet,
+    unscaledLayout,
+)
 
 from .test_mies_nwb import cellFile
 
@@ -244,9 +257,81 @@ def test_runContextFromLabnotebook(rec):
     assert limit == pytest.approx(32767 / 3200 * 400)
 
 
-def test_unscaledLayout():
-    from acq4.util.allen_stimsets.core import EpochTable
+def test_earlyStopOnTheChunkMiesStoppedAtIsTaken():
+    # a fake recording MIES early-stopped at 450 of 1000 samples; replayed in 100-sample chunks, the
+    # function asks to stop on the chunk that brings the last recorded samples, as MIES did
+    dt, n, numValid = 0.1, 1000, 450
+    recorded = np.full(n, np.nan)
+    recorded[:numValid] = 1.0
+    ms = SimpleNamespace(
+        data=recorded,
+        command=np.zeros(n),
+        numValid=numValid,
+        sampleInterval=dt,
+        stoppedEarly=True,
+    )
 
+    class Source:
+        numSweeps = 1
+
+        def layout(self, setSweepIndex):
+            return EpochTable([])
+
+        def plan(self, setSweepIndex, config, stop):
+            return PlannedSweep(
+                setSweepIndex, config, 0, 'IC', dt, np.full(n, np.nan), ms.command,
+                EpochTable([]), config.dascale,
+            )  # fmt: skip
+
+        @contextmanager
+        def acquire(self, sweep):
+            yield _RecordedAcquisition(ms, sweep, chunk=100 * dt)
+
+        def sweepFinished(self, sweep):
+            pass
+
+    class StopsAtTheEnd(AnalysisFunction):
+        miesName = 'Scripted'
+        analysisType = 'XX'
+        clampMode = 'IC'
+
+        def preSet(self):
+            return SetConfig(sampleInterval=dt)
+
+        def preSweep(self, setSweepIndex, layout):
+            return SweepConfig(dascale=1.0)
+
+        def midSweep(self, data):
+            return EarlyStop('enough') if data.numValid >= numValid else None
+
+        def postSweep(self, data):
+            return SweepDecision(True, 'endSetPassed')
+
+        def postSet(self):
+            return SetResult(True)
+
+    stimset = StimsetDef('S', [EpochDef('square', n * dt)], 1, 0.0, None, {})
+    context = RunContext(autobiasTarget=lambda: None, holding=lambda: 0.0, commandLimit=1e3)
+    fn = bindFunction(StopsAtTheEnd, stimset, {}, Notebook(), context)
+    (run,) = SetDriver(fn).run(Source()).sweeps
+    assert [(a.taken, a.at) for a in run.actions] == [(True, pytest.approx(numValid * dt))]
+    assert run.planned.data is recorded  # the comparison keeps no copy of the trace
+    comp = SweepComparison(
+        run=run,
+        sweep=0,
+        miesSetSweepIndex=0,
+        miesDascale=1.0,
+        miesStoppedEarly=True,
+        miesAcquired=numValid * dt,
+        miesStoppedByUser=False,
+        miesSweepPassed=True,
+        miesContinued=False,
+        exhausted=True,
+    )
+    assert comp.mismatches() == []
+
+
+def test_unscaledLayout():
     t = EpochTable([Epoch('TP_P', 0, 1, 10.0), Epoch('E1', 1, 2, 50.0), Epoch('E0', 0, 1)])
     out = unscaledLayout(t, 25.0)
     assert [e.amplitude for e in out][:2] == [10.0, 2.0] and np.isnan(out[2].amplitude)
