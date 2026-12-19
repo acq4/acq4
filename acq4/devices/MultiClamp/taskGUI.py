@@ -6,7 +6,6 @@ from acq4.devices.Device import TaskGui
 from acq4.devices.daq_result import channelRow
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
-from acq4.util.generator.StimGenerator import StimGenerator
 from acq4.util.SequenceRunner import runSequence
 from acq4.util.run_curve import RunCurve
 
@@ -137,8 +136,8 @@ class MultiClampTaskGui(TaskGui):
         self.timeVals = numpy.linspace(0, float(self.numPts)/self.rate, self.numPts)
         self.updateWaves()
         
-    def sequenceRenames(self, state):
-        return StimGenerator.sequenceRenames(state['waveGeneratorWidget'])
+    def sequenceRenames(self):
+        return self.ui.waveGeneratorWidget.sequenceRenames()
 
     def listSequence(self):
         return self.ui.waveGeneratorWidget.listSequences()
@@ -245,14 +244,14 @@ class MultiClampTaskGui(TaskGui):
     
     def getSingleWave(self, params=None):
         ## waveGenerator generates values in V or A
-        return self._offsetGenerator().getSingle(self.rate, self.numPts, params)
+        return self._applyHoldingOffset().getSingle(self.rate, self.numPts, params)
 
     def getSingleWaveAndStimulus(self, params=None):
         """Return ``(waveform, Stimulus or None)`` for sequence point *params*, offset by the holding value."""
-        return self._offsetGenerator().getSingleAndStimulus(self.rate, self.numPts, params)
+        return self._applyHoldingOffset().getSingleAndStimulus(self.rate, self.numPts, params)
 
-    def _offsetGenerator(self):
-        """Return the wave generator, its offset set to the current holding value."""
+    def _applyHoldingOffset(self):
+        """Set the wave generator's offset to the current holding value; return the generator."""
         self.ui.waveGeneratorWidget.setOffset(self.stateGroup.state()['holdingSpin'])
         return self.ui.waveGeneratorWidget
         

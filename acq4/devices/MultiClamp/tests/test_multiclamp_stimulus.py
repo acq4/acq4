@@ -10,8 +10,11 @@ from neuroanalysis import stimuli
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    WaveDAQ, addPulse, assertSavedStimulus, checkLegacyGeneratorRestore, runDeviceCommand,
+)
 from acq4.tests.task_fakes import FakeManager, waitUntil
+from acq4.tests.task_gui_fakes import FakeDaqDock, FakeTaskRunner
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
 from acq4.devices.MultiClamp.tests.test_multiclamp_result import FakeMultiClamp
 from acq4.devices.PatchClamp import testpulse
@@ -101,26 +104,6 @@ def test_test_pulse_stimulus_end_to_end(dm):
 ## MultiClampTaskGui.generateTask
 
 
-class _DaqUi(Qt.QObject):
-    sigChanged = Qt.Signal(object)
-
-    def currentState(self):
-        return {'rate': RATE, 'numPts': NPTS}
-
-
-class _TaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
-
-    def __init__(self):
-        Qt.QObject.__init__(self)
-        self.daqUi = _DaqUi()
-
-    def getDevice(self, name):
-        return self.daqUi
-
-
 class _GuiClamp(Qt.QObject):
     sigStateChanged = Qt.Signal(object)
     sigHoldingChanged = Qt.Signal(object, object)
@@ -143,7 +126,7 @@ class _GuiClamp(Qt.QObject):
 
 @pytest.fixture
 def clampGui(qtbot):
-    runner = _TaskRunner()
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
     dev = _GuiClamp()
     gui = MultiClampTaskGui(dev, runner)
     qtbot.addWidget(gui)
@@ -154,13 +137,7 @@ def clampGui(qtbot):
 
 
 def _addPulse(gen):
-    gen.stimParams.addNew('Pulse')
-    pulse = gen.stimParams.children()[-1]
-    pulse['amplitude'] = -10e-3
-    amp = pulse.param('amplitude')
-    amp['sequence'] = 'list'
-    amp['list'] = '-10e-3, -20e-3'
-    return pulse
+    return addPulse(gen, [-10e-3, -20e-3])
 
 
 def test_generateTask_simple_mode(clampGui):
@@ -194,14 +171,8 @@ def test_generateTask_i0_mode(clampGui):
     assert 'stimulus' not in task
 
 
-def test_sequenceRenames_legacy_state(clampGui):
-    state = clampGui.saveState()
-    assert clampGui.sequenceRenames(state) == {}
-    state['waveGeneratorWidget'] = {'advancedMode': False, 'stimuli': {'Pulse': {
-        'type': 'pulse',
-        'length': {'sequence': 'list', 'list': '1*ms, 2*ms', 'value': 0.001},
-    }}}
-    renames = clampGui.sequenceRenames(state)
-    clampGui.restoreState(state)
-    assert renames == {'Pulse_length': 'Pulse_duration'}
-    assert list(clampGui.listSequence()) == ['Pulse_duration']
+def test_task_gui_reports_legacy_sequence_renames(clampGui):
+    def setGenState(state, genState):
+        state['waveGeneratorWidget'] = genState
+
+    checkLegacyGeneratorRestore(clampGui, setGenState)

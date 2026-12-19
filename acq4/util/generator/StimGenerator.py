@@ -19,13 +19,15 @@ import types
 
 import pyqtgraph.units as units
 from neuroanalysis import stimuli
+from acq4.logging_config import get_logger
 from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
 from .StimParamSet import STIM_TYPES, StimParamSet
-from .stimstate import _isLegacy, convertLegacyState, legacySequenceRenames
+from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
+logger = get_logger(__name__)
 
 ## neuroanalysis classes available to evaluated functions: those of the simple stim tree, plus the
 ## Stimulus container its compiled text uses for inputs
@@ -52,6 +54,9 @@ class StimGenerator(Qt.QWidget):
         self.lockMode = False     ## used to temporarily block changes to self.advancedMode
         
         self.pSpace = None    ## cached sequence parameter space
+
+        self._sequenceRenames = {}  ## {legacy sequence name: current name} applied by the last loadState()
+        self._loadNote = None       ## why the last loadState() opened a simple-mode state in advanced mode
         
         self.cache = {}       ## {_cacheKey(params): (waveform, saved stimulus state or None, warnings or None)}
         self.cacheRate = None ## sample rate and length of the cached waveforms; None until a waveform is requested
@@ -183,6 +188,7 @@ class StimGenerator(Qt.QWidget):
         self.ui.advancedBtn.setChecked(adv)
 
         if not adv:
+            self._loadNote = None
             self.stimParamsChanged()  ## to clear out advanced-mode settings
         self.advancedMode = adv
         self.updateWidgets()
@@ -289,21 +295,23 @@ class StimGenerator(Qt.QWidget):
         The whole state is converted and checked before any of it is applied, so a state that fails to
         load leaves the generator unchanged. A legacy 'stimuli' state that convertLegacyState() can't
         convert (such as one holding acq4 PR #651's sineWave or steps) loads in advanced mode from the
-        state's 'function' and 'params', with the stimulus tree left empty.
+        state's 'function' and 'params', with the stimulus tree left empty; the reason is logged and
+        shown in the error box. sequenceRenames() then reports the legacy sequences this load renamed.
         """
+        self._sequenceRenames = {}
         advanced = state.get('advancedMode')
         stimuliState = state.get('stimuli')
-        clearStimuli = False
+        legacySeqNames = []
+        loadNote = None
+        if stimuliState is not None and isLegacyState(stimuliState):
+            try:
+                stimuliState, legacySeqNames = convertLegacyState(stimuliState)
+            except ValueError as exc:
+                loadNote = f"Opened in advanced mode: the saved stimuli can't be loaded into the simple editor ({exc})."
+                stimuliState = {'format': STATE_FORMAT, 'items': []}
+                advanced = True
         if stimuliState is not None:
-            if _isLegacy(stimuliState):
-                try:
-                    stimuliState = convertLegacyState(stimuliState)
-                except ValueError:
-                    stimuliState = None
-                    clearStimuli = True
-                    advanced = True
-            if stimuliState is not None:
-                self.stimParams.checkState(stimuliState)
+            self.stimParams.checkState(stimuliState)
         ## in simple mode the function and params are compiled from the stimulus tree
         fromTree = stimuliState is not None and advanced is False
         params = None
@@ -311,18 +319,23 @@ class StimGenerator(Qt.QWidget):
             params = _convertLegacyParams(state['params'])
             self.seqParams.checkState(params)
 
+        if loadNote is not None:
+            logger.info(loadNote)
         try:
             block = self.signalsBlocked()
             self.blockSignals(True)  ## avoid emitting multiple signals
+            ## shown in the error box while there is no error, from the test() of each function change below
+            self._loadNote = loadNote
             ## the stimulus tree goes first, as its change handler rewrites the function and params
             if stimuliState is not None:
                 self.stimParams.setState(stimuliState)
-            elif clearStimuli:
-                self.stimParams.clearChildren()
             if 'function' in state and not fromTree:
                 self.ui.functionText.setPlainText(state['function'])
             if params is not None:
                 self.seqParams.setState(params)
+            else:
+                ## the sequences are the tree's, under its names
+                self._sequenceRenames = self._treeRenames(legacySeqNames)
             if 'autoUpdate' in state:
                 self.ui.autoUpdateCheck.setChecked(state['autoUpdate'])
             if advanced is not None:
@@ -334,12 +347,22 @@ class StimGenerator(Qt.QWidget):
             self.sigParametersChanged.emit()
             self.sigFunctionChanged.emit()
 
-    @staticmethod
-    def sequenceRenames(state):
-        """Return {saved sequence name: current name} for the sequences that loadState(*state*) renames."""
-        if 'stimuli' not in state:
-            return {}
-        return legacySequenceRenames(state['stimuli'])
+    def _treeRenames(self, legacySeqNames):
+        """Return {legacy name: current name} for the sequences of the stimulus tree's items.
+
+        *legacySeqNames* is convertLegacyState()'s list of {attr: legacy sequence name}, one per item.
+        """
+        renames = {}
+        for item, names in zip(self.stimParams, legacySeqNames):
+            for attr, old in names.items():
+                new = item.param(attr).seqName()
+                if new != old:
+                    renames[old] = new
+        return renames
+
+    def sequenceRenames(self):
+        """Return {saved sequence name: current name} for the legacy sequences the last loadState() renamed."""
+        return dict(self._sequenceRenames)
 
     def paramSpace(self):
         """Return an ordered dict describing the parameter space"""
@@ -376,8 +399,9 @@ class StimGenerator(Qt.QWidget):
         return np.argwhere(ar)
         
     def setError(self, msg=None):
+        """Show error *msg*, or with no *msg* clear the error, showing the last load's note if there is one."""
         if msg is None or msg == '':
-            self.ui.errorText.setText('')
+            self.ui.errorText.setText(self._loadNote or '')
             self.ui.errorBtn.setStyleSheet('')
             #self.ui.errorBtn.hide()
         else:
@@ -561,7 +585,7 @@ def _convertLegacyParams(params):
     if isinstance(params, str):
         params = seqListParse(params)
     return OrderedDict(
-        (name, {**spec, 'sequence': 'range (n)'} if spec.get('sequence') == 'range' else spec)
+        (name, {**spec, 'sequence': legacySeqMode(spec['sequence'])} if 'sequence' in spec else spec)
         for name, spec in params.items())
 
 
