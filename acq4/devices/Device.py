@@ -205,7 +205,9 @@ class DeviceTask(object):
            While the task runs, if its protocol has an updateInterval, the controller may call
            partialResult() on each DeviceTask, on another thread, possibly while isDone() runs
            (see partialResult()).
-        6. If requested, controller calls abort() (which calls stop()) on each DeviceTask.
+        6. If requested, controller calls abort() (which calls stop()) on each DeviceTask; or,
+           for Manager.Task.stopEarly() (only if every DeviceTask has supportsEarlyStop), calls
+           stopEarly() on each started DeviceTask, then goes on to 8.
         7. Controller periodically calls isDone() on each DeviceTask until all return True.
         8. Controller calls stop() on each DeviceTask.
         9. Controller calls getResult() and optionally storeResult() on each DeviceTask to collect

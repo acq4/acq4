@@ -76,6 +76,19 @@ A task can also deliver partial results while it runs: give its protocol an ``'u
 partial result holds and how a device provides one. A ``Task`` runs once; create a new one for each
 run.
 
+A running task can be cut short and keep what it acquired with ``task.stopEarly()`` (from any
+thread except a partial-result handler's). Every device result is cut to the samples acquired
+before the stop, the same length for all channels of a DAQ device, outputs included; outputs return
+to holding, the result is stored as usual, and ``getResult()`` returns it. ``result['protocol']``
+gets ``'stoppedEarly'``, and when data were truncated also ``'stopTime'`` (when the stimulus
+ended, as reported by the DAQ) and ``'numPtsAcquired'`` (``{DAQ device name: samples}``). A task
+that has already finished is stopped normally. ``stopEarly()`` raises, before stopping anything,
+unless every device task has ``supportsEarlyStop = True``, which says its ``getResult()`` stays
+valid on a truncated run. ``DeviceTask`` defaults it to False; ``DAQGenericTask`` sets it, but turns
+it off again in every subclass that does not set it in its own class body, so a subclass that adds
+result data must opt in explicitly. Tasks that own acquisition timing (``NiDAQ``) also override
+``DeviceTask.stopEarly()``, which the manager calls before any device's ``stop()``.
+
 Dependency management relies on ``getConfigOrder()`` and ``getStartOrder()`` to declare task sequencing.
 
 Data Formats and I/O
@@ -120,4 +133,5 @@ When working with this codebase:
 6. Access data files through DataManager handles, not direct file operations.
 7. Use unit constants from ``pyqtgraph.units``; store values in unscaled SI units.
 8. DeviceTask lifecycle: configure → start → isDone → getResult (with partialResult while running,
-   if the protocol has an updateInterval).
+   if the protocol has an updateInterval; ``Task.stopEarly()`` calls stopEarly, then stop, before
+   getResult).
