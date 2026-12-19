@@ -1,13 +1,12 @@
 """Laser records its power waveform's neuroanalysis stimulus: the task GUI puts it in the command,
 and LaserTask.getResult writes its saved state to Protocol['power']['stimulus']."""
-import json
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from neuroanalysis import stimuli
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
 from acq4.tests.task_fakes import FakeManager
 from acq4.devices.DAQGeneric.tests.test_daqgeneric_subclass_results import FakeLaser
 from acq4.devices.Laser.LaserTaskGui import LaserTaskGui
@@ -28,8 +27,7 @@ def _run(laserCmd):
     dm = FakeManager()
     WaveDAQ(dm)
     FakeLaser(dm)
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Laser1': laserCmd}
-    return runTask(dm, command)[1]['Laser1']
+    return runDeviceCommand(dm, 'Laser1', laserCmd, RATE, NPTS)[1]['Laser1']
 
 
 def _guiCommand(wave):
@@ -45,9 +43,7 @@ def test_getResult_records_saved_stimulus():
 
     prot = result._info[-1]['Protocol']
     saved = prot['power']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == stim
+    assertSavedStimulus(saved, stim)
     assert prot['shutter'] == {}
     assert cmd['stimulus'] is stim
     np.testing.assert_array_equal(result['Channel': 'power'], wave)

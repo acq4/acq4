@@ -1,12 +1,11 @@
 """AxoPatch200Task forwards a top-level 'stimulus' to its DAQGeneric 'command' channel, so results
 record it under Protocol['command']['stimulus']."""
-import json
 
 import numpy as np
 import pytest
 from neuroanalysis import stimuli
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
 from acq4.tests.task_fakes import FakeManager
 
 RATE = 10e3
@@ -34,8 +33,7 @@ def dm(qtbot):
 
 def _run(dm, axoCmd):
     """Run *axoCmd* for device 'Axo' through a real Manager.Task; return its result."""
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Axo': axoCmd}
-    return runTask(dm, command)[1]['Axo']
+    return runDeviceCommand(dm, 'Axo', axoCmd, RATE, NPTS)[1]['Axo']
 
 
 def test_stimulus_forwarded_to_command_channel(dm):
@@ -47,9 +45,7 @@ def test_stimulus_forwarded_to_command_channel(dm):
     assert cmd['stimulus'] is square
 
     saved = result._info[-1]['Protocol']['command']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == square
+    assertSavedStimulus(saved, square)
 
 
 def test_no_stimulus(dm):
