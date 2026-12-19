@@ -52,8 +52,8 @@ class StimGenerator(Qt.QWidget):
         
         self.pSpace = None    ## cached sequence parameter space
         
-        self.cache = {}       ## cached waveforms
-        self.cacheRate = None
+        self.cache = {}       ## {_cacheKey(params): (waveform, saved stimulus state or None, warnings or None)}
+        self.cacheRate = None ## sample rate and length of the cached waveforms; None until a waveform is requested
         self.cacheNPts = None
         
         self.meta = {  ## holds some extra information about signals (units, expected scale and range, etc)
@@ -126,6 +126,7 @@ class StimGenerator(Qt.QWidget):
         """
         self.meta[axis].update(args)
         self.stimParams.setMeta(axis, self.meta[axis])
+        self.clearCache()  ## the cached stimuli carry the 'y' units
 
     def clearCache(self):
         self.cache = {}
@@ -183,16 +184,19 @@ class StimGenerator(Qt.QWidget):
         if not adv:
             self.stimParamsChanged()  ## to clear out advanced-mode settings
         self.advancedMode = adv
-        self.clearCache()
         self.updateWidgets()
 
     def funcChanged(self):
-        ## called when the function string changes
-        self.clearCache()
+        ## called when the function text is edited
         self.setAdvancedMode(True)
-        
-        if self.test(): # test function. If ok, auto-update
-            self.autoUpdate()
+        self._functionChanged()
+
+    def _functionChanged(self):
+        ## test the new function once; if ok, let others know
+        self.clearCache()
+        if self.test():
+            if self.ui.autoUpdateCheck.isChecked():
+                self.sigDataChanged.emit()
             self.sigFunctionChanged.emit()
         self.sigStateChanged.emit()
 
@@ -205,9 +209,9 @@ class StimGenerator(Qt.QWidget):
         self.setAdvancedMode(True)
         self.clearCache()
         self.pSpace = None
-        ## while stimParamsChanged drives (lockMode), funcChanged follows and does the test and update
-        if not self.lockMode and self.test():
-            self.autoUpdate()
+        ## while stimParamsChanged drives (lockMode), it tests and updates once it has rewritten the function
+        if not self.lockMode and self.test() and self.ui.autoUpdateCheck.isChecked():
+            self.sigDataChanged.emit()
         self.sigParametersChanged.emit()
         self.sigStateChanged.emit()
     
@@ -231,29 +235,39 @@ class StimGenerator(Qt.QWidget):
             finally:
                 self.blockSignals(block)
             self.sigParametersChanged.emit()
-            
-            self.ui.functionText.setPlainText(funcStr)
+
+            block = self.ui.functionText.blockSignals(True)  ## _functionChanged below tests the new text once
+            try:
+                self.ui.functionText.setPlainText(funcStr)
+            finally:
+                self.ui.functionText.blockSignals(block)
         finally:
             self.lockMode = False
-    
+        self._functionChanged()  ## also when only the sequences changed, which leaves the text as it was
+
     def test(self):
+        """Check the sequence parameters and the function at its default point; return whether both are valid.
+
+        Shows the error, or the default point's warnings, in the error box. The default point is evaluated (and
+        cached) at the sample rate and length a device last requested, so errors that only appear there (such
+        as a Filter cutoff above Nyquist) are caught. Until a device has requested a waveform, the function runs
+        at rate 1 with ``stim()`` only building its stimuli, since evaluating them at that rate would fail.
+        """
         try:
             self.paramSpace()
-            self.setError()
-        except:
+        except Exception:
             self.setError("Error in parameter list:\n" + str(sys.exc_info()[1]))
             return False
         try:
-            self._evalFunction(1, 1, {}, evalStimuli=False)
-            self.setError()
-            if not self.advancedMode and self.cacheRate is not None:
-                ## evaluate at the real sample rate (not cached, so its warnings are shown)
-                self.cache.pop((), None)
-                self.getSingle(self.cacheRate, self.cacheNPts)
-            return True
-        except:
+            if self.cacheRate is None:
+                message = self._evalFunction(1, 1, {}, evalStimuli=False)[2]
+            else:
+                message = self._cached(self.cacheRate, self.cacheNPts, {})[2]
+        except Exception:
             self.setError("Error in function:\n" + str(sys.exc_info()[1]))
             return False
+        self.setError(message)
+        return True
     
     def saveState(self):
         """ Return a dict structure with the state of the widget """
@@ -377,35 +391,41 @@ class StimGenerator(Qt.QWidget):
         Return a single generated waveform (possibly cached) with the given sample rate,
         number of samples, and sequence parameters: the function string's result plus ``self.offset``.
         """
-        return self._getSingle(rate, nPts, params, withStimulus=False)[0]
+        return self._cached(rate, nPts, params)[0]
 
     def getSingleAndStimulus(self, rate, nPts, params=None):
-        """Return ``(waveform, stimulus)`` for one sequence point, both from the current function and offset.
+        """Return ``(waveform, stimulus)`` for one sequence point, both from the same evaluation of the current
+        function and offset.
 
         *waveform* is as for getSingle(). *stimulus* is a new root Stimulus that the waveform was generated
         from, or None unless the function's result is exactly the output of one ``stim(...)`` call. The root
         holds ``Offset(self.offset)`` (if nonzero) followed by the ``stim(...)`` items, with units from the
         'y' meta.
         """
-        return self._getSingle(rate, nPts, params, withStimulus=True)
+        wave, stimState, _ = self._cached(rate, nPts, params)
+        return wave, None if stimState is None else stimuli.Stimulus.load(stimState)
 
-    def _getSingle(self, rate, nPts, params, withStimulus):
-        if params is None:
-            params = {}
+    @staticmethod
+    def _cacheKey(params):
+        return tuple(params.items()) if params else ()
 
+    def _cached(self, rate, nPts, params):
+        """Return the cache entry for one sequence point, evaluating the function on a miss.
+
+        A miss also shows the point's warnings in the error box.
+        """
         if self.cacheRate != rate or self.cacheNPts != nPts:
             self.clearCache()
             self.cacheRate = rate
             self.cacheNPts = nPts
 
-        paramKey = tuple(params.items())
-        if paramKey in self.cache:
-            stim = self._evalFunction(rate, nPts, params, evalStimuli=False)[1] if withStimulus else None
-            return self.cache[paramKey], stim
-
-        wave, stim = self._evalFunction(rate, nPts, params)
-        self.cache[paramKey] = wave
-        return wave, stim
+        key = self._cacheKey(params)
+        entry = self.cache.get(key)
+        if entry is None:
+            wave, stim, message = self._evalFunction(rate, nPts, params or {})
+            entry = self.cache[key] = (wave, None if stim is None else stim.save(), message)
+            self.setError(message)
+        return entry
 
     def _seqNamespace(self, params):
         """Return {seqName: value} for every sequence parameter at point *params* (defaults where absent)."""
@@ -423,12 +443,11 @@ class StimGenerator(Qt.QWidget):
         return ns
 
     def _evalFunction(self, rate, nPts, params, evalStimuli=True):
-        """Evaluate the function string at sequence point *params*; return ``(waveform, stimulus)``.
+        """Evaluate the function string at sequence point *params*; return ``(waveform, stimulus, warnings)``.
 
-        *waveform* has self.offset added; *stimulus* is as for getSingleAndStimulus().
-        With *evalStimuli* False, ``stim(...)`` builds its Stimulus but returns zeros, and the error box is
-        left alone (for validating at sample rates the stimuli may reject, or for rebuilding the stimulus
-        of a cached waveform).
+        *waveform* has self.offset added; *stimulus* is as for getSingleAndStimulus(); *warnings* is a message
+        or None. With *evalStimuli* False, ``stim(...)`` builds its Stimulus but returns zeros (for validating
+        at sample rates the stimuli may reject).
         """
         ## create namespace with generator functions.
         ##   - iterates over all functions provided in waveforms module
@@ -498,13 +517,14 @@ class StimGenerator(Qt.QWidget):
             stimulus.insert_item(0, stimuli.Offset(float(self.offset)))
 
         if isinstance(ret, np.ndarray):
-            ret += self.offset
+            if ret.flags.writeable:
+                ret += self.offset
+            else:  ## a view taken of a stim() output while it was read-only
+                ret = ret + self.offset
         elif ret is not None:
             raise TypeError("Function must return ndarray or None.")
 
-        if evalStimuli:
-            self.setError(arg.get('message'))
-        return ret, stimulus
+        return ret, stimulus, arg.get('message') or None
 
     def makeWaveFunction(self, name, arg):
         ## Creates a copy of a wave function (such as steps or pulses) with the first parameter filled in

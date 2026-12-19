@@ -205,19 +205,97 @@ def test_advanced_mode_stim_output_read_only(gen):
         gen.getSingle(RATE, NPTS)
 
 
+@pytest.mark.parametrize('offset', [0, 1e-9])
+def test_advanced_mode_view_of_stim_output(gen, offset):
+    gen.setOffset(offset)
+    gen.ui.functionText.setPlainText('stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=1*nA))[:nPts]')
+    assert gen.test(), gen.ui.errorText.toPlainText()
+    wave, stim = gen.getSingleAndStimulus(RATE, NPTS)
+    assert stim is None  # a view is not exactly the output of one stim() call
+    np.testing.assert_allclose(wave[[0, 150]], [offset, offset + 1e-9])
+
+
+def test_recorded_stimulus_is_the_delivered_one(gen):
+    # the waveform and its stimulus come from one evaluation, so they agree even for a function that isn't
+    # deterministic
+    gen.ui.functionText.setPlainText(
+        'stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=np.random.rand()*nA))')
+    wave = gen.getSingle(RATE, NPTS)  # a preview fills the cache
+    for _ in range(2):
+        cached, stim = gen.getSingleAndStimulus(RATE, NPTS)
+        assert cached is wave
+        np.testing.assert_array_equal(stim.eval(n_pts=NPTS, sample_rate=RATE).data, wave)
+
+
 def test_stimulus_new_per_call(gen):
-    # each call returns its own Stimulus, built with the current units
+    # each call returns its own Stimulus, also from the cache, with the current units
     _add(gen.stimParams, 'Pulse')
     s1 = _stim(gen)
-    gen.setMeta('y', units='V')
-    s2 = _stim(gen)  # waveform from the cache
+    s2 = _stim(gen)
+    assert s2 == s1
     assert s2 is not s1
     assert s2.items[0] is not s1.items[0]
-    assert (s1.units, s2.units) == ('A', 'V')
+    gen.setMeta('y', units='V')
+    assert (s1.units, _stim(gen).units) == ('A', 'V')
+
+
+def _countEvaluations(gen, monkeypatch):
+    calls = []
+    evaluate = gen._evalFunction
+
+    def counted(rate, nPts, params, evalStimuli=True):
+        calls.append((rate, nPts, dict(params), evalStimuli))
+        return evaluate(rate, nPts, params, evalStimuli)
+    monkeypatch.setattr(gen, '_evalFunction', counted)
+    return calls
+
+
+@pytest.mark.parametrize('sequenced', [False, True])
+def test_one_evaluation_per_edit(gen, monkeypatch, sequenced):
+    # an edit evaluates the default point once, at the real rate, and the preview it triggers reuses that
+    sine = _add(gen.stimParams, 'Sine')
+    sine['amplitude'] = 1e-9
+    if sequenced:
+        sine.param('amplitude')['sequence'] = 'list'
+        sine.param('amplitude')['list'] = '1e-9, 2e-9'
+    gen.ui.autoUpdateCheck.setChecked(True)
+    previews = []
+    gen.sigDataChanged.connect(lambda: previews.append(gen.getSingle(RATE, NPTS)))
+    gen.getSingle(RATE, NPTS)
+    calls = _countEvaluations(gen, monkeypatch)
+    sine['frequency'] = 200.0
+    assert calls == [(RATE, NPTS, {}, True)]
+    assert len(previews) == 1
+
+
+def test_sequence_only_edit_refreshes(gen):
+    # editing only a sequence leaves the function text as it was, but still re-tests and updates
+    pulse = _add(gen.stimParams, 'Pulse')
+    pulse['amplitude'] = 1e-9
+    amp = pulse.param('amplitude')
+    amp['sequence'] = 'list'
+    amp['list'] = '1e-9, 2e-9'
+    gen.ui.autoUpdateCheck.setChecked(True)
+    text = gen.functionString()
+    emitted = []
+    gen.sigFunctionChanged.connect(lambda: emitted.append('function'))
+    gen.sigDataChanged.connect(lambda: emitted.append('data'))
+
+    amp['list'] = '1e-9, bogus('
+    assert gen.functionString() == text
+    assert gen.ui.errorText.toPlainText().startswith('Error in parameter list')
+    assert emitted == []
+
+    amp['list'] = '1e-9, 3e-9'
+    assert gen.functionString() == text
+    assert gen.ui.errorText.toPlainText() == ''
+    assert {'function', 'data'} <= set(emitted)
+    np.testing.assert_allclose(gen.listSequences()['Pulse_amplitude'], [1e-9, 3e-9])
 
 
 def test_advanced_test_tolerates_low_rate(gen):
-    # test() evaluates at rate 1, where Sine would fail the Nyquist check
+    # until a device asks for a waveform, test() checks at rate 1, where evaluating a Sine would fail the
+    # Nyquist check
     sine = _add(gen.stimParams, 'Sine')
     sine['amplitude'] = 1e-9
     gen.forceAdvancedClicked()
@@ -258,6 +336,17 @@ def test_simple_mode_error_at_real_sample_rate(gen):
     sine['frequency'] = RATE  # above Nyquist only at the real rate
     assert not gen.test()
     assert 'twice the frequency' in gen.ui.errorText.toPlainText()
+
+
+def test_advanced_mode_error_at_real_sample_rate(gen):
+    func = ("stim(Filter(input=Stimulus(items=[Noise(start_time=0, duration=0.1, sigma=1*nA, mean=0, seed=1)]), "
+            "filter_type='bessel', cutoff={}))")
+    gen.ui.functionText.setPlainText(func.format(1000.0))
+    gen.getSingle(RATE, NPTS)
+    assert gen.test(), gen.ui.errorText.toPlainText()
+    gen.ui.functionText.setPlainText(func.format(RATE))  # above Nyquist only at the real rate
+    assert gen.advancedMode
+    assert gen.ui.errorText.toPlainText().startswith('Error in function')
 
 
 def test_warning_pulse_shorter_than_sample(gen):
@@ -631,6 +720,29 @@ def test_legacy_load(gen):
     np.testing.assert_array_equal(w, old)
 
     _assertStimulusReproducesWave(gen)
+
+
+# valid in the legacy generator but rejected by SquarePulseTrain: pulses overlap
+LEGACY_OVERLAPPING_TRAIN = {
+    'type': 'pulseTrain',
+    'start': {'sequence': 'off', 'value': 0.0},
+    'length': {'sequence': 'off', 'value': 0.02},
+    'amplitude': {'sequence': 'off', 'value': 1.0},
+    'period': {'sequence': 'off', 'value': 0.01},
+    'pulse_number': {'sequence': 'off', 'value': 3},
+}
+
+
+def test_legacy_overlapping_train_loads_with_error(gen):
+    # the old generator accepted it; it loads as it was, in simple mode, with the error shown for the user to fix
+    gen.loadState({'advancedMode': False, 'stimuli': {'PulseTrain': copy.deepcopy(LEGACY_OVERLAPPING_TRAIN)}})
+    assert not gen.advancedMode
+    [item] = gen.saveState()['stimuli']['items']
+    assert item['name'] == 'PulseTrain'
+    assert (item['stimulus']['args']['pulse_duration'], item['stimulus']['args']['interval']) == (0.02, 0.01)
+    assert 'pulses would overlap' in gen.ui.errorText.toPlainText()
+    assert not gen.test()
+    assert 'pulses would overlap' in gen.ui.errorText.toPlainText()
 
 
 def test_legacy_round_trip_to_new_format(gen):
