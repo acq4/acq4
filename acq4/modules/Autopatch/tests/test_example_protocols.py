@@ -8,7 +8,10 @@ Do not test what an example *does*. The examples are templates an operator copie
 and rewrites; which actions one calls, in what order, and with which params is an
 illustration, not a contract, and pinning it only means every edit to an example
 also edits a test that asserts the example is what it is. Test the actions those
-examples call, where the behavior actually lives."""
+examples call, where the behavior actually lives. The patch-seq examples are the
+exception: their branch logic (fail policies, which stages each patch outcome
+reaches, parameters a stage needs) lives in the example itself, so it is tested
+here."""
 from __future__ import annotations
 
 import importlib
@@ -19,13 +22,14 @@ import pytest
 
 import acq4.modules.Autopatch.example_protocols as example_protocols_pkg
 import acq4.modules.Autopatch.example_protocols._example_patch_seq as example_patch_seq_mod
+import acq4.modules.Autopatch.example_protocols._example_patch_seq_allen_stimsets as allen_mod
 from acq4.devices.InteractionSiteArray import InteractionSiteArray
 from acq4.devices.MockStage import MockStage
 from acq4.devices.Pipette.pipette import Pipette
 from acq4.experiment.actions import fsm as fsm_mod
 from acq4.experiment.actions import sites as sites_mod
 from acq4.experiment.actions.sites import build_tube_report
-from acq4.experiment.exceptions import AbortExperiment
+from acq4.experiment.exceptions import AbortExperiment, AdvanceToNextCell
 from acq4.experiment.tube_ids import generate_tube_ids, write_tube_count
 from acq4.experiment.context import ExecutionContext
 from acq4.experiment.orchestrator import Orchestrator
@@ -725,18 +729,21 @@ def test_an_unlabelled_rack_records_the_position_and_an_empty_tube_id(
 # -- example_patch_seq_allen_stimsets ----------------------------------------------------
 
 
-@pytest.mark.parametrize("seal_outcome", ["cell attached", "whole cell", "bath"])
-def test_example_patch_seq_allen_stimsets_runs_with_its_actions_stubbed(monkeypatch, seal_outcome):
-    """Runs to completion for each seal outcome; which actions it calls is not tested."""
-    import acq4.modules.Autopatch.example_protocols._example_patch_seq_allen_stimsets as mod
+def _run_allen_example(
+    monkeypatch, seal_outcome="cell attached", failing=(), calls=None, **params
+):
+    """Run the allen-stimsets example with every action stubbed; return its calls as
+    (name, args, kwargs), ctx excluded, also appended to *calls*. Stimsets named in
+    *failing* fail."""
     from acq4.util.allen_stimsets.core import SetResult
 
-    calls = []
+    mod = allen_mod
+    calls = [] if calls is None else calls
 
     def stub(name, value=None):
-        def action(*args, **kwargs):
-            calls.append(name)
-            return value
+        def action(ctx, *args, **kwargs):
+            calls.append((name, args, kwargs))
+            return value(args) if callable(value) else value
 
         return action
 
@@ -764,10 +771,105 @@ def test_example_patch_seq_allen_stimsets_runs_with_its_actions_stubbed(monkeypa
     monkeypatch.setattr(mod, "seal", stub("seal", seal_outcome))
     monkeypatch.setattr(mod, "break_in", stub("break_in", "whole cell"))
     monkeypatch.setattr(mod, "reseal", stub("reseal", "outside out"))
-    monkeypatch.setattr(mod, "run_stimset", stub("run_stimset", SetResult(passed=True)))
+    monkeypatch.setattr(
+        mod, "run_stimset", stub("run_stimset", lambda args: SetResult(args[0] not in failing))
+    )
     monkeypatch.setattr(mod, "run_stimset_chain", stub("run_stimset_chain", []))
 
     pf = ProtocolFile(os.path.join(EXAMPLE_PROTOCOLS_DIR, "_example_patch_seq_allen_stimsets.py"))
     pf.load()
-    mod.run(ExecutionContext(), **pf.param_values())
-    assert "go_park" in calls
+    mod.run(ExecutionContext(), **dict(pf.param_values(), **params))
+    return calls
+
+
+def _stimsetCalls(calls):
+    return [c for c in calls if c[0] in ("run_stimset", "run_stimset_chain")]
+
+
+@pytest.mark.parametrize(
+    "seal_outcome, stimsets, broke_in",
+    [
+        (
+            "cell attached",
+            [
+                allen_mod.SMOKE_TEST,
+                allen_mod.IN_BATH,
+                allen_mod.CELL_ATTACHED,
+                allen_mod.BREAK_IN,
+                allen_mod.WHOLE_CELL_CHAIN[0],
+                allen_mod.EXPERIMENT_END,
+            ],
+            True,
+        ),
+        # seal() already reached whole cell: no seal recording, no break-in
+        (
+            "whole cell",
+            [
+                allen_mod.SMOKE_TEST,
+                allen_mod.IN_BATH,
+                allen_mod.BREAK_IN,
+                allen_mod.WHOLE_CELL_CHAIN[0],
+                allen_mod.EXPERIMENT_END,
+            ],
+            False,
+        ),
+        ("bath", [allen_mod.SMOKE_TEST, allen_mod.IN_BATH], False),
+    ],
+)
+def test_example_patch_seq_allen_stimsets_stages_per_seal_outcome(
+    monkeypatch, seal_outcome, stimsets, broke_in
+):
+    calls = _run_allen_example(monkeypatch, seal_outcome)
+    stimsetCalls = _stimsetCalls(calls)
+    assert [args[0] for _, args, _ in stimsetCalls] == stimsets
+    assert any(name == "break_in" for name, _, _ in calls) == broke_in
+    assert calls[-1][0] == "go_park"  # no prompt: each of these is an expected end
+    in_bath = [kw for _, args, kw in stimsetCalls if args[0] == allen_mod.IN_BATH]
+    assert in_bath[0]["pressure"] == 3500.0
+
+
+def test_example_patch_seq_allen_stimsets_whole_cell_stages(monkeypatch):
+    for run_chirps, then in [(False, []), (True, [allen_mod.CHIRP_CHAIN])]:
+        calls = _run_allen_example(monkeypatch, run_chirps=run_chirps, in_bath_pressure=2000.0)
+        byFirstArg = {args[0]: (name, args, kw) for name, args, kw in _stimsetCalls(calls)}
+        name, args, kw = byFirstArg[allen_mod.WHOLE_CELL_CHAIN[0]]
+        # the chirps run in the same chain call, so VM's autobias target still holds for them
+        assert name == "run_stimset_chain" and args == allen_mod.WHOLE_CELL_CHAIN
+        assert kw["then"] == then
+        assert byFirstArg[allen_mod.EXPERIMENT_END][2]["clamp_mode"] == "VC"
+        assert byFirstArg[allen_mod.IN_BATH][2]["pressure"] == 2000.0
+
+
+def test_example_patch_seq_allen_stimsets_prompts_after_an_unexpected_seal_outcome(monkeypatch):
+    calls = _run_allen_example(monkeypatch, "failed")
+    assert [c[0] for c in calls[-2:]] == ["go_park", "prompt"]
+
+
+_FAIL_STAGES = [
+    ("on_smoke_test_fail", allen_mod.SMOKE_TEST, allen_mod.IN_BATH),
+    ("on_in_bath_fail", allen_mod.IN_BATH, allen_mod.CELL_ATTACHED),
+    ("on_cell_attached_fail", allen_mod.CELL_ATTACHED, allen_mod.BREAK_IN),
+    ("on_break_in_fail", allen_mod.BREAK_IN, allen_mod.WHOLE_CELL_CHAIN[0]),
+]
+
+
+@pytest.mark.parametrize("param, failed, following", _FAIL_STAGES)
+@pytest.mark.parametrize(
+    "policy, raised",
+    [("continue", None), ("next cell", AdvanceToNextCell), ("abort run", AbortExperiment)],
+)
+def test_example_patch_seq_allen_stimsets_fail_policies(
+    monkeypatch, param, failed, following, policy, raised
+):
+    calls = []
+    if raised is None:
+        _run_allen_example(monkeypatch, failing=(failed,), calls=calls, **{param: policy})
+    else:
+        with pytest.raises(raised):
+            _run_allen_example(monkeypatch, failing=(failed,), calls=calls, **{param: policy})
+    played = [args[0] for _, args, _ in _stimsetCalls(calls)]
+    assert failed in played and (following in played) == (raised is None)
+    # the pipette is parked on the way out, except when the smoke test ends the cell
+    # before the pipette has left home
+    parked = any(name == "go_park" for name, _, _ in calls)
+    assert parked == (raised is None or failed != allen_mod.SMOKE_TEST)
