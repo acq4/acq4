@@ -970,3 +970,50 @@ def test_seqparameter_standalone_compile():
     p['sequence'] = 'list'
     p['list'] = '1, 2'
     assert p.compile()[0] == 'ev_Start'
+
+
+def test_advanced_mode_units_follow_y_meta(gen):
+    gen.ui.functionText.setPlainText('stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=1*nA))')
+    assert _stim(gen).units == 'A'
+    gen.setMeta('y', units='V')
+    assert _stim(gen).units == 'V'
+
+
+def test_load_note_cleared_by_later_load(gen):
+    pulse = _add(gen.stimParams, 'Pulse')
+    pulse['amplitude'] = 1e-9
+    simple = gen.saveState()
+    gen.loadState(copy.deepcopy(STATE_651))
+    assert 'Opened in advanced mode' in gen.ui.errorText.toPlainText()
+    gen.loadState(copy.deepcopy(simple))
+    assert not gen.advancedMode
+    assert gen.ui.errorText.toPlainText() == ''
+
+
+def test_warning_at_sequence_point_shown(gen):
+    train = _add(gen.stimParams, 'Pulse Train')
+    train['amplitude'] = 1e-9
+    dur = train.param('pulse_duration')
+    dur['sequence'] = 'list'
+    dur['list'] = f'{1 / RATE!r}, {0.5 / RATE!r}'
+    gen.getSingle(RATE, NPTS)
+    assert gen.ui.errorText.toPlainText() == ''
+    gen.getSingle(RATE, NPTS, {'PulseTrain_pulse_duration': 1})
+    assert gen.ui.errorText.toPlainText() == 'WARNING: Pulse width 5e-05 s is too short for rate 10000 Hz'
+
+
+@pytest.mark.parametrize('advanced', [False, True])
+def test_load_evaluates_default_once(gen, monkeypatch, advanced):
+    sine = _add(gen.stimParams, 'Sine')
+    sine['amplitude'] = 1e-9
+    sine.param('amplitude')['sequence'] = 'list'
+    sine.param('amplitude')['list'] = '1e-9, 2e-9'
+    if advanced:
+        gen.forceAdvancedClicked()
+    state = gen.saveState()
+    # loaded over the other mode, so applying it changes the function, sequences and mode
+    gen.forceSimpleClicked() if advanced else gen.forceAdvancedClicked()
+    gen.getSingle(RATE, NPTS)
+    calls = _countEvaluations(gen, monkeypatch)
+    gen.loadState(copy.deepcopy(state))
+    assert calls == [(RATE, NPTS, {}, True)]
