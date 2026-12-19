@@ -11,13 +11,9 @@ from pyqtgraph.parametertree.parameterTypes import SimpleParameter, GroupParamet
 
 from neuroanalysis import stimuli
 
-# version of the saved simple-mode 'stimuli' state; unversioned states are legacy pulse/pulseTrain dicts
-STATE_FORMAT = 2
+from .stimstate import SEQ_KEYS, STATE_FORMAT, _stimState, normalizeStimuliState
 
 ALL_AXES = ('x', 'y', 'xy')
-
-# SeqParameter children that describe a sequence
-SEQ_KEYS = ('sequence', 'start', 'stop', 'steps', 'step size', 'log spacing', 'list', 'randomize')
 
 
 def formatValue(value, units=None):
@@ -48,22 +44,6 @@ def _mergeSeq(seq, new):
         if name in seq:
             raise ValueError(f"Duplicate sequence parameter name {name!r}")
         seq[name] = data
-
-
-def _stimState(cls, description, args, inputs=None, items=()):
-    """Return the unversioned ``Stimulus.save()`` state of ``cls(description=description, **args)``."""
-    state = {'type': cls.__name__, 'args': {'start_time': args.get('start_time', 0)}}
-    for name in cls._attributes:
-        if name == 'description':
-            state['args'][name] = description
-        elif name == 'units':
-            state['args'][name] = None
-        else:
-            state['args'][name] = args.get(name, 0) if name == 'start_time' else args[name]
-    state['items'] = list(items)
-    if cls._inputs:
-        state['inputs'] = dict(inputs or {})
-    return state
 
 
 def _safeName(name):
@@ -739,75 +719,3 @@ class StimParamSet(GroupParameter):
                 'ui': ch.uiState(),
             })
         return {'format': STATE_FORMAT, 'items': items}
-
-
-# legacy type -> (StimParameter class, {legacy param name: attr})
-_LEGACY_TYPES = {
-    'pulse': (PulseParameter, {'start': 'start_time', 'length': 'duration'}),
-    'pulseTrain': (PulseTrainParameter, {
-        'start': 'start_time', 'length': 'pulse_duration', 'period': 'interval',
-        'interpulse_length': 'interval', 'pulse_number': 'n_pulses'}),
-}
-
-
-def _legacySeqSpec(paramState):
-    mode = paramState.get('sequence', 'off')
-    if mode == 'range':
-        mode = 'range (n)'
-    if mode == 'off':
-        return None
-    spec = {k: v for k, v in paramState.items() if k in SEQ_KEYS}
-    spec['sequence'] = mode
-    return spec
-
-
-def convertLegacyState(state):
-    """Convert a legacy {name: {'type': 'pulse'|'pulseTrain', <param>: {...}}} 'stimuli' state to the current format."""
-    items = []
-    for name, itemState in state.items():
-        typ = itemState.get('type')
-        if typ not in _LEGACY_TYPES:
-            raise ValueError(f"Unknown stimulus type {typ!r} for {name!r}")
-        cls, renames = _LEGACY_TYPES[typ]
-        specs = {spec['name']: spec for spec in cls.paramSpecs}
-        args = {n: spec['value'] for n, spec in specs.items()}
-        sequences, ui = {}, {}
-        for key, paramState in itemState.items():
-            if key == 'type':
-                continue
-            attr = renames.get(key, key)
-            if attr == 'sum':
-                ui['sum'] = paramState['value']
-                ui['affect'] = cls.durationAttr if paramState.get('affect', 'length') == 'length' else 'amplitude'
-            elif attr in args:
-                cast = int if specs[attr]['type'] == 'int' else float
-                args[attr] = cast(paramState['value'])
-            else:
-                raise ValueError(f"Unknown parameter {key!r} in legacy {typ} {name!r}")
-            seq = _legacySeqSpec(paramState)
-            if seq is not None:
-                sequences[attr] = seq
-        stimState = {'schema_version': stimuli.STIMULUS_SCHEMA_VERSION}
-        stimState.update(_stimState(cls.stimClass, name, args))
-        items.append({'name': name, 'stimulus': stimState, 'sequences': sequences, 'ui': ui})
-    return {'format': STATE_FORMAT, 'items': items}
-
-
-def normalizeStimuliState(state):
-    """Return *state* in the current format, converting a legacy state; raise ValueError for an unknown format."""
-    fmt = state.get('format')
-    if isinstance(fmt, numbers.Integral):
-        if fmt != STATE_FORMAT:
-            raise ValueError(f"Unsupported stimuli state format {fmt!r}")
-        return state
-    return convertLegacyState(state)
-
-
-def stimuliFromState(stimuliState):
-    """Return OrderedDict {item name: default (unsequenced) Stimulus} from a saved simple-mode 'stimuli' state.
-
-    Accepts the current and legacy formats; needs no QApplication.
-    """
-    state = normalizeStimuliState(stimuliState)
-    return collections.OrderedDict(
-        (item['name'], stimuli.Stimulus.load(item['stimulus'])) for item in state['items'])
