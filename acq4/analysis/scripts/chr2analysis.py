@@ -7,7 +7,7 @@ import re
 import numpy as np
 import scipy.stats
 
-from acq4.analysis.dataModels.PatchEPhys import getStimulusItem
+from acq4.util.generator.stimstate import stimulusFromState
 
 # LED pulse-duration sequence key, legacy then current generator naming
 LED_PULSE_DUR_KEYS = (('LED-Blue', 'Command.PulseTrain_length'), ('LED-Blue', 'Command.PulseTrain_pulse_duration'))
@@ -93,7 +93,7 @@ class ChR2():
         expname = fh.name()[dsearch.start():] # pull full path for experiment here, but leave out everything above the date
         pulseDur = fh.parent().info()['sequenceParams'][pulseDurKey][pulseDurIndex]
         pulseTrainCommand = fh.parent().info()['devices']['LED-Blue']['channels']['Command']
-        pulseTrain = getStimulusItem(pulseTrainCommand['waveGeneratorWidget']['stimuli'], 'PulseTrain')
+        pulseTrain = stimulusFromState(pulseTrainCommand['waveGeneratorWidget']['stimuli'], 'PulseTrain')
         startTime = pulseTrain.start_time
         rep = fh.info()[('protocol', 'repetitions')]
         ipi = pulseTrain.interval  # onset-to-onset

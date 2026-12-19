@@ -7,8 +7,9 @@ from neuroanalysis import stimuli
 
 from acq4.util.generator.StimGenerator import StimGenerator
 from acq4.util.generator.StimParamSet import (
-    STIM_TYPES, STIM_TYPES_BY_MENU, SeqParameter, StimParamSet, formatValue, stimuliFromState,
+    STIM_TYPES, STIM_TYPES_BY_MENU, SeqParameter, StimParamSet, formatValue,
 )
+from acq4.util.generator.stimstate import stimulusFromState
 
 RATE = 10e3
 NPTS = 2000
@@ -539,16 +540,16 @@ def test_legacy_round_trip_to_new_format(gen):
     assert other.getState() == state
 
 
-def test_stimuliFromState_legacy():
-    stims = stimuliFromState(_legacy())
-    assert list(stims) == ['Pulse', 'Pulse2', 'PulseTrain', 'PulseTrain2']
-    assert stims['Pulse'] == stimuli.SquarePulse(start_time=0.01, duration=0.02, amplitude=-5e-11, description='Pulse')
-    assert stims['PulseTrain'] == stimuli.SquarePulseTrain(
+def test_stimulusFromState_legacy():
+    legacy = _legacy()
+    assert stimulusFromState(legacy, 'Pulse') == stimuli.SquarePulse(
+        start_time=0.01, duration=0.02, amplitude=-5e-11, description='Pulse')
+    assert stimulusFromState(legacy, 'PulseTrain') == stimuli.SquarePulseTrain(
         start_time=0.0, n_pulses=3, pulse_duration=0.002, amplitude=0.1, interval=0.01, description='PulseTrain')
-    assert stims['PulseTrain2'].interval == 0.02
+    assert stimulusFromState(legacy, 'PulseTrain2').interval == 0.02
 
 
-def test_stimuliFromState_new(gen):
+def test_stimulusFromState_new(gen):
     pwm = _add(gen.stimParams, 'Pwm')
     pwm['amplitude'] = 1e-9
     sine = _add(pwm.param('duty'), 'Sine')
@@ -556,11 +557,11 @@ def test_stimuliFromState_new(gen):
     sine.param('amplitude')['sequence'] = 'list'
     sine.param('amplitude')['list'] = '0.1, 0.2'
     _add(gen.stimParams, 'Pulse')
-    stims = stimuliFromState(gen.saveState()['stimuli'])
-    assert list(stims) == ['Pwm', 'Pulse']
-    assert stims['Pwm'] == gen.getStimulus().items[0].__class__.load(gen.getStimulus().items[0].save())
-    assert stims['Pwm'].duty.items[0].amplitude == 0.3  # default, not sequenced
-    assert stims['Pulse'] == gen.stimParams.child('Pulse').buildStimulus({})
+    state = gen.saveState()['stimuli']
+    pwmStim = stimulusFromState(state, 'Pwm')
+    assert pwmStim == gen.getStimulus().items[0].__class__.load(gen.getStimulus().items[0].save())
+    assert pwmStim.duty.items[0].amplitude == 0.3  # default, not sequenced
+    assert stimulusFromState(state, 'Pulse') == gen.stimParams.child('Pulse').buildStimulus({})
 
 
 def test_legacy_advanced_range_sequence(gen):

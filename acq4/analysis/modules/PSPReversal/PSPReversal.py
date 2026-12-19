@@ -25,7 +25,8 @@ import numpy.ma as ma
 import scipy
 
 from acq4.analysis.AnalysisModule import AnalysisModule
-from acq4.analysis.dataModels.PatchEPhys import getPulseTiming, getStimulusItem
+from acq4.analysis.dataModels.PatchEPhys import getPulseTiming
+from acq4.util.generator.stimstate import stimulusFromState
 import pyqtgraph as pg
 from pyqtgraph import configfile
 from MetaArray import MetaArray
@@ -658,7 +659,7 @@ class PSPReversal(AnalysisModule):
             if 'LED-Blue' in self.devicesUsed.keys():
                 led_pulse_train_command = data_dir_handle.parent().info()['devices']['LED-Blue']['channels']['Command']
                 # SquarePulseTrain
-                self.led_info = getStimulusItem(led_pulse_train_command['waveGeneratorWidget']['stimuli'], 'PulseTrain')
+                self.led_info = stimulusFromState(led_pulse_train_command['waveGeneratorWidget']['stimuli'], 'PulseTrain')
 
             # only accept data in a particular range
             if self.ctrl.PSPReversal_IVLimits.isChecked():
