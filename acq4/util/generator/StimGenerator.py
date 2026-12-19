@@ -258,7 +258,8 @@ class StimGenerator(Qt.QWidget):
         Shows the error, or the default point's warnings, in the error box. The default point is evaluated (and
         cached) at the sample rate and length a device last requested, so errors that only appear there (such
         as a Filter cutoff above Nyquist) are caught. Until a device has requested a waveform, the function runs
-        at rate 1 with ``stim()`` only building its stimuli, since evaluating them at that rate would fail.
+        at rate 1 with ``stim()`` only building its stimuli, since evaluating them at that rate would fail; its
+        warnings describe that 1-sample waveform, not a real one, so they are not shown.
         """
         try:
             self.paramSpace()
@@ -267,7 +268,8 @@ class StimGenerator(Qt.QWidget):
             return False
         try:
             if self.cacheRate is None:
-                message = self._evalFunction(1, 1, {}, evalStimuli=False)[2]
+                self._evalFunction(1, 1, {}, evalStimuli=False)
+                message = None
             else:
                 message = self._cached(self.cacheRate, self.cacheNPts, {})[2]
         except Exception:
