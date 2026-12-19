@@ -11,7 +11,9 @@ from acq4.util.generator.StimParamSet import (
     STIM_TYPES, STIM_TYPES_BY_MENU, SeqParameter, StimParamSet, formatValue,
 )
 from acq4.util.generator import waveforms
-from acq4.util.generator.stimstate import convertLegacyState, stimulusFromState
+from acq4.util.generator.stimstate import (
+    LegacyStateError, convertLegacyState, legacyItemStimulus, stimulusFromState,
+)
 
 RATE = 10e3
 NPTS = 2000
@@ -800,6 +802,57 @@ def test_stimulusFromState_legacy():
     assert stimulusFromState(legacy, 'PulseTrain') == stimuli.SquarePulseTrain(
         start_time=0.0, n_pulses=3, pulse_duration=0.002, amplitude=0.1, interval=0.01, description='PulseTrain')
     assert stimulusFromState(legacy, 'PulseTrain2').interval == 0.02
+
+
+def _assertConvertsLike(name, item, expected):
+    """convertLegacyState and legacyItemStimulus (unsequenced) both give *expected*."""
+    assert legacyItemStimulus(name, item) == expected
+    assert stimuli.Stimulus.load(convertLegacyState({name: item})[0]['items'][0]['stimulus']) == expected
+
+
+def test_legacy_item_single_pulse_longer_than_period():
+    item = dict(copy.deepcopy(LEGACY_TRAIN), period={'sequence': 'off', 'value': 0.0005},
+                pulse_number={'sequence': 'off', 'value': 1})
+    _assertConvertsLike('T', item, stimuli.SquarePulseTrain(
+        start_time=0.05, n_pulses=1, pulse_duration=0.001, amplitude=1e-9, interval=0.001, description='T'))
+    # the clamp also applies when a trial's sequence value makes the train a single pulse
+    assert legacyItemStimulus('T', copy.deepcopy(LEGACY_TRAIN), {'pulse_number': 1, 'period': 0.0005}).interval == 0.001
+
+
+def test_legacy_item_missing_params_take_defaults():
+    _assertConvertsLike('P', {'type': 'pulse', 'amplitude': {'sequence': 'off', 'value': 1.0}},
+                        stimuli.SquarePulse(start_time=0.01, duration=0.01, amplitude=1.0, description='P'))
+    _assertConvertsLike('T', {'type': 'pulseTrain'}, stimuli.SquarePulseTrain(
+        start_time=0.01, n_pulses=10, pulse_duration=0.005, amplitude=0, interval=0.01, description='T'))
+
+
+def test_legacy_item_float_pulse_count_rounds():
+    item = dict(copy.deepcopy(LEGACY_TRAIN), pulse_number={'sequence': 'off', 'value': 2.9999999})
+    assert legacyItemStimulus('T', item).n_pulses == 3
+    assert convertLegacyState({'T': item})[0]['items'][0]['stimulus']['args']['n_pulses'] == 3
+    assert legacyItemStimulus('T', copy.deepcopy(LEGACY_TRAIN), {'pulse_number': 4.9999999}).n_pulses == 5
+
+
+@pytest.mark.parametrize('item, values, attr, expected', [
+    (LEGACY_PULSE, {'sum': -2e-12}, 'duration', 0.04),  # affect=length: sum / amplitude
+    (LEGACY_PULSE, {'sum': -2e-12, 'amplitude': -1e-10}, 'duration', 0.02),  # sequenced amplitude used
+    (LEGACY_TRAIN, {'sum': 3e-12}, 'amplitude', 3e-9),  # affect=amplitude: sum / pulse_duration
+    (LEGACY_TRAIN, {'sum': 3e-12, 'length': 0.002}, 'amplitude', 1.5e-9),
+])
+def test_legacy_item_sequenced_sum(item, values, attr, expected):
+    assert getattr(legacyItemStimulus('X', copy.deepcopy(item), values), attr) == pytest.approx(expected)
+
+
+def test_legacy_item_values_and_units():
+    stim = legacyItemStimulus('P', copy.deepcopy(LEGACY_PULSE), {'amplitude': 2e-10, 'start': 0.03}, units='A')
+    assert stim == stimuli.SquarePulse(start_time=0.03, duration=0.02, amplitude=2e-10, description='P', units='A')
+
+
+def test_legacy_item_unknown_type_or_param():
+    with pytest.raises(LegacyStateError):
+        legacyItemStimulus('S', {'type': 'sineWave'})
+    with pytest.raises(LegacyStateError):
+        legacyItemStimulus('P', copy.deepcopy(LEGACY_PULSE), {'bogus': 1})
 
 
 def test_stimulusFromState_new(gen):
