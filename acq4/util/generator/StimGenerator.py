@@ -24,7 +24,7 @@ from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
 from .StimParamSet import STIM_TYPES, StimParamSet
-from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode
+from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode, prependHolding
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
 logger = get_logger(__name__)
@@ -540,8 +540,8 @@ class StimGenerator(Qt.QWidget):
             out.setflags(write=True)
             if out is ret:
                 stimulus = root
-        if stimulus is not None and self.offset != 0:
-            stimulus.insert_item(0, stimuli.Offset(float(self.offset)))
+        if stimulus is not None:
+            prependHolding(stimulus, self.offset)
 
         if isinstance(ret, np.ndarray):
             if ret.flags.writeable:

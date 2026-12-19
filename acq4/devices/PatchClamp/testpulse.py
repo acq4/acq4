@@ -12,8 +12,22 @@ from acq4.util import Qt, ptime
 from acq4.util.Thread import Thread as QtThread
 from acq4.util.functions import downsample
 from neuroanalysis.data import TSeries, PatchClampRecording
-from neuroanalysis.stimuli import Offset, SquarePulse, Stimulus
+from acq4.util.generator.stimstate import prependHolding
+from neuroanalysis.stimuli import SquarePulse, Stimulus
 from neuroanalysis.test_pulse import PatchClampTestPulse
+
+
+def clampCommand(description, mode, holding, items, nPts, sampleRate):
+    """Return ``(stimulus, command)`` for a PatchClamp command made of *items* on top of *holding*.
+
+    *stimulus* is the root Stimulus recorded with the command (the holding Offset, if nonzero, then
+    *items*, in mode *mode*'s command units); *command* is that stimulus evaluated at *sampleRate* over
+    *nPts* samples, so the recorded stimulus is the delivered command by construction.
+    """
+    stimulus = Stimulus(description=description, units='V' if mode == 'VC' else 'A', items=items)
+    prependHolding(stimulus, holding)
+    command = stimulus.eval(n_pts=nPts, t0=0, sample_rate=sampleRate).data
+    return stimulus, command
 
 
 class TestPulseThread(QtThread):
@@ -270,16 +284,9 @@ class TestPulseThread(QtThread):
             duration=params['pulseDuration'],
             amplitude=params['amplitude'],
         )
-        holding = self._clampDev.getHolding(mode)
-        cmdData = np.tile(
-            square.eval(n_pts=numPts, t0=0, sample_rate=params['sampleRate']).data,
-            params['average'],
-        ) + holding
-
-        # the recorded stimulus is the full delivered command: holding offset plus one pulse per averaged repeat
+        # one pulse per averaged repeat, each starting a numPts-long chunk after the last
         chunk = numPts / params['sampleRate']
-        items = [Offset(float(holding))] if holding != 0 else []
-        items += [
+        pulses = [
             SquarePulse(
                 start_time=params['preDuration'] + i * chunk,
                 duration=params['pulseDuration'],
@@ -287,7 +294,10 @@ class TestPulseThread(QtThread):
             )
             for i in range(params['average'])
         ]
-        stimulus = Stimulus(description='test pulse', units='V' if mode == 'VC' else 'A', items=items)
+        stimulus, cmdData = clampCommand(
+            'test pulse', mode, self._clampDev.getHolding(mode), pulses,
+            numPts * params['average'], params['sampleRate'],
+        )
 
         cmd = {
             'protocol': {'duration': duration * params['average']},

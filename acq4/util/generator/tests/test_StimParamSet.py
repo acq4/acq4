@@ -163,7 +163,7 @@ def test_empty_tree(gen):
     gen.setOffset(1.0)
     wave, stim = gen.getSingleAndStimulus(RATE, 10)
     np.testing.assert_array_equal(wave, np.ones(10))
-    assert stim.items == (stimuli.Offset(1.0),)
+    assert stim.items == (stimuli.Offset(1.0, description='holding'),)
 
 
 def test_advanced_mode_records_single_stim_call(gen):
@@ -180,7 +180,7 @@ def test_advanced_mode_records_single_stim_call(gen):
         advWave, advStim = gen.getSingleAndStimulus(RATE, NPTS, p)
         np.testing.assert_array_equal(advWave, wave)
         assert advStim == stim
-        assert advStim.items[0] == stimuli.Offset(-1e-9)
+        assert advStim.items[0] == stimuli.Offset(-1e-9, description='holding')
 
 
 @pytest.mark.parametrize('func', [

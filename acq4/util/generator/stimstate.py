@@ -115,3 +115,14 @@ def stimulusFromState(stimuliState, name):
         if item['name'] == name:
             return stimuli.Stimulus.load(item['stimulus'])
     raise KeyError(name)
+
+
+def prependHolding(stimulus, holding):
+    """Insert an ``Offset(holding)`` as the first item of root *stimulus*, unless *holding* is zero.
+
+    The item is described as 'holding', as neuroanalysis's loader describes the holding level it adds
+    to legacy acq4 recordings, so a recorded stimulus reads the same however it was obtained.
+    """
+    if holding != 0:
+        stimulus.insert_item(0, stimuli.Offset(float(holding), description='holding'))
+    return stimulus
