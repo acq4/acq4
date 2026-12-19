@@ -273,7 +273,7 @@ class StimsetRunner:
                         self.amp.restore(run.scope)
                 finally:
                     if self.testPulseDuringIti and not tpWasEnabled:
-                        # stop while paused but not reserved: a pulse waiting on the reservation then aborts
+                        # pause first so a pulse in progress finishes cleanly before the thread stops
                         with self.clamp.testPulsePaused():
                             self.clamp.enableTestPulse(False, block=True)
                     if runDir is not None:
@@ -324,7 +324,7 @@ class StimsetRunner:
         context = RunContext(
             autobiasTarget=self.amp.autobiasTarget,
             holding=lambda: self.amp.holding(mode),
-            commandLimit=commandLimit(self.clamp, mode, self.manager),
+            commandLimit=commandLimit(self.clamp, mode),
             stimsets=self.stimsets.__getitem__,
         )
         fn = bindFunction(cls, stimset, params, self.notebook, context, name)
@@ -433,7 +433,7 @@ class StimsetRunner:
 
     @contextmanager
     def _exclusive(self, label: str):
-        """Pause the test pulse and reserve the clamp and DAQ (waits for a pulse in progress)."""
+        """Pause the test pulse (waits for a pulse in progress) and reserve the clamp and DAQ."""
         with self.clamp.testPulsePaused():
             with self.manager.reserveDevices(
                 [self.clamp, self.daqName], reserver=f"StimsetRunner.{label}"

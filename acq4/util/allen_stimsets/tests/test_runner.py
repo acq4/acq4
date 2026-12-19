@@ -822,7 +822,7 @@ def test_amplifier_rejects_ic_settings_in_vc(rig):
         AmplifierControl(clamp).apply(
             AmplifierSettings(bridgeBalanceEnabled=True), 'VC', AmplifierScope('t')
         )
-    assert commandLimit(clamp, 'VC', dm) == pytest.approx(200.0)
+    assert commandLimit(clamp, 'VC') == pytest.approx(200.0)
 
 
 def test_amplifier_rejects_holding_enabled_true(rig):

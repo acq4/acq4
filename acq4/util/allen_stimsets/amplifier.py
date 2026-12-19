@@ -190,12 +190,12 @@ class AmplifierControl:
         self.log.info(f"{scope.label}: {how} {name} ({mode}): {before!r} -> {after!r}")
 
 
-def commandLimit(clamp, mode: ClampMode, manager) -> float:
+def commandLimit(clamp, mode: ClampMode) -> float:
     """Return the largest |command| the clamp's DA channel can output in *mode*, MIES units.
 
     From ``clamp.commandRange(mode)`` (PatchClamp.commandRange). inf (e.g. MockClamp) disables the
     DAScale limit checks and DAC-step rounding; a clamp that does not implement it raises
-    NotImplementedError. *manager* is unused; it goes once the runner stops passing it.
+    NotImplementedError.
     """
     return clamp.commandRange(mode) / siPerMiesUnit(mode, 'command')
 
