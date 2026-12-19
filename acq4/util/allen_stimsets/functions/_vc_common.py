@@ -17,7 +17,7 @@ from typing import Any, Optional, Sequence
 
 from .. import qc
 from ..core import AbortSet, AmplifierSettings, SetConfig, SetResult, SweepData, SweepDecision
-from ..notebook import ASYNC_QC_SKIPPED, Keys
+from ..notebook import Keys
 from .base import NO_STIMSET, AnalysisFunction
 
 NUM_ASYNC_CHANNELS = 8
@@ -130,20 +130,16 @@ class VCQCFunction(AnalysisFunction):
         *checks* are the function's own QC results (baseline, resistance); the sweep passes when all of
         them and sampling QC pass.
         """
-        sampling = self.samplingPassed(data)
-        values[Keys.SAMPLING_QC] = sampling
-        values[Keys.ASYNC_QC] = ASYNC_QC_SKIPPED
+        sampling = self.recordSamplingQC(values, data)
         passed = bool(sampling and all(checks))
         values[Keys.SWEEP_QC] = passed
 
-        records = self.notebook.sweeps(sci=self.setRecord.sci)
-        numPassed = sum(bool(r.values[Keys.SWEEP_QC]) for r in records)
         action = qc.determineSweepQCResults(
             passed,
             sampling,
             sweepsInSet=self.stimset.numSweeps,
-            acquiredSweeps=len(records),
-            passedSweeps=numPassed,
+            acquiredSweeps=len(self.setRecord.sweeps),
+            passedSweeps=self.passingSweepCount(),
             requiredPasses=1,
             failsAllowed=self.param('NumberOfFailedSweeps'),
         )
@@ -153,20 +149,13 @@ class VCQCFunction(AnalysisFunction):
 
     def postSet(self) -> SetResult:
         """Set QC = at least one passing sweep; on pass, return NextStimSetName / -IndexingEnd."""
-        records = self.notebook.sweeps(sci=self.setRecord.sci)
-        passed = sum(bool(r.values[Keys.SWEEP_QC]) for r in records) >= 1
+        passed = self.passingSweepCount() >= 1
         values: dict[str, Any] = {Keys.SET_QC: passed}
-        if records:
-            last = records[-1].values
+        if self.setRecord.sweeps:
+            last = self.notebook.sweep(self.setRecord.sweeps[-1]).values
             values.update({k: last[k] for k in self.setValueKeys if k in last})
         self.setRecord.values.update(values)
-        return SetResult(
-            passed=passed,
-            nextStimset=self.stimsetParam('NextStimSetName') if passed else None,
-            nextIndexingEnd=self.stimsetParam('NextIndexingEndStimSetName') if passed else None,
-            runAmplifier=self.postSetAmplifier(),
-            values=values,
-        )
+        return self.nextStimsetResult(passed, runAmplifier=self.postSetAmplifier(), values=values)
 
     def postSetAmplifier(self) -> AmplifierSettings:
         """Return amplifier changes to apply after the set (run scope); none by default."""

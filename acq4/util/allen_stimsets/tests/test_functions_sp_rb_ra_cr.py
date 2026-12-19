@@ -475,7 +475,10 @@ def test_chirp_initialScaleAndAmplifier():
     )
     assert cfg.userOnsetDelay == 2000 and cfg.amplifier.besselFilter == 6000
     assert cfg.runAmplifier.autobiasEnabled and cfg.runAmplifier.autobiasTarget is None
-    fn.sweepResults = [(True, 45)] * 3
+    for _ in range(3):  # three passing sweeps at one DAScale
+        fn.notebook.addSweep(
+            fn.notebook.nextSweepNumber(), fn.setRecord.sci, 45, {Keys.SWEEP_QC: True}
+        )
     result = fn.postSet()
     assert result.passed and result.runAmplifier.autobiasTarget == -61.0  # true RMP wins
     fn.params = dict(
@@ -483,7 +486,6 @@ def test_chirp_initialScaleAndAmplifier():
     )
     cfg = fn.preSet()
     assert cfg.amplifier.besselFilter is None and cfg.runAmplifier.besselFilter == 6000
-    fn.sweepResults = [(True, 45)] * 3
     assert fn.postSet().runAmplifier.autobiasTarget == -65.0
 
 

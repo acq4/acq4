@@ -41,9 +41,7 @@ class SealEvaluation(vc.VCQCFunction):
     def preSet(self) -> SetConfig:
         """Validate parameters; no amplifier changes."""
         self.checkParams(('BaselineChunkLength',))
-        thr = self.param('SealThreshold', None)
-        if thr is None:
-            raise AbortSet(f"{self.miesName}: required parameter 'SealThreshold' missing")
+        thr = self.param('SealThreshold')
         if not thr > 0:
             raise AbortSet(f"{self.miesName}: invalid SealThreshold {thr}")
         self._group = self.param('TestPulseGroupSelector', 'Both')
@@ -86,7 +84,7 @@ class SealEvaluation(vc.VCQCFunction):
 
     def postSweep(self, data: SweepData) -> SweepDecision:
         """Write baseline, seal resistances and sampling QC; return the bookkeeping decision."""
-        values = self.notebook.sweep(data.sweep).values
+        values = self.sweepValues(data)
         values[TEST_PULSE_GROUP] = self._group
         bl = self.baselineQC()
         # an unacquired chunk (user stop) fails

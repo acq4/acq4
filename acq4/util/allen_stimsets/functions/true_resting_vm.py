@@ -11,7 +11,6 @@ from .. import qc
 from ..core import (
     AbortSet,
     AmplifierSettings,
-    Epoch,
     EpochTable,
     MidSweepAction,
     SetConfig,
@@ -19,8 +18,10 @@ from ..core import (
     SweepConfig,
     SweepData,
     SweepDecision,
+    igorRound,
+    truncPoints,
 )
-from ..notebook import ASYNC_QC_SKIPPED, Keys
+from ..notebook import Keys
 from .base import AnalysisFunction, register
 
 # Notebook sweep values (MIES units); Keys.FULL_AVERAGE (mV) is also a set value.
@@ -47,45 +48,12 @@ def meanExcludingSpikes(
     """
     n = len(trace)
     keep = np.ones(n, dtype=bool)
-    keep[: min(n, qc.igorRound(onset / dt) + 1)] = False
+    keep[: min(n, igorRound(onset / dt) + 1)] = False
     for t in spikes:
-        first = min(max(qc.igorRound((t - ignoredTime / 2) / dt), 0), n - 1)
-        last = min(max(qc.igorRound((t + ignoredTime / 2) / dt), 0), n - 1)
+        first = min(max(igorRound((t - ignoredTime / 2) / dt), 0), n - 1)
+        last = min(max(igorRound((t + ignoredTime / 2) / dt), 0), n - 1)
         keep[first : last + 1] = False
     return float(np.mean(trace[keep])) if keep.any() else float('nan')
-
-
-def baselineSelectionEpochs(
-    layout: EpochTable, stimset, epochIndices, chunkLength: float
-) -> list[Epoch]:
-    """Return ``U_BLS<k>``: the first *chunkLength* ms of each listed stimset epoch.
-
-    Amplitude and length are checked against the stimset definition (lengths within 1e-6 ms); the
-    start comes from *layout*. Raises AbortSet when an epoch is missing, nonzero or too short.
-    """
-    eps = qc.stimsetEpochs(layout)
-    out = []
-    for k, i in enumerate(sorted(set(epochIndices))):
-        if i >= len(eps) or i >= len(stimset.epochs):
-            raise AbortSet(f"baseline selection epoch E{i} is beyond the stimset")
-        d = stimset.epochs[i]
-        if d.amplitude != 0:
-            raise AbortSet(f"baseline selection epoch E{i} has amplitude {d.amplitude}, expected 0")
-        if d.duration < chunkLength - 1e-6:
-            raise AbortSet(
-                f"epoch E{i} is {d.duration} ms, shorter than BaselineChunkLength {chunkLength} ms"
-            )
-        start = eps[i].start
-        out.append(
-            Epoch(
-                f'U_BLS{k}',
-                start,
-                start + chunkLength,
-                0.0,
-                {'Type': 'Baseline Chunk QC Selection', 'Index': str(k)},
-            )
-        )
-    return out
 
 
 @register
@@ -131,11 +99,11 @@ class TrueRestingMembranePotential(AnalysisFunction):
     def preSweep(self, setSweepIndex: int, layout: EpochTable) -> SweepConfig:
         if len(qc.stimsetEpochs(layout)) != NUM_REQUIRED_EPOCHS:
             raise AbortSet(f"{self.miesName}: stimset must have {NUM_REQUIRED_EPOCHS} epochs")
-        bls = baselineSelectionEpochs(
+        bls = qc.baselineSelectionEpochs(
             layout,
-            self.stimset,
             BLS_EPOCHS,
             self.param('BaselineChunkLength', qc.BL_CHUNK_LENGTH),
+            stimset=self.stimset,
         )
         self._bl = self.baselineQC()
         self._blStatus: Optional[qc.BaselineStatus] = None
@@ -151,7 +119,7 @@ class TrueRestingMembranePotential(AnalysisFunction):
         return None
 
     def postSweep(self, data: SweepData) -> SweepDecision:
-        values = self.notebook.sweep(data.sweep).values
+        values = self.sweepValues(data)
         blPassed = self._evaluateBaseline(data).passed
         onset = qc.totalOnsetDelay(data.epochs)
 
@@ -160,15 +128,13 @@ class TrueRestingMembranePotential(AnalysisFunction):
         )
         spikePassed = spikes.count == 0
         avgPassed = self._averageVoltage(data, blPassed, values)
-        samplingPassed = self.samplingPassed(data)
+        samplingPassed = self.recordSamplingQC(values, data)
         sweepPassed = blPassed and samplingPassed and spikePassed and avgPassed
         values.update(
             {
                 Keys.BASELINE_QC: blPassed,
                 SPIKE_QC: spikePassed,
                 Keys.SPIKE_POSITIONS: [float(t) for t in spikes.positions],
-                Keys.SAMPLING_QC: samplingPassed,
-                Keys.ASYNC_QC: ASYNC_QC_SKIPPED,
                 Keys.SWEEP_QC: sweepPassed,
             }
         )
@@ -187,13 +153,12 @@ class TrueRestingMembranePotential(AnalysisFunction):
                 values[SPIKE_FAIL_AUTOBIAS_TARGET] = self._spikeFailTarget
             iti = float(self.param('InterTrialInterval', DEFAULT_ITI_AFTER_SPIKE))
 
-        recs = [self.notebook.sweep(sw) for sw in self.setRecord.sweeps]
         action = qc.determineSweepQCResults(
             sweepPassed,
             samplingPassed,
             self.stimset.numSweeps,
-            len(recs),
-            sum(bool(r.values[Keys.SWEEP_QC]) for r in recs),
+            len(self.setRecord.sweeps),
+            self.passingSweepCount(),
             REQUIRED_PASSES,
             self.param('NumberOfFailedSweeps'),
         )
@@ -206,7 +171,7 @@ class TrueRestingMembranePotential(AnalysisFunction):
             for k in range(2):
                 ep = data.epochs.get(f'U_BLS{k}')
                 # a window cut short by a stop is averaged over its acquired part
-                if qc.truncPoints(ep.start, data.sampleInterval) < data.numValid:
+                if truncPoints(ep.start, data.sampleInterval) < data.numValid:
                     avgs[k] = qc.windowStat(
                         qc.acquired(data), data.sampleInterval, ep.start, ep.duration, 'avg'
                     )
@@ -228,21 +193,14 @@ class TrueRestingMembranePotential(AnalysisFunction):
         return passed
 
     def postSet(self) -> SetResult:
-        recs = [self.notebook.sweep(sw) for sw in self.setRecord.sweeps]
-        passed = sum(bool(r.values[Keys.SWEEP_QC]) for r in recs) >= REQUIRED_PASSES
+        passed = self.passingSweepCount() >= REQUIRED_PASSES
         values = {Keys.SET_QC: passed}
         amp = AmplifierSettings()
         if passed:
-            full = recs[-1].values[Keys.FULL_AVERAGE]
+            full = self.notebook.sweep(self.setRecord.sweeps[-1]).values[Keys.FULL_AVERAGE]
             values[Keys.FULL_AVERAGE] = full
             amp = AmplifierSettings(autobiasEnabled=True, autobiasTarget=full)
         elif self._spikeFailTarget is not None:
             amp = AmplifierSettings(autobiasEnabled=True, autobiasTarget=self._spikeFailTarget)
         self.setRecord.values.update(values)
-        return SetResult(
-            passed=passed,
-            nextStimset=self.stimsetParam('NextStimSetName') if passed else None,
-            nextIndexingEnd=self.stimsetParam('NextIndexingEndStimSetName') if passed else None,
-            runAmplifier=amp,
-            values=values,
-        )
+        return self.nextStimsetResult(passed, runAmplifier=amp, values=values)

@@ -45,10 +45,6 @@ class AccessResistanceSmoke(vc.VCQCFunction):
     def preSet(self) -> SetConfig:
         """Validate parameters; no amplifier changes."""
         self.checkParams(('BaselineChunkLength', 'MaxLeakCurrent', 'NumberOfTestpulses'))
-        for name in ('MaxAccessResistance', 'MaxAccessToSteadyStateResistanceRatio'):
-            v = self.param(name, None)
-            if v is None:
-                raise AbortSet(f"{self.miesName}: required parameter {name!r} missing")
         if not self.param('MaxAccessResistance') > 0:
             raise AbortSet(f"{self.miesName}: invalid MaxAccessResistance")
         if not self.param('MaxAccessToSteadyStateResistanceRatio') >= 0:
@@ -78,7 +74,7 @@ class AccessResistanceSmoke(vc.VCQCFunction):
 
     def postSweep(self, data: SweepData) -> SweepDecision:
         """Write baseline, resistances and sampling QC; return the bookkeeping decision."""
-        values = self.notebook.sweep(data.sweep).values
+        values = self.sweepValues(data)
         if self._blStatus is None or not self._blStatus.decided:
             self.midSweep(data)
         blPassed = self._blStatus.passed

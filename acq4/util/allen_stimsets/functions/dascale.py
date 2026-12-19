@@ -19,8 +19,9 @@ from ..core import (
     SweepConfig,
     SweepData,
     SweepDecision,
+    igorRound,
 )
-from ..notebook import ASYNC_QC_SKIPPED, Keys, Notebook, SetRecord, SweepRecord
+from ..notebook import Keys, Notebook, SetRecord, SweepRecord
 from .base import AnalysisFunction, register
 
 # --- notebook keys (MIES units) -------------------------------------------------------------------
@@ -118,7 +119,7 @@ def tpLikeDeltas(data: SweepData) -> tuple[float, float]:
     """
     dt = data.sampleInterval
     onset = qc.totalOnsetDelay(data.epochs)
-    p0 = qc.igorRound(onset / dt)
+    p0 = igorRound(onset / dt)
     da = np.asarray(data.command, dtype=float)
     seg = da[p0:]
     lo, hi = float(np.nanmin(seg)), float(np.nanmax(seg))
@@ -131,7 +132,7 @@ def tpLikeDeltas(data: SweepData) -> tuple[float, float]:
     def level(trace, edge, start):
         high = edge - 1
         low = high - (edge - start) * 0.1
-        return float(np.mean(trace[qc.igorRound(low) : qc.igorRound(high) + 1]))
+        return float(np.mean(trace[igorRound(low) : igorRound(high) + 1]))
 
     ad = np.asarray(data.data, dtype=float)
     deltaV = level(ad, second, first) - level(ad, first, onsetPt)
@@ -354,17 +355,15 @@ class DAScale(AnalysisFunction):
         )
 
     def postSet(self) -> SetResult:
-        recs = [self.notebook.sweep(sw) for sw in self.setRecord.sweeps]
-        passes = sum(bool(r.values[Keys.SWEEP_QC]) for r in recs)
         if self.mode == ADAPTIVE:
             passed = self._isFinished(rsaOnly=False, oor=self._oor)
         else:
-            passed = passes >= len(self._values) and not self._oor
+            passed = self.passingSweepCount() >= len(self._values) and not self._oor
             finalSlope = (
                 self.param('FinalSlopePercent', math.nan) if self.mode == SUPRA else math.nan
             )
             if math.isfinite(finalSlope):
-                passed = passed and any(r.values.get(FI_SLOPE_REACHED_QC) for r in recs)
+                passed = passed and any(r.values.get(FI_SLOPE_REACHED_QC) for r in self.setSweeps())
         values = {Keys.SET_QC: passed, Keys.OPERATION_MODE: self.mode}
         if self.mode == SUB and self._resistance is not None:
             values[Keys.RESISTANCE_FROM_FIT] = self._resistance[0]
@@ -382,9 +381,7 @@ class DAScale(AnalysisFunction):
         if pulse is None:
             raise AbortSet(f"{self.miesName}: stimset has no pulse epoch")
         self._pulseDuration = pulse.duration
-        self._bl = self.baselineQC(
-            targetVThreshold=self.param('BaselineTargetVThreshold', qc.TARGETV_THRESHOLD)
-        )
+        self._bl = self.baselineQC()
         self._blStatus: Optional[qc.BaselineStatus] = None
         self._setSweepIndex = setSweepIndex
         return SweepConfig(dascale=self._dascale)
@@ -403,19 +400,17 @@ class DAScale(AnalysisFunction):
         return qc.toMidSweepAction(status.midSweepCode, 'DA', data)
 
     def postSweep(self, data: SweepData) -> SweepDecision:
-        values = self.notebook.sweep(data.sweep).values
+        values = self.sweepValues(data)
         self._sciX.append(data.dascale)
         blPassed = self._evaluateBaseline(data).passed
         chunk0 = self._bl.results.get(0)
-        samplingPassed = self.samplingPassed(data)
+        samplingPassed = self.recordSamplingQC(values, data)
         e1 = data.epochs.stimsetEpoch(1)
         values.update(
             {
                 Keys.OPERATION_MODE: self.mode,
                 Keys.BASELINE_QC: blPassed,
                 CHUNK0_QC: chunk0 is not None and chunk0.passed,
-                Keys.SAMPLING_QC: samplingPassed,
-                Keys.ASYNC_QC: ASYNC_QC_SKIPPED,
                 Keys.PULSE_DURATION: self._pulseDuration,
                 PULSE_EPOCH: [e1.start, e1.end],
                 Keys.AP_CROSSINGS: qc.apCrossings(data),
@@ -471,13 +466,12 @@ class DAScale(AnalysisFunction):
         finalSlope = self.param('FinalSlopePercent', math.nan) if self.mode == SUPRA else math.nan
         values[FI_SLOPE_REACHED_QC] = bool(math.isfinite(finalSlope) and fiSlope >= finalSlope)
 
-        recs = [self.notebook.sweep(sw) for sw in self.setRecord.sweeps]
         action = qc.determineSweepQCResults(
             sweepPassed,
             samplingPassed,
             self.stimset.numSweeps,
-            len(recs),
-            sum(bool(r.values[Keys.SWEEP_QC]) for r in recs),
+            len(self.setRecord.sweeps),
+            self.passingSweepCount(),
             len(self._values),
             math.inf,
         )
@@ -487,7 +481,7 @@ class DAScale(AnalysisFunction):
 
     def _fitResistance(self, values: dict) -> None:
         """Fit deltaV vs deltaI of the passing set sweeps; write Keys.RESISTANCE_FROM_FIT (MOhm)."""
-        recs = [self.notebook.sweep(sw).values for sw in self.setRecord.sweeps]
+        recs = [r.values for r in self.setSweeps()]
         pts = [(r[DELTA_I], r[DELTA_V]) for r in recs if DELTA_V in r]
         if len(pts) < 2:
             r, err = pts[-1][1] / pts[-1][0] * 1e3, math.nan
@@ -514,8 +508,8 @@ class DAScale(AnalysisFunction):
                 self._modifier = -mod / 100
 
         freqs = []
-        for sw in self.setRecord.sweeps:
-            r = self.notebook.sweep(sw).values
+        for rec in self.setSweeps():
+            r = rec.values
             count = r.get(Keys.SPIKE_COUNT, math.nan)
             freqs.append(minSigDigits(count / (r[Keys.PULSE_DURATION] * 1e-3)))
         _, slope, _ = lineFit(self._sciX, freqs)
@@ -711,7 +705,7 @@ class DAScale(AnalysisFunction):
         new = []
         for i in range(len(y) - 1):
             xs_ = (x[i + 1] - x[i]) / 2
-            xm = qc.igorRound(x[i] + xs_)
+            xm = igorRound(x[i] + xs_)
             if y[i] == 0:
                 frac = math.inf if y[i + 1] > 0 else math.nan
             else:
@@ -889,7 +883,7 @@ class DAScale(AnalysisFunction):
         )
         if idx is None:
             return True
-        c = qc.igorRound((xs[idx] + xs[idx + 1]) / 2)
+        c = igorRound((xs[idx] + xs[idx + 1]) / 2)
         if any(abs(v - c) <= 1e-12 for v in xs):
             return True
         typ = 'FillinPosNegSlopeRhSuAd' if rsaOnly else 'FillinPosNegSlope'
@@ -940,7 +934,7 @@ class DAScale(AnalysisFunction):
         if onlyFailingNegSlope:
             if not (math.isfinite(x) and math.isfinite(xPrev)):
                 return None
-            typ, xp = 'FailSweepNegSlope', qc.igorRound(x + FAILSWEEP_NEGSLOPE_OFFSET)
+            typ, xp = 'FailSweepNegSlope', igorRound(x + FAILSWEEP_NEGSLOPE_OFFSET)
         elif alreadyDone:
             typ, xp = 'Finished', self._negSlopeStep(x, y)
         elif negS:
@@ -955,12 +949,12 @@ class DAScale(AnalysisFunction):
         return f'{typ}{suffix}:{int(xp)}'
 
     def _negSlopeStep(self, x: float, y: float) -> int:
-        return qc.igorRound(x + self._maxNorm * y * self._negPct / 100)
+        return igorRound(x + self._maxNorm * y * self._negPct / 100)
 
     def _fallbackStep(self, x: float, y: float) -> int:
         if math.isnan(y):
             y = self.notebook.nextSweepNumber()  # MIES: sweep number + 1, unique per call
-        xp = qc.igorRound(x + self._minNorm * y)
+        xp = igorRound(x + self._minNorm * y)
         return xp + 1 if xp == x else xp
 
     def _plainStep(self, a: float, m: float, x: float, y: float) -> int:
@@ -971,7 +965,7 @@ class DAScale(AnalysisFunction):
         maxStep = self._maxNorm * y
         if abs(m) < SMALL:
             return math.ceil(x + maxStep)
-        xp = qc.igorRound((yp - a) / m)
+        xp = igorRound((yp - a) / m)
         if abs(x - xp) > maxStep:
             return math.ceil(x + maxStep)
         if abs(y - yp) < self._absMinDist:

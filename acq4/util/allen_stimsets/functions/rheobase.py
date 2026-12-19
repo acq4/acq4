@@ -14,14 +14,14 @@ from ..core import (
     SweepConfig,
     SweepData,
     SweepDecision,
+    isClose,
 )
-from ..notebook import ASYNC_QC_SKIPPED, Keys
+from ..notebook import Keys
 from ._patchseq import (
     DASCALE_ZERO_TOL,
     INITIAL_SCALE,
     STEP_SIZE,
     PatchSeqIC,
-    isClose,
 )
 from .base import register
 
@@ -51,6 +51,7 @@ class Rheobase(PatchSeqIC):
     analysisType = 'RB'
 
     def preSet(self) -> SetConfig:
+        self.checkCommonParams()
         dt = self.sampleInterval()
         self.checkStimsetLength(MIN_STIMSET_LENGTH)
         rec = self.notebook.lastSweepWith(Keys.FINAL_SCALE, 'SP')
@@ -74,22 +75,14 @@ class Rheobase(PatchSeqIC):
         self.dascale = self.nextDascale
         self.bl = self.baselineQC()
         self.blPassed = False
-        self.pulseDur: Optional[float] = None
         return SweepConfig(self.dascale)
-
-    def pulseDuration(self, data: SweepData) -> float:
-        if self.pulseDur is None:
-            planned = self.withPlannedCommand(data)
-            self.pulseDur = qc.pulseDuration(
-                planned.command, data.sampleInterval, qc.totalOnsetDelay(data.epochs), 'square'
-            )
-        return self.pulseDur
 
     def midSweep(self, data: SweepData):
         if self.blPassed:
             return None
         self.bl.targetV = self.context.autobiasTarget()
-        status = self.bl.evaluate(data, qc.baselineChunks('RB', data, self.pulseDuration(data)))
+        chunks = qc.baselineChunks('RB', data, self.pulseDuration(data, 'square'))
+        status = self.bl.evaluate(data, chunks)
         self.blPassed = status.passed
         return qc.toMidSweepAction(status.midSweepCode, 'RB', data)
 
@@ -97,13 +90,11 @@ class Rheobase(PatchSeqIC):
         values = self.sweepValues(data)
         step = self.stepFuture
         self.stepSizes.append(step)
-        sampling = self.samplingPassed(data)
-        dur = self.pulseDuration(data)
+        sampling = self.recordSamplingQC(values, data)
+        dur = self.pulseDuration(data, 'square')
         values.update(
             {
                 STEP_SIZE: step,
-                Keys.SAMPLING_QC: sampling,
-                Keys.ASYNC_QC: ASYNC_QC_SKIPPED,
                 Keys.BASELINE_QC: self.blPassed,
                 Keys.PULSE_DURATION: dur,
                 Keys.AP_CROSSINGS: qc.apCrossings(data),

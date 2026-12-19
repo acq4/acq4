@@ -18,7 +18,7 @@ from ..core import (
     SweepData,
     SweepDecision,
 )
-from ..notebook import Notebook, SetRecord
+from ..notebook import ASYNC_QC_SKIPPED, Keys, Notebook, SetRecord, SweepRecord
 
 if TYPE_CHECKING:
     from ..stimset import StimsetDef
@@ -98,6 +98,41 @@ class AnalysisFunction:
         expected = self.param('SamplingFrequency', qc.defaultSamplingFrequency(self.analysisType))
         return qc.samplingQC(data.sampleInterval, expected)
 
+    def recordSamplingQC(self, values: dict[str, Any], data: SweepData) -> bool:
+        """Write ``SAMPLING_QC`` and ``ASYNC_QC`` (skipped, counts as passed) into the sweep
+        *values*; return the sampling QC."""
+        sampling = self.samplingPassed(data)
+        values[Keys.SAMPLING_QC] = sampling
+        values[Keys.ASYNC_QC] = ASYNC_QC_SKIPPED
+        return sampling
+
+    def sweepValues(self, data: SweepData) -> dict[str, Any]:
+        """Return the notebook values of the sweep being post-processed (added by the runner)."""
+        return self.notebook.sweep(data.sweep).values
+
+    def setSweeps(self) -> list[SweepRecord]:
+        """Return the notebook records of this set's sweeps, oldest first.
+
+        In ``postSweep`` this includes the sweep being post-processed.
+        """
+        return [self.notebook.sweep(sw) for sw in self.setRecord.sweeps]
+
+    def passingSweepCount(self) -> int:
+        """Return how many of this set's sweeps have a true ``SWEEP_QC`` in the notebook."""
+        return sum(bool(r.values[Keys.SWEEP_QC]) for r in self.setSweeps())
+
+    def nextStimsetResult(self, passed: bool, **kwargs) -> SetResult:
+        """Return a SetResult with ``NextStimSetName``/``NextIndexingEndStimSetName`` on pass.
+
+        *kwargs* are the other SetResult fields.
+        """
+        return SetResult(
+            passed=passed,
+            nextStimset=self.stimsetParam('NextStimSetName') if passed else None,
+            nextIndexingEnd=self.stimsetParam('NextIndexingEndStimSetName') if passed else None,
+            **kwargs,
+        )
+
     def checkStimsetLength(self, minLength: float) -> None:
         """Raise AbortSet when the stimset is shorter than *minLength* ms."""
         length = len(self.stimset.gridWave(0)) * MIN_SAMPLE_INTERVAL
@@ -119,13 +154,15 @@ class AnalysisFunction:
         )
 
     def baselineQC(self, **thresholds) -> qc.BaselineQC:
-        """Return a BaselineQC with the ``BaselineRMS*Threshold`` parameters and *thresholds*."""
-        return qc.BaselineQC(
-            self.analysisType,
+        """Return a BaselineQC with the ``BaselineRMS*Threshold`` and ``BaselineTargetVThreshold``
+        parameters (defaults from qc), overridden by *thresholds*."""
+        args = dict(
             rmsShortThreshold=self.param('BaselineRMSShortThreshold', qc.RMS_SHORT_THRESHOLD),
             rmsLongThreshold=self.param('BaselineRMSLongThreshold', qc.RMS_LONG_THRESHOLD),
-            **thresholds,
+            targetVThreshold=self.param('BaselineTargetVThreshold', qc.TARGETV_THRESHOLD),
         )
+        args.update(thresholds)
+        return qc.BaselineQC(self.analysisType, **args)
 
     def preSet(self) -> SetConfig:
         raise NotImplementedError

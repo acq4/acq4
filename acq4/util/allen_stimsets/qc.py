@@ -267,29 +267,37 @@ def testpulseEpochs(layout: EpochTable, dascale: float, numTestPulses: int) -> l
 
 
 def baselineSelectionEpochs(
-    layout: EpochTable, epochIndices: Sequence[int], chunkLength: float = BL_CHUNK_LENGTH
+    layout: EpochTable,
+    epochIndices: Sequence[int],
+    chunkLength: float = BL_CHUNK_LENGTH,
+    stimset: Optional['StimsetDef'] = None,
 ) -> list[Epoch]:
     """Return ``U_BLS<k>`` epochs: the first *chunkLength* ms of each listed stimset epoch.
 
-    Numbered in stimset-epoch order. Raises AbortSet when an index is beyond the stimset, or an
-    epoch has nonzero amplitude or is shorter than *chunkLength*
-    (PSQ_CreateBaselineChunkSelectionEpochs).
+    Numbered in stimset-epoch order; starts come from *layout*. Raises AbortSet when an index is
+    beyond the stimset, or an epoch has nonzero amplitude or is shorter than *chunkLength*
+    (PSQ_CreateBaselineChunkSelectionEpochs). The amplitude and duration are checked on the
+    *layout* epoch, or with *stimset* on its definition (duration within 1e-6 ms): VM passes it
+    because a MIES-recorded layout, as replay uses, ends the stimset's last epoch (VM's E2) one
+    sample early and has no DAScale-1 amplitudes for a sweep played at DAScale 0.
     """
     eps = stimsetEpochs(layout)
-    if max(epochIndices) >= len(eps):
+    numEpochs = len(eps) if stimset is None else min(len(eps), len(stimset.epochs))
+    if max(epochIndices) >= numEpochs:
         raise AbortSet(
-            f"baseline selection epochs {list(epochIndices)} exceed the {len(eps)} stimset epochs"
+            f"baseline selection epochs {list(epochIndices)} exceed the {numEpochs} stimset epochs"
         )
     out = []
     for i in sorted(set(epochIndices)):
         ep = eps[i]
-        if ep.amplitude != 0:
+        ref, tol = (ep, 0.0) if stimset is None else (stimset.epochs[i], 1e-6)
+        if ref.amplitude != 0:
             raise AbortSet(
-                f"baseline selection epoch {ep.name} has amplitude {ep.amplitude}, expected 0"
+                f"baseline selection epoch {ep.name} has amplitude {ref.amplitude}, expected 0"
             )
-        if ep.duration < chunkLength:
+        if ref.duration < chunkLength - tol:
             raise AbortSet(
-                f"epoch {ep.name} is {ep.duration} ms, "
+                f"epoch {ep.name} is {ref.duration} ms, "
                 f"shorter than BaselineChunkLength {chunkLength} ms"
             )
         k = len(out)
@@ -773,33 +781,49 @@ def toMidSweepAction(
 # --- pulse duration -------------------------------------------------------------------------------
 
 
+def rampEdges(command: np.ndarray, dt: float, onset: float) -> tuple[float, float]:
+    """Return the first and last crossing of 0 (ms) in DA *command* after *onset*.
+
+    Searched forward from *onset* and backward from the end (the ramp branch of
+    PSQ_DeterminePulseDuration). Raises ValueError when no crossing exists.
+    """
+    p0 = igorRound(onset / dt)
+    seg = np.asarray(command[p0:], dtype=float)
+    fwd = findLevels(seg, 0.0)
+    bwd = findLevels(seg[::-1], 0.0)
+    if len(fwd) == 0 or len(bwd) == 0:
+        raise ValueError("could not find the pulse edges")
+    return float((p0 + fwd[0]) * dt), float((p0 + len(seg) - 1 - bwd[0]) * dt)
+
+
+def rampDuration(first: float, last: float, dt: float) -> float:
+    """Return the ramp duration (ms) from its `rampEdges`; ValueError unless it is positive."""
+    return _positiveDuration(last - first - dt)
+
+
 def pulseDuration(
     command: np.ndarray, dt: float, onset: float, kind: Literal['square', 'ramp']
 ) -> float:
     """Return the pulse duration (ms) of DA *command* after *onset* (PSQ_DeterminePulseDuration).
 
     'square' (DA, RB): edges at ``min + eps`` after *onset*; works for positive and negative pulses.
-    'ramp' (RA, CR): first crossing of 0 searching forward from *onset* and backward from the end.
+    'ramp' (RA, CR): `rampDuration` of the `rampEdges`.
     Raises ValueError when no edge is found or the duration is not positive.
     """
+    if kind == 'ramp':
+        return rampDuration(*rampEdges(command, dt, onset), dt)
     p0 = igorRound(onset / dt)
     seg = np.asarray(command[p0:], dtype=float)
-    if kind == 'ramp':
-        fwd = findLevels(seg, 0.0)
-        bwd = findLevels(seg[::-1], 0.0)
-        if len(fwd) == 0 or len(bwd) == 0:
-            raise ValueError("could not find the pulse edges")
-        first = (p0 + fwd[0]) * dt
-        last = (p0 + len(seg) - 1 - bwd[0]) * dt
-        duration = last - first - dt
-    else:
-        level = float(np.nanmin(seg)) + _DA_EPS
-        rise = findLevels(seg, level, 'rising')
-        fall = findLevels(seg, level, 'falling')
-        if len(rise) == 0 or len(fall) == 0:
-            raise ValueError("could not find the pulse edges")
-        first, last = (p0 + rise[0]) * dt, (p0 + fall[0]) * dt
-        duration = last - first - dt if level > 0 else first - last + dt
+    level = float(np.nanmin(seg)) + _DA_EPS
+    rise = findLevels(seg, level, 'rising')
+    fall = findLevels(seg, level, 'falling')
+    if len(rise) == 0 or len(fall) == 0:
+        raise ValueError("could not find the pulse edges")
+    first, last = (p0 + rise[0]) * dt, (p0 + fall[0]) * dt
+    return _positiveDuration(last - first - dt if level > 0 else first - last + dt)
+
+
+def _positiveDuration(duration: float) -> float:
     if not duration > 0:
         raise ValueError(f"pulse duration must be positive, got {duration}")
     return float(duration)

@@ -41,9 +41,7 @@ class PipetteInBath(vc.VCQCFunction):
         """Validate parameters; request VC holding off (restored at set end) and auto pipette offset."""
         self.checkParams(('MaxLeakCurrent', 'NumberOfTestpulses'))
         for name in ('MinPipetteResistance', 'MaxPipetteResistance'):
-            v = self.param(name, None)
-            if v is None:
-                raise AbortSet(f"{self.miesName}: required parameter {name!r} missing")
+            v = self.param(name)
             if not (0 < v <= 20):
                 raise AbortSet(f"{self.miesName}: invalid {name} {v}")
         self._leakFailed = False
@@ -74,7 +72,7 @@ class PipetteInBath(vc.VCQCFunction):
 
     def postSweep(self, data: SweepData) -> SweepDecision:
         """Write baseline, pipette resistance and sampling QC; return the bookkeeping decision."""
-        values = self.notebook.sweep(data.sweep).values
+        values = self.sweepValues(data)
         if self._blStatus is None:
             self.midSweep(data)
         blPassed = self._blStatus is not None and self._blStatus.passed

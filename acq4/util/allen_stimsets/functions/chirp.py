@@ -19,13 +19,14 @@ from ..core import (
     SweepConfig,
     SweepData,
     SweepDecision,
+    igorRound,
+    truncPoints,
 )
-from ..notebook import ASYNC_QC_SKIPPED, Keys
+from ..notebook import Keys
 from ._patchseq import (
     INITIAL_SCALE,
     PatchSeqIC,
     lastSetValue,
-    rampEdges,
 )
 from .base import register
 
@@ -145,7 +146,7 @@ def setHasPassed(passedAndScales: list[tuple[bool, float]]) -> tuple[bool, int]:
     counts: dict[int, int] = {}
     for passed, scale in passedAndScales:
         if passed:
-            key = qc.igorRound(scale)
+            key = igorRound(scale)
             counts[key] = counts.get(key, 0) + 1
             if counts[key] == NUM_SWEEPS_PASS:
                 return True, NUM_SWEEPS_PASS
@@ -168,6 +169,7 @@ class Chirp(PatchSeqIC):
     analysisType = 'CR'
 
     def preSet(self) -> SetConfig:
+        self.checkCommonParams()
         dt = self.sampleInterval()
         p = self.param
         self.inner = self.param('InnerRelativeBound')
@@ -207,12 +209,11 @@ class Chirp(PatchSeqIC):
         if resistance is None or not math.isfinite(resistance) or resistance <= 0:
             raise AbortSet(f"{self.miesName}: no passing DAScale Sub set with a fitted resistance")
         initial = (self.outer + self.inner) / 2 / resistance * 1e3  # mV / MOhm -> pA
-        self.nextDascale = float(qc.igorRound(initial))
+        self.nextDascale = float(igorRound(initial))
         self.setRecord.values.update(
             {RESISTANCE: resistance, INITIAL_SCALE: initial, SPIKE_CHECK: self.spikeCheck}
         )
 
-        self.sweepResults: list[tuple[bool, float]] = []
         self.abortSet = False
 
         lpf = p('AmpBesselFilter', DEFAULT_LPF)
@@ -234,23 +235,21 @@ class Chirp(PatchSeqIC):
         dt = self.sampleInterval()
         onset = qc.totalOnsetDelay(layout)
 
-        cycles = layout
-        if not cycles.has(CYCLE_EPOCH.format(0)):
-            # layouts rebuilt from early-stopped recordings lack the cycle sub-epochs
-            cycles = self.stimset.epochTable(setSweepIndex, onset, dt)
         first, last = CYCLE_EPOCH.format(0), CYCLE_EPOCH.format(self.cycles - 1)
-        self.stimsetQC = cycles.has(first) and cycles.has(last)
+        self.stimsetQC = layout.has(first) and layout.has(last)
         epochs = []
         if self.stimsetQC:
-            self.cycleWindow = (cycles.get(first).start, cycles.get(last).end)
+            # bounds are evaluated over the chirp cycles only: deliberate MIES deviation D2
+            # (``functions`` DEVIATIONS)
+            self.cycleWindow = (layout.get(first).start, layout.get(last).end)
             epochs.append(
                 Epoch('U_CR_CE', *self.cycleWindow, tags={'Type': 'Chirp cycles evaluation'})
             )
 
-        length = qc.truncPoints(onset, dt) + len(self.stimset.wave(setSweepIndex, dt))
-        start, end = rampEdges(self.plannedCommand(layout, length, dt), dt, onset)
+        length = truncPoints(onset, dt) + len(self.stimset.wave(setSweepIndex, dt))
+        start, end = qc.rampEdges(self.plannedCommand(layout, length, dt), dt, onset)
         self.spikeWindow = (start, end)
-        self.pulseDur = end - start - dt
+        self.pulseDur = qc.rampDuration(start, end, dt)
         self.chunks = None
         if self.spikeCheck:
             epochs.append(Epoch('U_CR_SE', start, end, tags={'Type': 'Chirp spike evaluation'}))
@@ -266,7 +265,7 @@ class Chirp(PatchSeqIC):
 
     def _setNext(self, dascale: float) -> bool:
         """Make *dascale* (pA, rounded) the next sweep's DAScale unless it fails the limit check."""
-        new = float(qc.igorRound(dascale))
+        new = float(igorRound(dascale))
         self.oor = self.outOfRange(new)
         if not self.oor:
             self.nextDascale = new
@@ -322,7 +321,7 @@ class Chirp(PatchSeqIC):
         cycleStart, cycleEnd = self.cycleWindow
         if self.blPassed is not False and self.insideBounds is None and fifo >= cycleEnd:
             trace = qc.acquired(data)
-            p0, p1 = qc.igorRound(cycleStart / dt), qc.igorRound(cycleEnd / dt)
+            p0, p1 = igorRound(cycleStart / dt), igorRound(cycleEnd / dt)
             seg = trace[p0 : p1 + 1]
             baseline = self.bl.results[0].average
             self.bounds = determineBoundsAction(
@@ -345,7 +344,7 @@ class Chirp(PatchSeqIC):
 
     def postSweep(self, data: SweepData) -> SweepDecision:
         values = self.sweepValues(data)
-        sampling = self.samplingPassed(data)
+        sampling = self.recordSamplingQC(values, data)
         passed = (
             self.blPassed is True
             and self.insideBounds is True
@@ -358,8 +357,6 @@ class Chirp(PatchSeqIC):
             {
                 STIMSET_QC: self.stimsetQC,
                 Keys.PULSE_DURATION: self.pulseDur,
-                Keys.SAMPLING_QC: sampling,
-                Keys.ASYNC_QC: ASYNC_QC_SKIPPED,
                 Keys.SWEEP_QC: passed,
             }
         )
@@ -380,10 +377,10 @@ class Chirp(PatchSeqIC):
                 }
             )
 
-        self.sweepResults.append((passed, self.dascale))
-        setPassed, maxOcc = setHasPassed(self.sweepResults)
-        acquired = len(self.sweepResults)
-        fails = acquired - sum(p for p, _ in self.sweepResults)
+        results = self._passedAndScales()
+        setPassed, maxOcc = setHasPassed(results)
+        acquired = len(results)
+        fails = acquired - sum(p for p, _ in results)
         left = self.stimset.numSweeps - acquired
         if setPassed:
             action = 'endSetPassed'
@@ -398,8 +395,12 @@ class Chirp(PatchSeqIC):
             action = 'continue'
         return SweepDecision(passed, action, reason=f"max {maxOcc} passing sweeps at one DAScale")
 
+    def _passedAndScales(self) -> list[tuple[bool, float]]:
+        """Return (``SWEEP_QC``, DAScale pA) of each sweep of the set, from the notebook."""
+        return [(bool(r.values[Keys.SWEEP_QC]), r.dascale) for r in self.setSweeps()]
+
     def postSet(self) -> SetResult:
-        passed, _ = setHasPassed(self.sweepResults)
+        passed, _ = setHasPassed(self._passedAndScales())
         self.setRecord.values[Keys.SET_QC] = passed
         result = SetResult(passed)
         if passed:

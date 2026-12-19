@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import qc
 from ..core import SetConfig, SetResult, SweepConfig, SweepData, SweepDecision
-from ..notebook import ASYNC_QC_SKIPPED, Keys
+from ..notebook import Keys
 from ._patchseq import (
     DASCALE_ZERO_TOL,
     STEP_SIZE,
@@ -33,11 +33,11 @@ class SquarePulse(PatchSeqIC):
     analysisType = 'SP'
 
     def preSet(self) -> SetConfig:
+        self.checkCommonParams()
         dt = self.sampleInterval()
         self.step = STEP_UP_LARGE
         self.nextDascale = STEP_UP_LARGE
         self.zeroSpikes = 0
-        self.passes = 0
         return SetConfig(dt, insertTestPulse=False, testPulseDuringIti=False)
 
     def preSweep(self, setSweepIndex, layout) -> SweepConfig:
@@ -49,14 +49,8 @@ class SquarePulse(PatchSeqIC):
         values = self.sweepValues(data)
         onset = qc.totalOnsetDelay(data.epochs)
         spike = qc.searchForSpikes(self.withPlannedCommand(data), 'SP', onset, qc.SPIKE_LEVEL)
-        sampling = self.samplingPassed(data)
-        values.update(
-            {
-                Keys.SPIKE_DETECT: spike.detected,
-                Keys.SAMPLING_QC: sampling,
-                Keys.ASYNC_QC: ASYNC_QC_SKIPPED,
-            }
-        )
+        sampling = self.recordSamplingQC(values, data)
+        values[Keys.SPIKE_DETECT] = spike.detected
 
         x = self.dascale
         passed = False
@@ -96,12 +90,11 @@ class SquarePulse(PatchSeqIC):
         values.update({STEP_SIZE: self.step, Keys.SWEEP_QC: passed})
         if oor is not None:
             values[Keys.DASCALE_OUT_OF_RANGE] = oor
-        self.passes += passed
         return SweepDecision(
             passed, action, reason=f"spike {int(spike.detected)}, step {self.step:g} pA"
         )
 
     def postSet(self) -> SetResult:
-        passed = self.passes >= 1
+        passed = self.passingSweepCount() >= 1
         self.setRecord.values[Keys.SET_QC] = passed
         return SetResult(passed)

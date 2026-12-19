@@ -16,7 +16,7 @@ from ..core import (
     SweepDecision,
     ZeroCommand,
 )
-from ..notebook import ASYNC_QC_SKIPPED, Keys
+from ..notebook import Keys
 from ._patchseq import (
     PatchSeqIC,
 )
@@ -45,6 +45,7 @@ class Ramp(PatchSeqIC):
     analysisType = 'RA'
 
     def preSet(self) -> SetConfig:
+        self.checkCommonParams()
         dt = self.sampleInterval()
         self.numberOfSpikes = self.param('NumberOfSpikes')
         if not self.numberOfSpikes > 0:
@@ -56,8 +57,6 @@ class Ramp(PatchSeqIC):
                 f"needs 1..{self.stimset.numSweeps}"
             )
         self.checkStimsetLength(MIN_STIMSET_LENGTH)
-        self.passes = 0
-        self.acquired = 0
         return SetConfig(dt, runAmplifier=AmplifierSettings(autobiasEnabled=True))
 
     def preSweep(self, setSweepIndex, layout) -> SweepConfig:
@@ -69,18 +68,7 @@ class Ramp(PatchSeqIC):
         self.spikeDetect: Optional[bool] = None
         self.spikePositions: list[float] = []
         self.zeroRequested = False
-        self.pulseDur: Optional[tuple] = None  # (commandZeroedAt, duration)
         return SweepConfig(self.dascale)
-
-    def pulseDuration(self, data: SweepData) -> float:
-        """Return the ramp duration (ms); it ends at ``commandZeroedAt`` once that is set."""
-        if self.pulseDur is None or self.pulseDur[0] != data.commandZeroedAt:
-            planned = self.withPlannedCommand(data)
-            dur = qc.pulseDuration(
-                planned.command, data.sampleInterval, qc.totalOnsetDelay(data.epochs), 'ramp'
-            )
-            self.pulseDur = (data.commandZeroedAt, dur)
-        return self.pulseDur[1]
 
     def midSweep(self, data: SweepData):
         if self.spikeDetect is not None and self.blPassed:
@@ -88,7 +76,7 @@ class Ramp(PatchSeqIC):
         dt = data.sampleInterval
         onset = qc.totalOnsetDelay(data.epochs)
         fifoInStimset = (data.numValid - 1) * dt - onset
-        dur = self.pulseDuration(data)
+        dur = self.pulseDuration(data, 'ramp')
         zero = None
         if self.spikeDetect is None and fifoInStimset >= PULSE_START:
             res = qc.searchForSpikes(
@@ -108,7 +96,8 @@ class Ramp(PatchSeqIC):
                 self.spikeDetect = False
         if not self.blPassed:
             self.bl.targetV = self.context.autobiasTarget()
-            status = self.bl.evaluate(data, qc.baselineChunks('RA', data, self.pulseDuration(data)))
+            chunks = qc.baselineChunks('RA', data, self.pulseDuration(data, 'ramp'))
+            status = self.bl.evaluate(data, chunks)
             if status.decided:
                 self.blPassed = status.passed
                 action = qc.toMidSweepAction(status.midSweepCode, 'RA', data)
@@ -118,7 +107,7 @@ class Ramp(PatchSeqIC):
 
     def postSweep(self, data: SweepData) -> SweepDecision:
         values = self.sweepValues(data)
-        sampling = self.samplingPassed(data)
+        sampling = self.recordSamplingQC(values, data)
         passed = self.blPassed and sampling
         if self.spikeDetect is not None:
             values[Keys.SPIKE_DETECT] = self.spikeDetect
@@ -127,26 +116,23 @@ class Ramp(PatchSeqIC):
         values.update(
             {
                 Keys.BASELINE_QC: self.blPassed,
-                Keys.PULSE_DURATION: self.pulseDuration(data),
-                Keys.SAMPLING_QC: sampling,
-                Keys.ASYNC_QC: ASYNC_QC_SKIPPED,
+                Keys.PULSE_DURATION: self.pulseDuration(data, 'ramp'),
                 Keys.SWEEP_QC: passed,
             }
         )
-        self.acquired += 1
-        self.passes += passed
+        passes = self.passingSweepCount()
         action = qc.determineSweepQCResults(
             passed,
             sampling,
             self.stimset.numSweeps,
-            self.acquired,
-            self.passes,
+            len(self.setRecord.sweeps),
+            passes,
             self.required,
             math.inf,
         )
-        return SweepDecision(passed, action, reason=f"{self.passes}/{self.required} passing sweeps")
+        return SweepDecision(passed, action, reason=f"{passes}/{self.required} passing sweeps")
 
     def postSet(self) -> SetResult:
-        passed = self.passes >= self.required
+        passed = self.passingSweepCount() >= self.required
         self.setRecord.values[Keys.SET_QC] = passed
         return SetResult(passed)

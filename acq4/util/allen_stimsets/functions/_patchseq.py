@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import numpy as np
 
 from .. import qc
-from ..core import EpochTable, SweepData
+from ..core import EpochTable, SweepData, truncPoints
 from ..notebook import Keys, SetRecord
 from .base import AnalysisFunction
 
@@ -22,14 +22,6 @@ INITIAL_SCALE = 'InitialScale'  # pA, set value (RB, CR)
 
 DAC_STEPS = 32768  # 16-bit DAC: steps from 0 to full scale
 DASCALE_ZERO_TOL = 1e-2  # pA; MIES CheckIfSmall(DAScale, tol=1e-14 A)
-
-
-def isClose(a: float, b: float, tol: float = 1e-8) -> bool:
-    """MIES ``CheckIfClose`` (relative tolerance against both values; 0 only equals 0)."""
-    if a == b:
-        return True
-    diff = abs(a - b)
-    return (b != 0 and diff / abs(b) <= tol) and (a != 0 and diff / abs(a) <= tol)
 
 
 def lastSetValue(setRecord: SetRecord, notebook, key: str) -> Any:
@@ -44,9 +36,11 @@ def lastSetValue(setRecord: SetRecord, notebook, key: str) -> Any:
 
 
 class PatchSeqIC(AnalysisFunction):
-    """Base for SP, RB, RA, CR: sampling, DAScale limit check, planned command, notebook access.
+    """Base for SP, RB, RA, CR: parameter checks, DAScale limit check, planned command, pulse
+    duration, notebook access.
 
-    Subclasses set ``self.sweepIndex`` and ``self.dascale`` (pA) in ``preSweep``.
+    Subclasses call ``checkCommonParams`` in ``preSet`` and set ``self.sweepIndex`` and
+    ``self.dascale`` (pA) in ``preSweep``.
     """
 
     clampMode = 'IC'
@@ -54,12 +48,12 @@ class PatchSeqIC(AnalysisFunction):
     sweepIndex: int = 0
     dascale: float = 0.0
     _plannedCache: Optional[tuple] = None  # (key, planned command) of the last plannedCommand call
+    _pulseCache: Optional[tuple] = None  # (key, duration) of the last pulseDuration call
 
-    def sampleInterval(self) -> float:
-        """Return ms per sample from ``SamplingMultiplier``; AbortSet when it or AsyncQCChannels is
-        missing or invalid."""
+    def checkCommonParams(self) -> None:
+        """Raise AbortSet when ``AsyncQCChannels`` is missing (MIES requires it; the async QC
+        itself is skipped)."""
         self.param('AsyncQCChannels')
-        return super().sampleInterval()
 
     def isLastSweep(self) -> bool:
         return self.sweepIndex >= self.stimset.numSweeps - 1
@@ -90,13 +84,13 @@ class PatchSeqIC(AnalysisFunction):
             return cached[1]
         wave = self.stimset.wave(self.sweepIndex, dt).astype(np.float64) * self.dascale
         out = np.zeros(length)
-        start = qc.truncPoints(qc.totalOnsetDelay(epochs), dt)
+        start = truncPoints(qc.totalOnsetDelay(epochs), dt)
         stop = min(length, start + len(wave))
         lsb = self.context.commandLimit / DAC_STEPS
         planned = wave[: stop - start]
         out[start:stop] = np.round(planned / lsb) * lsb if math.isfinite(lsb) else planned
         if zeroedAt is not None:
-            out[min(length, qc.truncPoints(zeroedAt, dt)) :] = 0.0
+            out[min(length, truncPoints(zeroedAt, dt)) :] = 0.0
         self._plannedCache = (key, out)
         return out
 
@@ -107,15 +101,21 @@ class PatchSeqIC(AnalysisFunction):
         )
         return dataclasses.replace(data, command=cmd)
 
-    def baselineQC(self) -> qc.BaselineQC:
-        """Return a BaselineQC for this sweep with the Baseline* parameters (defaults from qc)."""
-        return super().baselineQC(
-            targetVThreshold=self.param('BaselineTargetVThreshold', qc.TARGETV_THRESHOLD)
-        )
+    def pulseDuration(self, data: SweepData, kind: Literal['square', 'ramp']) -> float:
+        """Return the stimset pulse duration (ms) on the planned command (``qc.pulseDuration``).
 
-    def sweepValues(self, data: SweepData) -> dict:
-        """Return the notebook values of the sweep being post-processed (added by the runner)."""
-        return self.notebook.sweep(data.sweep).values
+        Cached per sweep and ``commandZeroedAt``: after a ZeroCommand a ramp ends where it was
+        zeroed.
+        """
+        key = (data.sweep, self.sweepIndex, self.dascale, kind, data.commandZeroedAt)
+        cached = self._pulseCache
+        if cached is None or cached[0] != key:
+            planned = self.withPlannedCommand(data)
+            dur = qc.pulseDuration(
+                planned.command, data.sampleInterval, qc.totalOnsetDelay(data.epochs), kind
+            )
+            self._pulseCache = cached = (key, dur)
+        return cached[1]
 
     def lastPassingSet(self, analysisType: str, where=None) -> Optional[SetRecord]:
         """Return the newest set of *analysisType* with a true ``SET_QC`` that matches *where*."""
@@ -124,18 +124,3 @@ class PatchSeqIC(AnalysisFunction):
             where=lambda s: bool(lastSetValue(s, self.notebook, Keys.SET_QC))
             and (where is None or where(s)),
         )
-
-
-def rampEdges(command: np.ndarray, dt: float, onset: float) -> tuple[float, float]:
-    """Return the first and last crossing of 0 (ms) in *command* after *onset*.
-
-    The span ``last - first - dt`` is ``qc.pulseDuration(..., 'ramp')``. Raises ValueError when no
-    crossing exists.
-    """
-    p0 = qc.igorRound(onset / dt)
-    seg = np.asarray(command[p0:], dtype=float)
-    fwd = qc.findLevels(seg, 0.0)
-    bwd = qc.findLevels(seg[::-1], 0.0)
-    if len(fwd) == 0 or len(bwd) == 0:
-        raise ValueError("could not find the pulse edges")
-    return float((p0 + fwd[0]) * dt), float((p0 + len(seg) - 1 - bwd[0]) * dt)
