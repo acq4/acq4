@@ -638,8 +638,8 @@ def detailMismatches(rec, cmp, notebook):
     for s in cmp.sweeps:
         if s.miesStoppedByUser:
             continue
-        v = notebook.sweep(s.sweep).values
-        sw = s.sweep
+        v = notebook.sweep(s.run.planned.sweep).values
+        sw = s.run.planned.sweep
         m = lambda name, scale=1.0: _mies(rec, sw, func, name, scale)  # noqa: E731
         b = lambda x: None if x is None else float(bool(x))  # noqa: E731
         if func == 'PSQ_SquarePulse':
@@ -750,13 +750,13 @@ def zeroCommandMismatches(rec, result, notebook):
         if cmp.miesName != 'PSQ_Ramp':
             continue
         for s in cmp.sweeps:
-            text = _mies(rec, s.sweep, 'PSQ_Ramp', 'spike positions')
+            text = _mies(rec, s.run.planned.sweep, 'PSQ_Ramp', 'spike positions')
             if s.run.zeroCommandAt is None or not text or s.miesStoppedByUser:
                 continue
             last = [float(x) for x in text.split(';') if x][-1]
             if not last <= s.run.zeroCommandAt <= last + CHUNK:
                 out.append(
-                    f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): sweep {s.sweep}: zero command at "
+                    f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): sweep {s.run.planned.sweep}: zero command at "
                     f"{s.run.zeroCommandAt:g} ms, last spike {last:g} ms"
                 )
     return out
@@ -817,10 +817,10 @@ def userStoppedAfterBaselineFailure(rec, result):
     out = set()
     for cmp in result.sets:
         for s in cmp.sweeps:
-            bl = _mies(rec, s.sweep, cmp.miesName, 'BL QC')
+            bl = _mies(rec, s.run.planned.sweep, cmp.miesName, 'BL QC')
             if s.miesStoppedByUser and s.run.earlyStop is not None and bl == 0:
                 out.add(
-                    f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): sweep {s.sweep}: "
+                    f"{cmp.mset.stimset} (SCI {cmp.mset.sci}): sweep {s.run.planned.sweep}: "
                     f"early stop at {s.run.earlyStopAt:.1f} ms, MIES no"
                 )
     return out

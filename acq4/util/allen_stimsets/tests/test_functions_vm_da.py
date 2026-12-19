@@ -115,7 +115,9 @@ def _expected(cell, rec, cmp, sc, msg) -> bool:
     if 'MIES no' in msg and sc.miesStoppedByUser:
         # replay ignores MIES early stops on sweeps after which the DAQ button was pressed
         return True
-    if msg.startswith('action continue, MIES ended') and _externallyStopped(rec, sc.sweep):
+    if msg.startswith('action continue, MIES ended') and _externallyStopped(
+        rec, sc.run.planned.sweep
+    ):
         return True  # e.g. stop reason 0x80: operator selected another stimset
     if cmp.miesName == TrueRestingMembranePotential.miesName:
         if msg.startswith('DAScale'):
@@ -143,7 +145,7 @@ def test_replayDecisions(replayed):
         for s in c.sweeps:
             for m in s.mismatches():
                 if not _expected(cell, rec, c, s, m):
-                    unexpected.append(f"{c.mset.stimset} sweep {s.sweep}: {m}")
+                    unexpected.append(f"{c.mset.stimset} sweep {s.run.planned.sweep}: {m}")
         if (
             c.run.abort is None
             and c.miesSetPassed is not None
@@ -191,7 +193,7 @@ def test_daValues(replayed):
             return rec.setting(sw, key or userKey(DAScale.miesName, name), hs, None)
 
         for s in c.sweeps:
-            v, sw = nb.sweep(s.sweep).values, s.sweep
+            v, sw = nb.sweep(s.run.planned.sweep).values, s.run.planned.sweep
             checks = []
             if mode == 'Sub' and v[Keys.SWEEP_QC]:
                 checks += [
@@ -263,16 +265,16 @@ def test_vmValues(replayed):
         for s in c.sweeps:
             if s.miesStoppedByUser:
                 continue
-            v = nb.sweep(s.sweep).values
+            v = nb.sweep(s.run.planned.sweep).values
 
             def lbn(name):
-                return rec.setting(s.sweep, userKey(c.miesName, name), hs, None)
+                return rec.setting(s.run.planned.sweep, userKey(c.miesName, name), hs, None)
 
             assert v[Keys.FULL_AVERAGE] == pytest.approx(_num(lbn('Full Average')) * 1e3, abs=1e-3)
             assert v[vm.SPIKE_QC] == bool(lbn('spike QC'))
             assert v[Keys.BASELINE_QC] == bool(lbn('BL QC'))
-            mies = {ep.name: ep for ep in rec.epochs(s.sweep, hs)}
-            dt = rec.sweep(s.sweep, hs).sampleInterval
+            mies = {ep.name: ep for ep in rec.epochs(s.run.planned.sweep, hs)}
+            dt = rec.sweep(s.run.planned.sweep, hs).sampleInterval
             # MIES starts at the unrounded onset delay and clips U_BLS1 to the last sample
             for ep in s.run.planned.config.userEpochs:
                 assert abs(ep.start - mies[ep.name].start) <= dt + 1e-9

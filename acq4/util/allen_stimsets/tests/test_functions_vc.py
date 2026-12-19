@@ -86,19 +86,21 @@ def _asyncFailedSweeps(rec, res):
     for c in res.sets:
         for s in c.sweeps:
             v = rec.setting(
-                s.sweep, userKey(c.miesName, 'async QC'), c.mset.headstage, UNKNOWN_MODE
+                s.run.planned.sweep, userKey(c.miesName, 'async QC'), c.mset.headstage, UNKNOWN_MODE
             )
             if v is not None and not v:
-                out.add(s.sweep)
+                out.add(s.run.planned.sweep)
     return out
 
 
 def _expectedMismatches(res, asyncSweeps):
     out = set()
     for c in res.sets:
-        failed = [s for s in c.sweeps if s.sweep in asyncSweeps]
+        failed = [s for s in c.sweeps if s.run.planned.sweep in asyncSweeps]
         for s in failed:
-            out.add(f"{c.mset.stimset} (SCI {c.mset.sci}): sweep {s.sweep}: sweep QC 1 != MIES 0")
+            out.add(
+                f"{c.mset.stimset} (SCI {c.mset.sci}): sweep {s.run.planned.sweep}: sweep QC 1 != MIES 0"
+            )
         if failed and len(c.sweeps) == 1:
             out.add(f"{c.mset.stimset} (SCI {c.mset.sci}): set QC 1 != MIES 0")
     return out
@@ -125,11 +127,14 @@ def test_replayMatchesMies(cell):
         diffs = []
         for c in res.sets:
             for s in c.sweeps:
-                values = res.notebook.sweep(s.sweep).values
+                values = res.notebook.sweep(s.run.planned.sweep).values
                 assert values[Keys.ASYNC_QC] == ASYNC_QC_SKIPPED
                 for ours, mies, factor in COMPARED_VALUES[c.miesName]:
                     m = rec.setting(
-                        s.sweep, userKey(c.miesName, mies), c.mset.headstage, UNKNOWN_MODE
+                        s.run.planned.sweep,
+                        userKey(c.miesName, mies),
+                        c.mset.headstage,
+                        UNKNOWN_MODE,
                     )
                     o = values.get(ours)
                     o = None if o is None else float(o) * factor
@@ -137,7 +142,7 @@ def test_replayMatchesMies(cell):
                         continue
                     compared += 1
                     if not _same(o, m):
-                        diffs.append(f"sweep {s.sweep} {mies}: ours {o}, MIES {m}")
+                        diffs.append(f"sweep {s.run.planned.sweep} {mies}: ours {o}, MIES {m}")
         assert not diffs
         assert compared > 0
 
