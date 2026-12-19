@@ -12,6 +12,8 @@ ctx.pipette is a PatchPipette; the underlying manipulator is ctx.pipette.pipette
 """
 from __future__ import annotations
 
+import contextlib
+
 import numpy as np
 import pyqtgraph as pg
 
@@ -280,6 +282,45 @@ def find_surface(ctx):
 _SONICATION_TIMEOUT = 120.0
 
 
+@contextlib.contextmanager
+def held_pressure(pip, pressure: float | None, what: str):
+    """Hold `pressure` (Pa) from the regulator of `pip`'s pressure device for the
+    block, then restore the source and setpoint that were in force before.
+
+    No-op for None. Raises OrchestrationError, before changing anything, when a
+    pressure is asked for and `pip` has no pressureDevice; `what` names the
+    action in that message.
+
+    The previous source and value are read before the write, so the restore
+    returns the pipette to whatever its current FSM state left it holding rather
+    than to a hard-coded resting pressure. A restore that fails is logged and
+    ignored rather than raised: it runs on the way out of a failure or a stop,
+    and must not replace the original exception (an error, Stopped, or a flow
+    signal such as AdvanceToNextCell) with its own.
+    """
+    if pressure is None:
+        yield
+        return
+    dev = getattr(pip, "pressureDevice", None)
+    if dev is None:
+        raise OrchestrationError(
+            f"{what}: pressure was requested but no pressureDevice "
+            f"is configured on {pip.name()}"
+        )
+    restore = (dev.getSource(), dev.getPressure())
+    try:
+        # inside the try: a set that fails partway (e.g. the valve switch after the
+        # regulator setpoint) is restored too
+        dev.setPressure(source="regulator", pressure=pressure)
+        yield
+    finally:
+        with log_and_ignore_exception(
+            Exception, f"{what}: error restoring pressure"
+        ):
+            source, previous = restore
+            dev.setPressure(source=source, pressure=previous)
+
+
 def sonicate(
     ctx, protocol: str = "", pressure: float | None = None, settle: float = 0.0
 ) -> None:
@@ -336,38 +377,14 @@ def sonicate(
             raise OrchestrationError(
                 f"{action_entry.name}: unknown sonication protocol {protocol!r} ({names})"
             )
-        pressureDev = getattr(pip, "pressureDevice", None)
-        if pressure is not None and pressureDev is None:
-            raise OrchestrationError(
-                f"{action_entry.name}: pressure was requested but no pressureDevice "
-                f"is configured on {pip.name()}"
-            )
-        restore = None
-        try:
-            if pressure is not None:
-                # Read before the write, so the restore returns the pipette to
-                # whatever its current FSM state left it holding rather than to
-                # a hard-coded resting pressure.
-                restore = (pressureDev.getSource(), pressureDev.getPressure())
-                action_entry.set_status(
-                    f"applying {pg.siFormat(pressure, suffix='Pa')}"
-                )
-                pressureDev.setPressure(source="regulator", pressure=pressure)
+        if pressure is not None:
+            action_entry.set_status(f"applying {pg.siFormat(pressure, suffix='Pa')}")
+        with held_pressure(pip, pressure, action_entry.name):
             action_entry.set_status(f"sonicating: {protocol!r}")
             sonicator.doProtocol(protocol).wait(timeout=_SONICATION_TIMEOUT)
             if settle > 0:
                 action_entry.set_status(f"expelling for {pg.siFormat(settle, suffix='s')}")
                 sleep(settle)
-        finally:
-            if restore is not None:
-                # Ignored rather than raised: this runs on the way out of a
-                # failure or a stop, and a restore that itself fails must not
-                # replace the original exception with its own.
-                with log_and_ignore_exception(
-                    Exception, "Error restoring pressure after sonication"
-                ):
-                    source, previous = restore
-                    pressureDev.setPressure(source=source, pressure=previous)
 
 
 def _trackerStack(cell):

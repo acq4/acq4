@@ -1,3 +1,4 @@
+import math
 import os
 from typing import Literal
 
@@ -11,6 +12,16 @@ from pyqtgraph.WidgetGroup import WidgetGroup
 
 ivModes = {'I=0': 'IC', 'VC': 'VC', 'IC': 'IC'}
 modeNames = ['VC', 'I=0', 'IC']
+
+
+def _chanUnits(mode, chan):
+    """Return the units of channel *chan* ('command', 'secondary' or 'primary') in clamp *mode*."""
+    iv = ivModes[mode.upper()]
+    if chan == 'primary':
+        return 'A' if iv == 'VC' else 'V'
+    if chan in ('command', 'secondary'):
+        return 'V' if iv == 'VC' else 'A'
+    raise ValueError(f"MockClamp has no channel {chan!r}")
 
 
 class MockClamp(PatchClamp):
@@ -46,6 +57,9 @@ class MockClamp(PatchClamp):
         }
 
         self.mode: Literal['VC', 'IC', 'I=0'] = 'I=0'
+        # MultiClamp-style parameters of any name, stored per VC/IC mode; the simulator ignores
+        # them. Holding is enabled, as ACQ4 holding always applies to the simulator.
+        self.params = {'VC': {'HoldingEnable': True}, 'IC': {'HoldingEnable': True}}
 
         # create a daq device under the hood
         self.daqDev = DAQGeneric(dm, self.daqConfig, f'{name}Daq')
@@ -144,7 +158,12 @@ class MockClamp(PatchClamp):
         }
 
     def getParam(self, name):
-        return {'HoldingEnable': True}.get(name)
+        """Return parameter *name* of the current mode as last set; None if never set."""
+        return self.params[ivModes[self.getMode()]].get(name)
+
+    def setParam(self, name, value):
+        """Store parameter *name* (any name) for the current mode; the simulator ignores it."""
+        self.params[ivModes[self.getMode()]][name] = value
 
     def getLastState(self, mode=None):
         mode = mode or self.getMode()
@@ -178,17 +197,7 @@ class MockClamp(PatchClamp):
         return self.mode
 
     def getChanUnits(self, chan):
-        global ivModes
-        iv = ivModes[self.getMode()]
-        if iv == 'VC':
-            units = ['V', 'A']
-        else:
-            units = ['A', 'V']
-
-        if chan in ['command', 'secondary']:
-            return units[0]
-        elif chan == 'primary':
-            return units[1]
+        return _chanUnits(self.getMode(), chan)
 
     def readChannel(self, ch):
         pass
@@ -204,6 +213,12 @@ class MockClamp(PatchClamp):
     def getDAQName(self, channel):
         """Return the DAQ name used by this device. (assumes there is only one DAQ for now)"""
         return self.daqConfig[channel]['device']
+
+    def commandRange(self, mode):
+        """Return math.inf (PatchClamp.commandRange): the simulator takes the command as computed,
+        with no DA converter range or resolution.
+        """
+        return math.inf
 
     def autoPipetteOffset(self):
         """Automatically set the pipette offset.
@@ -222,6 +237,8 @@ class MockClamp(PatchClamp):
 
 
 class MockClampTask(DAQGenericTask):
+    supportsEarlyStop = True  # getResult() only adds metadata; see DAQGenericTask
+
     def __init__(self, dev, cmd, parentTask):
         ## make a few changes for compatibility with multiclamp        
         if 'daqProtocol' not in cmd:
@@ -238,7 +255,11 @@ class MockClampTask(DAQGenericTask):
                 daqP['command']['stimulus'] = cmd['stimulus']
         daqP['command']['lowLevelConf'] = {'mockFunc': self.write}
 
-        cmd['daqProtocol']['primary'] = {'record': True, 'lowLevelConf': {'mockFunc': self.read}}
+        cmd['daqProtocol']['primary'] = {
+            'record': True,
+            'units': _chanUnits(cmd.get('mode', dev.getMode()), 'primary'),
+            'lowLevelConf': {'mockFunc': self.read},
+        }
         DAQGenericTask.__init__(self, dev.daqDev, cmd['daqProtocol'], parentTask)
 
         self.cmd = cmd
@@ -255,7 +276,7 @@ class MockClampTask(DAQGenericTask):
         mode = self.clampDev.getMode()
         self.ampState = {
             'mode': mode,
-            'primaryUnits': 'A' if mode == 'VC' else 'V',
+            'primaryUnits': _chanUnits(mode, 'primary'),
             # copying multiclamp format here, but should eventually pick something more universal 
             'ClampParams': ({} if mode == 'VC' else {
                                 'BridgeBalResist': 0,

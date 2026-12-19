@@ -306,7 +306,7 @@ def assertMockClampResult(result, clampTask, cmd):
     )
     last = {
         'DAQ': daq,
-        'Protocol': {'command': {'holding': -0.05}, 'primary': {'record': True}},
+        'Protocol': {'command': {'holding': -0.05}, 'primary': {'record': True, 'units': 'A'}},
         'startTime': startTime,
         'ClampState': {'mode': 'VC', 'primaryUnits': 'A', 'ClampParams': {}},
     }

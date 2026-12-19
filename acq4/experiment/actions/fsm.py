@@ -13,7 +13,7 @@ from acq4.util import Qt
 from acq4.util.multipatch_log_writer import MultiPatchLogWriter
 from acq4.util.task import Empty, Queue, Stopped, check_stop, run_in_gui_thread
 
-from ..exceptions import AdvanceToNextCell, raise_if_abnormal
+from ..exceptions import AdvanceToNextCell, OrchestrationError, raise_if_abnormal
 from ..tube_ids import tube_position
 
 
@@ -465,6 +465,23 @@ def _drive_fsm(
                     ctx.log(f"could not record this cell's outcome: {exc}")
 
 
+# Terminals of patch(). "cell attached" is not a resting state on these rigs: it
+# exits via spontaneous break-in (routed to "whole cell" by
+# spontaneousBreakInState) or spontaneous detachment (routed to "fouled"), so it is
+# an internal hop the poll continues through rather than a patch outcome.
+# autoBreakInDelay is an optional wall-clock fallback that ships disabled (None) on
+# both active rig profiles.
+_PATCH_TERMINALS = frozenset({"whole cell", "bath", "broken", "fouled"})
+
+# Terminals of seal(): its goal, the outcomes patch() also ends in, and "whole
+# cell" after a spontaneous break-in during sealing (seal -> break in -> whole cell).
+_SEAL_TERMINALS = _PATCH_TERMINALS | {"cell attached"}
+
+# Terminals of break_in(): patch()'s outcomes but "bath", which a drive that starts
+# at "break in" does not reach.
+_BREAK_IN_TERMINALS = _PATCH_TERMINALS - {"bath"}
+
+
 def patch(ctx, record_events: bool = True, record_full_test_pulses: bool = True, **entry_config) -> str:
     """Drive approach through detection, sealing, and break-in to a resting
     terminal state.
@@ -480,20 +497,75 @@ def patch(ctx, record_events: bool = True, record_full_test_pulses: bool = True,
         ctx,
         "Patch",
         "approach",
-        # "cell attached" is not a resting state on these rigs: it exits via
-        # spontaneous break-in (routed to "whole cell" by
-        # spontaneousBreakInState) or spontaneous detachment (routed to
-        # "fouled"), so it is an internal hop the poll continues through
-        # rather than a patch outcome. autoBreakInDelay is an optional
-        # wall-clock fallback that ships disabled (None) on both active rig
-        # profiles.
-        {"whole cell", "bath", "broken", "fouled"},
+        _PATCH_TERMINALS,
         entry_config,
         record_events=record_events,
         record_full_test_pulses=record_full_test_pulses,
         outcome_info=_patchOutcome,
         # The tip is already parked at the target in tissue; a pause requested
         # during the approach is honored at the next action instead.
+        pausable=False,
+    )
+
+
+def seal(
+    ctx, record_events: bool = True, record_full_test_pulses: bool = True, **entry_config
+) -> str:
+    """Drive approach through detection and sealing, stopping at cell attached.
+
+    Returns the terminal state: "cell attached", or "whole cell" (spontaneous
+    break-in while sealing), "bath", "broken" or "fouled".
+
+    The "cell attached" state is held (CellAttachedState's `hold` parameter): no
+    test-pulse monitoring, no automatic or spontaneous break-in, no detachment,
+    until break_in() or another state change. Every "cell attached" state this
+    pipette builds during the drive is built held, through the state manager's
+    stateConfigOverrides(), so the hold reaches no other pipette sharing the
+    patch profile; the held state keeps it after seal() returns.
+
+    Options and recording are as for patch(); `entry_config` goes to "approach".
+    """
+    overrides = ctx.pipette.stateManager().stateConfigOverrides
+    with overrides({"cell attached": {"hold": True}}):
+        return _drive_fsm(
+            ctx,
+            "Seal",
+            "approach",
+            _SEAL_TERMINALS,
+            entry_config,
+            record_events=record_events,
+            record_full_test_pulses=record_full_test_pulses,
+            pausable=False,
+        )
+
+
+def break_in(
+    ctx, record_events: bool = True, record_full_test_pulses: bool = True, **entry_config
+) -> str:
+    """Break in from the cell-attached state seal() left held, to whole cell.
+
+    Enters "break in" directly, ending the hold, and returns its terminal state:
+    "whole cell", "broken" or "fouled". A cell that broke in or detached during the
+    hold is resolved by the break-in state's own test-pulse checks.
+
+    Raises OrchestrationError, without changing state, if the pipette is not in
+    "cell attached". Options and recording are as for patch(); `entry_config` goes
+    to "break in".
+    """
+    job = ctx.pipette.getState()
+    current = None if job is None else job.stateName
+    if current != "cell attached":
+        with ctx.log_action("Break In", pausable=False) as action_entry:
+            action_entry.set_status(f"not breaking in: pipette is {current!r}")
+            raise OrchestrationError(f"Break In: pipette is {current!r}, not 'cell attached'")
+    return _drive_fsm(
+        ctx,
+        "Break In",
+        "break in",
+        _BREAK_IN_TERMINALS,
+        entry_config,
+        record_events=record_events,
+        record_full_test_pulses=record_full_test_pulses,
         pausable=False,
     )
 

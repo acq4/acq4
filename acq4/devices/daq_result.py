@@ -98,11 +98,13 @@ class ResultAccumulator:
         self._readOnly.flags.writeable = False
         self._timeValues = np.linspace(0, float(n - 1) / float(layouts[0].rate), n)
 
-    def _axes(self):
-        """Return new Channel and Time axes for a result wrapping the buffer."""
+    def _axes(self, n=None):
+        """Return new Channel and Time axes for a result wrapping the buffer, or its first *n*
+        samples.
+        """
         return [
             axis(name='Channel', cols=[(col.name, col.units) for col in self._cols]),
-            axis(name='Time', units='s', values=self._timeValues),
+            axis(name='Time', units='s', values=self._timeValues[:n]),
         ]
 
     def _fill(self):
@@ -144,7 +146,9 @@ class ResultAccumulator:
         """Return the completed result; call once the DAQ tasks are stopped.
 
         daqTask.getData() settles each column to its full length; the buffer is then filled with
-        only the values not yet in it.
+        only the values not yet in it. If a DAQ task was stopped early (Manager.Task.stopEarly),
+        its getData() returns only the samples acquired, and the result is every column's first n
+        samples, n the shortest column's length: a view of the buffer, whose values do not change.
 
         Parameters
         ----------
@@ -157,8 +161,8 @@ class ResultAccumulator:
         Returns
         -------
         MetaArray or None
-            A new writable MetaArray over the buffer at each call, or None if there are no
-            columns. Its ``settlement`` attribute is a complete Settlement.
+            A new writable MetaArray over the buffer (or its first n samples) at each call, or None
+            if there are no columns. Its ``settlement`` attribute is a complete Settlement.
 
         Raises
         ------
@@ -168,18 +172,19 @@ class ResultAccumulator:
         if not self._cols:
             return None
         infos = {}
+        n = self._buffer.shape[1]
         for col in self._cols:
             res = col.daqTask.getData(col.channel)
             res['info']['validSamples'] = int(len(res['data']))
             infos[col.name] = res['info']
+            n = min(n, len(res['data']))
         self._fill()
-        n = self._buffer.shape[1]
         for col, filled in zip(self._cols, self._filled):
-            if filled != n:
+            if filled < n:
                 raise RuntimeError(
                     f"DAQ column {col.name!r} is settled to {filled} of {n} samples after getData()"
                 )
-        result = MetaArray(self._buffer, info=self._axes() + [buildInfo(infos)])
+        result = MetaArray(self._buffer[:, :n], info=self._axes(n) + [buildInfo(infos)])
         result.settlement = Settlement(
             dict.fromkeys([col.name for col in self._cols], n), complete=True
         )

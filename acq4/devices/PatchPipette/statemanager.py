@@ -95,6 +95,9 @@ class PatchPipetteStateManager(Qt.QObject):
         self.dev.sigActiveChanged.connect(self.activeChanged)
         self.currentJob = None
         self._profile = None
+        # {state name: {parameter: value}} applied to every state built while a
+        # stateConfigOverrides() block runs; None outside one
+        self._stateConfigOverrides = None
         # The job whose abort callback is currently registered with the Panic Lock,
         # or None. This manager is a *transient* participant ("Panic Lock Spec.md"
         # §10.1): it holds a registration only while a state job is running. Keeping
@@ -279,6 +282,42 @@ class PatchPipetteStateManager(Qt.QObject):
         """
         return self.currentJob
 
+    @contextlib.contextmanager
+    def stateConfigOverrides(self, overrides: dict[str, dict[str, object]]):
+        """Apply *overrides* to every state this manager builds while the block runs.
+
+        *overrides* is ``{state name: {parameter: value}}``. Each named state built in the block,
+        however it is requested (a caller, a finishing state's next state, a fallback), gets these
+        values over its profile configuration and over any configuration passed with the request.
+        Unlike pinning them in the patch profile, they reach only this pipette, not others sharing
+        the profile. A state built in the block keeps them in its config after the block ends.
+
+        Parameters
+        ----------
+        overrides : dict
+            ``{state name: {parameter: value}}``; parameters must be ones the state declares.
+
+        Raises
+        ------
+        ValueError
+            On entry, for an unknown state or parameter.
+        RuntimeError
+            On entry, if a stateConfigOverrides() block is already running on this manager.
+        """
+        for state, params in overrides.items():
+            if state not in self.stateHandlers:
+                raise ValueError(f"Unknown patch pipette state {state!r}")
+            unknown = set(params) - set(self.getStateClass(state).defaultConfig())
+            if unknown:
+                raise ValueError(f"Unknown parameter(s) {sorted(unknown)} for state {state!r}")
+        if self._stateConfigOverrides is not None:
+            raise RuntimeError(f"{self.dev.name()}: state config overrides are already in effect")
+        self._stateConfigOverrides = {state: dict(params) for state, params in overrides.items()}
+        try:
+            yield
+        finally:
+            self._stateConfigOverrides = None
+
     def stateChanged(self, oldState, newState):
         """Called when state has changed (possibly by user)
         """
@@ -336,6 +375,9 @@ class PatchPipetteStateManager(Qt.QObject):
             config = self.getStateConfig(state, self._profile)
             if configOverride is not None:
                 config.update(configOverride)
+            drive = self._stateConfigOverrides  # read once: a block may end on another thread
+            if drive is not None and state in drive:
+                config.update(drive[state])
 
             self.logger.debug(f"Configuring next state {state} with config: {config}")
             with stateJobContext():

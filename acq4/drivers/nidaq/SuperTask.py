@@ -38,6 +38,8 @@ class SuperTask:
         self.result = None
         self.numPts = None
         self._inputs = {}  # input task key -> _RawInput, allocated by start()
+        # {'numPtsAcquired': n, 'stopTime': t} once stopEarly() cut this run short, else None
+        self.earlyStop = None
 
     def absChanName(self, chan):
         parts = chan.lstrip("/").split("/")
@@ -349,6 +351,7 @@ class SuperTask:
         self.writeTaskData()  # Only writes if needed.
 
         self.result = None
+        self.earlyStop = None
         self._allocateRaw()
         # TODO: Reserve all hardware needed before starting tasks
 
@@ -375,7 +378,52 @@ class SuperTask:
             # Set up callback to record time when trigger starts
             pass
 
+    def stopEarly(self, multiple=1):
+        """End a running record now, keeping the samples acquired so far; call stop() next.
+
+        Output tasks are stopped first, so the stimulus ends as soon as possible. The samples kept
+        are those every output task had generated before it was stopped and every input task has
+        read once they were stopped (readAvailable(); nothing waits for more), rounded down to a
+        multiple of *multiple*. Afterwards isDone() is True, and getResult() returns every channel,
+        outputs included, cut to that many samples. Call between start() and stop(), not
+        overlapping readAvailable().
+
+        Returns
+        -------
+        dict or None
+            earlyStop, ``{'numPtsAcquired': n, 'stopTime': t}`` (t in ptime seconds), if the record
+            was cut short; None if it had already finished, which stop() then reads whole.
+        """
+        if self.isDone():
+            return None
+        counts = []
+        for key in self._tasksOutputsFirst():
+            task = self.tasks[key]
+            if not task.isOutputTask():
+                break
+            counts.append(int(task.GetWriteTotalSampPerChanGenerated()))
+            task.stop()
+        stopTime = ptime.time()
+        if self._inputs:
+            counts.append(self.readAvailable())
+        n = min(counts)
+        if n >= self.numPts:
+            return None
+        self.earlyStop = {'numPtsAcquired': n - n % int(multiple), 'stopTime': stopTime}
+        return self.earlyStop
+
+    def _tasksOutputsFirst(self):
+        """Return the task keys, output tasks first (stopping them first ends the stimulus first)."""
+        return sorted(self.tasks, key=lambda k: not self.tasks[k].isOutputTask())
+
+    def _recordLength(self):
+        """Return the number of samples in the record: numPts, or the samples kept by stopEarly()."""
+        return self.numPts if self.earlyStop is None else self.earlyStop['numPtsAcquired']
+
     def isDone(self):
+        """Return True once every NI task has finished, or once stopEarly() cut the record short."""
+        if self.earlyStop is not None:
+            return True
         for t in self.tasks:
             if not self.tasks[t].isDone():
                 # print "Task", t, "not done yet.."
@@ -384,6 +432,8 @@ class SuperTask:
 
     def read(self):
         """Read every input sample not yet read, waiting for the end of the record, and return all of them.
+
+        After stopEarly(), the record ends at earlyStop['numPtsAcquired'] samples, all read already.
 
         Returns
         -------
@@ -395,15 +445,16 @@ class SuperTask:
         DAQReadTimeout
             If the record's last samples are not acquired within _READ_TIMEOUT.
         """
+        n = self._recordLength()
         for key in self._inputs:
-            self._readTo(key, self.numPts, _READ_TIMEOUT)
-        return {key: (raw.buffer.T, self.numPts) for key, raw in self._inputs.items()}
+            self._readTo(key, n, _READ_TIMEOUT)
+        return {key: (raw.buffer[:n].T, n) for key, raw in self._inputs.items()}
 
     def stop(self, wait=False, abort=False):
         """Stop the tasks and unreserve the hardware, even if reading fails.
 
         With *wait*, first wait for the tasks to finish. Unless *abort*, finished tasks' data are
-        read first (getResult()).
+        read first (getResult()). Output tasks are stopped first.
         """
         # print "ST stopping, wait=",wait, " abort:", abort
         # need to be very careful about stopping and unreserving all hardware, even if there is a failure at some point.
@@ -419,7 +470,7 @@ class SuperTask:
                 self.getResult()
 
         finally:
-            for t in self.tasks:
+            for t in self._tasksOutputsFirst():
                 try:
                     # print "  ST Stopping task", t
                     self.tasks[t].stop()
@@ -434,7 +485,8 @@ class SuperTask:
 
         Without *channel*: {taskKey: {'type', 'data', 'start', 'taskInfo', 'channelInfo'}}; with
         *channel*: that channel's {'data', 'info'}. If reading fails, nothing is kept, so every
-        call reads again.
+        call reads again. After stopEarly(), every channel's data is cut to the samples kept, and
+        its info has 'stoppedEarly', 'numPtsRequested', 'numPtsAcquired' and 'stopTime'.
         """
         # print "getresult"
         if self.result is None:
@@ -444,7 +496,7 @@ class SuperTask:
                 # print "  ", k
                 if self.tasks[k].isOutputTask():
                     # print "    output task"
-                    d = self.getTaskData(k)
+                    d = self.getTaskData(k)[:, : self._recordLength()]
                     # print "output data set to:"
                     # print d
                 else:
@@ -474,6 +526,13 @@ class SuperTask:
                     ]
                 ),
             }
+            if self.earlyStop is not None:
+                n = self._recordLength()
+                ret["info"]["numPts"] = n
+                ret["info"]["stoppedEarly"] = True
+                ret["info"]["numPtsRequested"] = self.numPts
+                ret["info"]["numPtsAcquired"] = n
+                ret["info"]["stopTime"] = self.earlyStop["stopTime"]
             if "clipped" in res:
                 ret["info"]["clipped"] = res["clipped"]
 

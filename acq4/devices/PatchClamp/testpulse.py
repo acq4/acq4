@@ -1,6 +1,6 @@
 import queue
 import time
-from threading import Thread
+from threading import Condition, Thread
 from typing import Literal
 
 import numpy as np
@@ -43,6 +43,12 @@ class TestPulseThread(QtThread):
         super().__init__(name=f"TestPulseThread({dev.name()})")
         self._clampDev = dev
         self._stop = False
+        # pause()/resume() nesting count, and whether runOnce() is running a pulse (between its
+        # abort check after reserving the devices and the end of its device use); both guarded by
+        # _pauseCond, which is notified when either changes and on stop()
+        self._pauseCond = Condition()
+        self._pauseCount = 0
+        self._pulseRunning = False
         self._params = {
             'postProcessing': dev.testPulsePostProcessing,
             'clampMode': None,
@@ -113,8 +119,33 @@ class TestPulseThread(QtThread):
             self._processingThread.start()
         super().start(**kwargs)
 
+    def pause(self):
+        """Hold the thread idle until a matching resume(); calls nest.
+
+        Blocks until a pulse already running has finished with the devices (including its auto
+        bias update), so no pulse uses them once this returns. A pulse still waiting for its
+        device reservation does not run: it gives the devices up unused (see runOnce()).
+        """
+        with self._pauseCond:
+            self._pauseCount += 1
+            while self._pulseRunning:
+                self._pauseCond.wait()
+
+    def resume(self):
+        """Undo one pause(); raises RuntimeError if not paused."""
+        with self._pauseCond:
+            if self._pauseCount == 0:
+                raise RuntimeError("Test pulse thread is not paused")
+            self._pauseCount -= 1
+            self._pauseCond.notify_all()
+
+    def isPaused(self):
+        return self._pauseCount > 0
+
     def stop(self, block=False):
-        self._stop = True
+        with self._pauseCond:
+            self._stop = True
+            self._pauseCond.notify_all()
         if self._processingThread.is_alive():
             self._testPulsesToProcess.put(None)
             self._processingThread.join()
@@ -125,6 +156,9 @@ class TestPulseThread(QtThread):
     def run(self):
         while True:
             try:
+                with self._pauseCond:
+                    while self._pauseCount > 0 and not self._stop:
+                        self._pauseCond.wait()
                 self.checkStop()
                 start = ptime.time()
                 self.runOnce(checkStop=True)
@@ -168,31 +202,43 @@ class TestPulseThread(QtThread):
         else:
             task = self._lastTask
 
-        # if clamp mode changed while we were fiddling around, then abort.
-        task.reserveDevices(reserver="TestPulse")
         try:
-            if self._clampDev.getMode() != currentMode:
+            task.reserveDevices(reserver="TestPulse")
+            try:
+                # Abort if the clamp mode changed, or a pause() began, while we waited for the
+                # reservation (a pause() caller may hold it). The pause check and setting
+                # _pulseRunning are atomic with pause(): either pause() sees this pulse running and
+                # waits for it, or this pulse sees the pause and gives the devices up unused.
+                if self._clampDev.getMode() != currentMode:
+                    return
+                with self._pauseCond:
+                    if self._pauseCount > 0:
+                        return
+                    self._pulseRunning = True
+
+                task.execute()
+
+                while not task.isDone():
+                    if checkStop:
+                        self.checkStop()
+                    time.sleep(0.01)
+
+                tp = None
+                if params['autoBiasEnabled']:
+                    # update bias before unlocking
+                    tp = self._makeTpResult(task)
+                    self.updateAutoBias(tp)
+            finally:
                 task.releaseDevices()
-                return
 
-            task.execute()
-
-            while not task.isDone():
-                if checkStop:
-                    self.checkStop()
-                time.sleep(0.01)
-
-            tp = None
-            if params['autoBiasEnabled']:
-                # update bias before unlocking
+            if tp is None:
+                # no auto bias, release before doing analysis
                 tp = self._makeTpResult(task)
-                self.updateAutoBias(tp)
         finally:
-            task.releaseDevices()
-
-        if tp is None:
-            # no auto bias, release before doing analysis
-            tp = self._makeTpResult(task)
+            with self._pauseCond:
+                if self._pulseRunning:
+                    self._pulseRunning = False
+                    self._pauseCond.notify_all()
 
         self._testPulsesToProcess.put(tp)
 

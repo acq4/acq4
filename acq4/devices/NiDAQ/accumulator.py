@@ -127,7 +127,8 @@ class DaqChannelAccumulator:
         downsampling; without downsampling, the run's raw buffer itself, bound by update() or
         settleAndFill().
     nSettled : int
-        Settled output samples; never decreases within a run.
+        Settled output samples; never decreases within a run, except when settleAndFill() cuts
+        an early-stopped run short.
     """
 
     def __init__(self, channel, chanType, cmd):
@@ -196,6 +197,10 @@ class DaqChannelAccumulator:
         buffer). Output channels were settled before the run. res['data'] becomes output and
         res['info'] gets the output's numPts and downsampling. Safe to call more than once.
 
+        If res['info'] has 'stoppedEarly', res['data'] holds only the samples acquired; output is
+        cut to the samples computable from them, and nSettled lowered to match. The values kept
+        are unchanged.
+
         Parameters
         ----------
         res : dict
@@ -206,13 +211,21 @@ class DaqChannelAccumulator:
         dict
             *res*, updated.
         """
-        if self.isInput:
-            self.update(res['data'], self._numInput)
         info = res['info']
+        if info.get('stoppedEarly', False):
+            nIn = len(res['data'])
+            nOut = _outputCount(nIn, self._method, self._ds)
+        else:
+            nIn, nOut = self._numInput, self.numOutput
+        if self.isInput:
+            self.update(res['data'], nIn)
+        if nOut < len(self.output):
+            self.output = self.output[:nOut]
+            self.nSettled = nOut
         if self._method is not None:
             info['downsampling'] = self._ds
             info['downsampleMethod'] = self._method
             info['rate'] = self.outputRate
-        info['numPts'] = self.numOutput
+        info['numPts'] = nOut
         res['data'] = self.output
         return res

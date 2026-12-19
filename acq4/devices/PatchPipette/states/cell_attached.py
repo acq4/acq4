@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import numpy as np
 from gentletask import check_stop
+from pyqtgraph import disconnect
 
 from acq4.util import ptime
+from acq4.util.task import sleep
 from ._base import PatchPipetteState, exponential_decay_avg
 
 
@@ -14,6 +16,7 @@ class CellAttachedState(PatchPipetteState):
 
     - automatically transition to 'break in' after a delay
     - monitor for spontaneous break-in or loss of attached cell
+    - or, with `hold`, do neither until another state is set
 
     Parameters
     ----------
@@ -44,6 +47,10 @@ class CellAttachedState(PatchPipetteState):
     spontaneousDetachmentState : str
         Name of state to transition to when the pipette completely loses its seal. Default is 'fouled', but
         consider using 'seal' or 'cell detect' for a retry.
+    hold : bool
+        If True, ignore test pulses and never leave this state on its own (no automatic or
+        spontaneous break-in, no detachment) until another state is set. Read once, when the state
+        starts. actions.fsm.seal() sets it for the cell attached state it ends in. Default False.
     """
 
     stateName = 'cell attached'
@@ -62,9 +69,20 @@ class CellAttachedState(PatchPipetteState):
         'resistanceThreshold': {'type': 'float', 'default': 500e6, 'suffix': 'Ω'},
         'spontaneousBreakInState': {'type': 'str', 'default': 'break in'},
         'spontaneousDetachmentState': {'type': 'str', 'default': 'fouled'},
+        'hold': {'type': 'bool', 'default': False},
     }
 
+    def _hold(self):
+        """Wait until stopped, ignoring test pulses. Raises Stopped."""
+        if self.dev.clampDevice is not None:
+            disconnect(self.dev.clampDevice.sigTestPulseFinished, self.testPulseFinished)
+        self.getTestPulses(timeout=None)
+        self.setState('holding: test-pulse monitoring and automatic transitions suspended')
+        sleep(float('inf'))
+
     def run(self):
+        if self.config['hold']:
+            return self._hold()
         self.monitorTestPulse()
         patchrec = self.dev.patchRecord()
         config = self.config

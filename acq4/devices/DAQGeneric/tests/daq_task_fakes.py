@@ -101,6 +101,46 @@ def runTask(dm, command, handler=None):
     return task, result
 
 
+def runTaskStoppedEarly(dm, command, recorder, minCalls=3):
+    """Execute *command* through a real Manager.Task, and call stopEarly() from this thread once
+    *recorder* has *minCalls* calls.
+
+    Returns (task, stopEarly()'s return value, result dict).
+    """
+    task = ManagerTask(dm, command)
+    task.addPartialResultHandler(recorder)
+    task.execute(block=False)
+    waitUntil(lambda: len(recorder.calls) >= minCalls)
+    truncated = task.stopEarly()
+    assert task.isDone()
+    return task, truncated, task.getResult()
+
+
+def checkTruncatedPartials(recorder, final, nPlanned, outputs=()):
+    """Check *recorder*'s partials of an early-stopped run against the truncated *final* result.
+
+    Partials were views of the planned *nPlanned*-sample buffer that *final* is the start of; their
+    settled values equal the final ones wherever both exist; *outputs* were settled whole from the
+    first.
+    """
+    assert recorder.calls
+    data = final.asarray()
+    names = [c['name'] for c in final._info[0]['cols']]
+    m = data.shape[1]
+    assert m < nPlanned
+    for call in recorder.calls:
+        assert call['nTime'] == nPlanned
+        assert np.shares_memory(call['obj'].asarray(), data)
+        for i, name in enumerate(names):
+            s = call['settled'][name]
+            if name in outputs:
+                assert s == nPlanned
+            k = min(s, m)
+            assert np.array_equal(call['prefix'][name][:k], data[i, :k]), name
+    assert final.settlement.isComplete()
+    assert final.settlement.counts == dict.fromkeys(names, m)
+
+
 def runDeviceCommand(dm, devName, devCmd, rate=10e3, nPts=1000):
     """Run *devCmd* for device *devName* alongside the DAQ through a real Manager.Task; return
     (task, result dict).

@@ -67,8 +67,7 @@ def makeTask(cmd, typ, data, nChans=4):
     dev = types.SimpleNamespace(
         n=types.SimpleNamespace(createSuperTask=lambda: st),
         config={},
-        _defaultAIRange=[-10, 10],
-        _defaultAORange=[-10, 10],
+        analogRange=lambda chanType: (-10.0, 10.0),
     )
     parent = _FakeParent()
     task = NiDAQTask(dev, cmd, parent)

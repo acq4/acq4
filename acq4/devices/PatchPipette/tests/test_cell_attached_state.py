@@ -1,4 +1,4 @@
-"""Integration tests for the cell attached state's spontaneous break-in detection.
+"""Integration tests for the cell attached state's spontaneous break-in detection and its hold.
 
 A cell in cell-attached configuration can rupture on its own; the state watches membrane
 capacitance to notice. Test pulses report NaN capacitance whenever there is no transient to fit,
@@ -6,13 +6,18 @@ so these cover the NaN handling as much as the detection itself.
 """
 from __future__ import annotations
 
+import logging
 import time
 from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from acq4.devices.PatchPipette.states.cell_attached import CellAttachedState
+from acq4.panic import GlobalHalt
+from acq4.util import Qt
 
 
 class _FakeSignal:
@@ -154,3 +159,139 @@ def test_intact_seal_reports_no_spontaneous_break_in(dev):
 def test_break_in_monitor_tau_is_configurable(dev):
     """The averaging constant is exposed rather than hard-coded."""
     assert 'breakInMonitorTau' in CellAttachedState.defaultConfig()
+
+
+# -- hold -----------------------------------------------------------------------
+
+
+def _runInTask(state):
+    from acq4.util.task import ThreadTask
+
+    return ThreadTask(state.run, name="cell attached test", detach=True)
+
+
+def _stopAndExpectStopped(task):
+    from acq4.util.task import Stopped
+
+    task.stop("test done")
+    with pytest.raises(Stopped):
+        task.wait(timeout=2)
+
+
+def test_held_state_ignores_a_rupture(dev):
+    """A held state never reacts to test pulses: it stays until stopped."""
+    state = _cellAttached(dev, [RUPTURED], hold=True)
+    task = _runInTask(state)
+    time.sleep(0.5)
+    assert not task.is_done
+    _stopAndExpectStopped(task)
+    assert 'spontaneousBreakin' not in dev.patchRecord()
+
+
+def test_held_state_ignores_auto_break_in_delay(dev):
+    state = _cellAttached(dev, [SEALED], hold=True, autoBreakInDelay=0.0)
+    task = _runInTask(state)
+    time.sleep(0.3)
+    assert not task.is_done
+    _stopAndExpectStopped(task)
+
+
+def test_hold_is_a_declared_parameter_off_by_default():
+    assert CellAttachedState.defaultConfig()['hold'] is False
+
+
+def test_unheld_state_still_detects_rupture(dev):
+    state = _cellAttached(dev, [RUPTURED])
+    assert state.run() == {"state": "break in"}
+
+
+class _ManagedDev(Qt.QObject):
+    """Enough PatchPipette for the real PatchPipetteStateManager to run a state job."""
+
+    sigStateChanged = Qt.Signal(object, object, object)
+    sigActiveChanged = Qt.Signal(object, object)
+    sigTargetChanged = Qt.Signal(object, object)
+
+    def __init__(self):
+        super().__init__()
+        self.active = True
+        self.clampDevice = None
+        self.pressureDevice = None
+        self.cell = None
+        self.config = {}
+        self.dm = SimpleNamespace(globalHalt=GlobalHalt())
+        self.logger = logging.getLogger(__name__)
+
+    def name(self):
+        return "PatchPipette1"
+
+    def patchRecord(self):
+        return {}
+
+    def emitNewEvent(self, *args):
+        pass
+
+    def _setState(self, state, oldState):
+        self.sigStateChanged.emit(self, state, oldState)
+
+
+@pytest.fixture
+def manager(qapp):
+    from acq4.devices.PatchPipette.statemanager import PatchPipetteStateManager
+
+    with patch("acq4.Manager.Manager.single", SimpleNamespace(config={})):
+        manager = PatchPipetteStateManager(_ManagedDev())
+    yield manager
+    manager.quit()
+
+
+def test_state_config_override_holds_states_built_in_the_block(manager):
+    """As actions.fsm.seal() uses it: the override wins over requested config, and a held state
+    rebuilt from its own config (e.g. on reactivation) after the block still holds.
+
+    With no clamp, an unheld cell attached state fails as soon as it monitors test pulses.
+    """
+    with manager.stateConfigOverrides({"cell attached": {"hold": True}}):
+        job = manager.configureState("cell attached", configOverride={"hold": False})
+    time.sleep(0.3)
+    assert manager.getState() is job and not job.is_done
+    assert job.config["hold"] is True
+    rebuilt = manager.configureState("cell attached", configOverride=job.config)
+    assert job.is_done
+    time.sleep(0.3)
+    assert manager.getState() is rebuilt and not rebuilt.is_done
+    manager.configureState("out")
+    assert rebuilt.is_done and manager.getState().stateName == "out"
+
+
+def test_state_config_override_ends_with_its_block(manager):
+    with manager.stateConfigOverrides({"cell attached": {"hold": True}}):
+        pass
+    assert manager._stateConfigOverrides is None
+    with pytest.raises(RuntimeError, match="boom"):
+        with manager.stateConfigOverrides({"cell attached": {"hold": True}}):
+            raise RuntimeError("boom")
+    assert manager._stateConfigOverrides is None
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"cell attached": {"hodl": True}}, r"Unknown parameter\(s\) \['hodl'\]"),
+        ({"cel attached": {"hold": True}}, "Unknown patch pipette state"),
+    ],
+)
+def test_state_config_override_rejects_unknown_names_before_the_block(manager, overrides, match):
+    ran = []
+    with pytest.raises(ValueError, match=match):
+        with manager.stateConfigOverrides(overrides):
+            ran.append(True)
+    assert ran == [] and manager._stateConfigOverrides is None
+
+
+def test_state_config_overrides_do_not_nest(manager):
+    with manager.stateConfigOverrides({"cell attached": {"hold": True}}):
+        with pytest.raises(RuntimeError, match="already in effect"):
+            with manager.stateConfigOverrides({"cell attached": {"hold": False}}):
+                pass
+        assert manager._stateConfigOverrides == {"cell attached": {"hold": True}}

@@ -1076,6 +1076,12 @@ class PartialResultEmitter:
             return
         thread.join()
 
+    def isEmitterThread(self):
+        """Return True if called on the emitter thread, i.e. from a partial-result handler or a
+        device's partialResult().
+        """
+        return threading.current_thread() is self._thread
+
 
 class Task:
     id = 0
@@ -1094,6 +1100,8 @@ class Task:
         self.stopped = False
         self.abortRequested = False
         self._done = False
+        # entries stopEarly() adds to result['protocol']; set (not None) once stopEarly() has begun
+        self._earlyStopInfo = None
 
         self._executed = False  # a Task runs once; execute() raises if called again
 
@@ -1349,7 +1357,7 @@ class Task:
         # For testing tasks that fail to complete
         if getattr(self, 'test_endless', False):
             return False
-        if not self.abortRequested:
+        if not self.abortRequested and self._earlyStopInfo is None:
             if self.startTime is None or ptime.time() - self.startTime < self.cfg['duration']:
                 return False
         self._done = self._tasksDone()
@@ -1453,6 +1461,91 @@ class Task:
         self.stop()
         return self.result
 
+    def stopEarly(self):
+        """Stop the running task now and keep the data acquired so far.
+
+        Every device result is cut to the samples acquired before the stop: all channels, outputs
+        included, have the same length per DAQ device. The result is stored as usual if storeData,
+        outputs return to holding as on a normal stop, and getResult() returns it. Values that
+        partial-result handlers saw as settled are unchanged in it.
+
+        result['protocol'] gets 'stoppedEarly' (bool), and if True also 'stopTime' and
+        'numPtsAcquired' ({DAQ device name: samples acquired}). 'stopTime' (ptime seconds) is when
+        the stimulus ended: the earliest 'stopTime' reported by a device that truncated its data
+        (for a DAQ, just after its outputs stopped, before the last samples were read); runTime()
+        ends there too. A task that has already finished is stopped normally, with 'stoppedEarly'
+        False; one already stopped stays as it is.
+
+        Every device task must have supportsEarlyStop True. Partial results end first, as in
+        stop(); then each started device's DeviceTask.stopEarly() is called before any device's
+        stop(); tasks that own acquisition timing (NiDAQ) override it. May be called from any
+        thread except the partial-result emitter's (a handler), and must not be called with
+        taskLock held (see stop()).
+
+        Returns
+        -------
+        bool
+            True if the data were truncated.
+
+        Raises
+        ------
+        RuntimeError
+            If called from a partial-result handler, if the task has not been started, or if a
+            device task does not support early stop (checked before anything is stopped); as
+            isDone(), if the task timed out.
+        """
+        if self._partialEmitter.isEmitterThread():
+            raise RuntimeError("Task.stopEarly() cannot be called from a partial-result handler")
+        unsupported = [name for name, task in self.tasks.items() if not task.supportsEarlyStop]
+        if unsupported:
+            raise RuntimeError(
+                f"Task.stopEarly(): device(s) {unsupported} cannot truncate their results; "
+                "use abort() to discard the run"
+            )
+        if self.startTime is None:
+            raise RuntimeError("Task.stopEarly(): the task has not been started")
+        self._partialEmitter.stop()
+        # outside taskLock: a timed-out task's isDone() aborts it, and stop() must not hold taskLock
+        if self.isDone():
+            with self.taskLock:
+                if self.stopped:
+                    return self._stoppedEarly()
+                self._earlyStopInfo = {'stoppedEarly': False}
+            self.stop()
+            return False
+
+        with self.taskLock:
+            if self.stopped:  # stopped by another thread since isDone()
+                return self._stoppedEarly()
+            # from here on _updateDone() no longer waits for the requested duration
+            self._earlyStopInfo = {'stoppedEarly': False}
+            acquired = {}
+            stopTimes = []
+            try:
+                for devName in self.startedDevs:
+                    info = self.tasks[devName].stopEarly()
+                    if info is not None:
+                        acquired[devName] = info['numPtsAcquired']
+                        stopTimes.append(info['stopTime'])
+            except BaseException:
+                self.stop(abort=True)  # the emitter is stopped, so this may hold taskLock
+                raise
+            if acquired:
+                self.stopTime = min(stopTimes)
+                self._earlyStopInfo = {
+                    'stoppedEarly': True,
+                    'stopTime': self.stopTime,
+                    'numPtsAcquired': acquired,
+                }
+            else:
+                self.stopTime = ptime.time()
+        self.stop()
+        return bool(acquired)
+
+    def _stoppedEarly(self):
+        """Return whether an earlier stopEarly() truncated this task's data."""
+        return self._earlyStopInfo is not None and self._earlyStopInfo['stoppedEarly']
+
     def addPartialResultHandler(self, fn):
         """Register a handler to receive partial results while this task runs.
 
@@ -1464,7 +1557,8 @@ class Task:
         device's partial result changed, so at most that often, one at a time, on a non-GUI
         thread. Handlers must return quickly and must not wait on other threads: stopping or
         aborting the task, including a Panic abort, waits for a handler call in progress. A
-        handler may call isDone(), stop() and abort() of this task, but no other method. An
+        handler may call isDone(), stop() and abort() of this task, but no other method (stopEarly()
+        raises RuntimeError there). An
         exception from a handler, or from a device's partialResult(), is logged and ends partial
         results for the rest of the run; the final result is unaffected.
 
@@ -1489,7 +1583,10 @@ class Task:
 
     def _protocolResult(self):
         """Return a new dict for the 'protocol' entry of a result, final or partial."""
-        return {'startTime': self.startTime}
+        protocol = {'startTime': self.startTime}
+        if self._earlyStopInfo is not None:
+            protocol.update(self._earlyStopInfo)
+        return protocol
 
     def reserveDevices(self, reserver: str = None):
         if reserver is None:

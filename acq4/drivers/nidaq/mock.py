@@ -155,22 +155,23 @@ class MockNIDAQ:
         # return val.value
 
     def startClock(self, clock, duration):
-        self.clocks[clock] = (time.time(), duration)
+        self.clocks[clock] = (time.time(), duration, None)  # (start, duration, halt time or None)
 
     def stopClock(self, clock):
+        """Halt *clock* now, as DAQmxStopTask does; no-op if it is unknown or already finished."""
         if clock not in self.clocks:
             return
         now = time.time()
-        start, dur = self.clocks[clock]
-        diff = (start + dur) - now
-        if diff > 0:
-            time.sleep(diff)
+        start, dur, halted = self.clocks[clock]
+        if halted is None and now < start + dur:
+            self.clocks[clock] = (start, dur, now)
 
     def checkClock(self, clock):
-        now = time.time()
-        start, dur = self.clocks[clock]
-        diff = (start + dur) - now
-        return diff <= 0
+        """Return True if *clock* has finished or been halted; False if running or not started."""
+        if clock not in self.clocks:
+            return False
+        start, dur, halted = self.clocks[clock]
+        return halted is not None or time.time() >= start + dur
 
 
 class Task:
@@ -240,6 +241,10 @@ class Task:
         """Mock DAQmxGetReadTotalSampPerChanAcquired: the number of samples per channel readable now."""
         return self._readableAt(time.time())
 
+    def GetWriteTotalSampPerChanGenerated(self):
+        """Mock DAQmxGetWriteTotalSampPerChanGenerated: the samples per channel generated so far."""
+        return self._samplesBy(time.time())
+
     def readInto(self, out, offset, timeout):
         """Fill *out* (samples, nChans) with samples [offset, offset + len(out)) of this run's record.
 
@@ -267,10 +272,17 @@ class Task:
 
     def _readableAt(self, t):
         """Return the number of samples per channel readable at time *t*: those acquired by t - READ_LATENCY."""
+        return self._samplesBy(t - READ_LATENCY)
+
+    def _samplesBy(self, t):
+        """Return the number of samples per channel the clock produced by time *t* (none after it was halted)."""
         clock = self.nd.clocks.get(self._clockName())
         if clock is None:
             return 0
-        return int(min(self.nPts, max(0.0, (t - clock[0] - READ_LATENCY) * self.rate)))
+        start, dur, halted = clock
+        if halted is not None:
+            t = min(t, halted)
+        return int(min(self.nPts, max(0.0, (t - start) * self.rate)))
 
     def _waitUntilReadable(self, nSamples, timeout):
         """Sleep until the first *nSamples* are readable; return the clock's start time.
@@ -295,10 +307,9 @@ class Task:
             self.nd.startClock(self.nativeClock, dur)
 
     def stop(self):
-        if self.clock is None:
+        # halts only the clock start() started; another task's clock keeps running
+        if self.clock is None or self.clock == self.nativeClock:
             self.nd.stopClock(self.nativeClock)
-        else:
-            self.nd.stopClock(self.clock)
 
     def isDone(self):
         if self.clock is None:
