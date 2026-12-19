@@ -465,6 +465,23 @@ def _drive_fsm(
                     ctx.log(f"could not record this cell's outcome: {exc}")
 
 
+# Terminals of patch(). "cell attached" is not a resting state on these rigs: it
+# exits via spontaneous break-in (routed to "whole cell" by
+# spontaneousBreakInState) or spontaneous detachment (routed to "fouled"), so it is
+# an internal hop the poll continues through rather than a patch outcome.
+# autoBreakInDelay is an optional wall-clock fallback that ships disabled (None) on
+# both active rig profiles.
+_PATCH_TERMINALS = frozenset({"whole cell", "bath", "broken", "fouled"})
+
+# Terminals of seal(): its goal, the outcomes patch() also ends in, and "whole
+# cell" after a spontaneous break-in during sealing (seal -> break in -> whole cell).
+_SEAL_TERMINALS = _PATCH_TERMINALS | {"cell attached"}
+
+# Terminals of break_in(): patch()'s outcomes but "bath", which a drive that starts
+# at "break in" does not reach.
+_BREAK_IN_TERMINALS = _PATCH_TERMINALS - {"bath"}
+
+
 def patch(ctx, record_events: bool = True, record_full_test_pulses: bool = True, **entry_config) -> str:
     """Drive approach through detection, sealing, and break-in to a resting
     terminal state.
@@ -480,14 +497,7 @@ def patch(ctx, record_events: bool = True, record_full_test_pulses: bool = True,
         ctx,
         "Patch",
         "approach",
-        # "cell attached" is not a resting state on these rigs: it exits via
-        # spontaneous break-in (routed to "whole cell" by
-        # spontaneousBreakInState) or spontaneous detachment (routed to
-        # "fouled"), so it is an internal hop the poll continues through
-        # rather than a patch outcome. autoBreakInDelay is an optional
-        # wall-clock fallback that ships disabled (None) on both active rig
-        # profiles.
-        {"whole cell", "bath", "broken", "fouled"},
+        _PATCH_TERMINALS,
         entry_config,
         record_events=record_events,
         record_full_test_pulses=record_full_test_pulses,
@@ -496,11 +506,6 @@ def patch(ctx, record_events: bool = True, record_full_test_pulses: bool = True,
         # during the approach is honored at the next action instead.
         pausable=False,
     )
-
-
-# Terminals of seal(): its goal, the outcomes patch() also ends in, and "whole
-# cell" after a spontaneous break-in during sealing (seal -> break in -> whole cell).
-_SEAL_TERMINALS = {"cell attached", "whole cell", "bath", "broken", "fouled"}
 
 
 def seal(
@@ -557,7 +562,7 @@ def break_in(
         ctx,
         "Break In",
         "break in",
-        {"whole cell", "broken", "fouled"},
+        _BREAK_IN_TERMINALS,
         entry_config,
         record_events=record_events,
         record_full_test_pulses=record_full_test_pulses,
