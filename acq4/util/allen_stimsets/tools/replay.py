@@ -31,7 +31,6 @@ class SweepComparison:
     """One replayed sweep: the driver's record of it (*run*) next to what MIES recorded."""
 
     run: SweepRun
-    sweep: int
     miesSetSweepIndex: int  # MIES's stimset sweep index
     miesDascale: float
     miesStoppedEarly: bool
@@ -129,7 +128,7 @@ class SetComparison:
         ):
             out.append(f"set QC {int(run.result.passed)} != MIES {int(self.miesSetPassed)}")
         for s in self.sweeps:
-            out.extend(f"sweep {s.sweep}: {m}" for m in s.mismatches())
+            out.extend(f"sweep {s.run.planned.sweep}: {m}" for m in s.mismatches())
         return out
 
 
@@ -259,7 +258,6 @@ def replaySet(
         ms = recording.sweep(sweep.planned.sweep, hs)
         comp = SweepComparison(
             run=sweep,
-            sweep=ms.sweep,
             miesSetSweepIndex=ms.setSweepIndex,
             miesDascale=ms.dascale,
             miesStoppedEarly=ms.stoppedEarly,
@@ -481,7 +479,7 @@ def formatReport(sets: Sequence[SetComparison], skipped: Sequence[tuple[MiesSet,
             miesNext = 'cont' if s.miesContinued else ('user' if s.miesStoppedByUser else 'end')
             decision = s.run.decision
             row = (
-                f"  {s.sweep:>5} {s.miesSetSweepIndex:>3} {_fmt(s.dascale):>9} / {_fmt(s.miesDascale):<8} "
+                f"  {s.run.planned.sweep:>5} {s.miesSetSweepIndex:>3} {_fmt(s.dascale):>9} / {_fmt(s.miesDascale):<8} "
                 f"{ourStop:>9} / {miesStop:<9} {_fmt(decision.sweepPassed)}/{_fmt(s.miesSweepPassed)}   "
                 f"{decision.action:>14} {miesNext:>5}"
             )

@@ -107,7 +107,7 @@ def classify(cell, rec, res) -> dict[str, str | None]:
             match = re.match(r'sweep (\d+): (.*)', m)
             sc, msg = None, m
             if match:
-                sc = next((s for s in c.sweeps if s.sweep == int(match.group(1))), None)
+                sc = next((s for s in c.sweeps if s.run.planned.sweep == int(match.group(1))), None)
                 msg = match.group(2)
             reason = None
             if m.startswith('aborted'):

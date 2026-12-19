@@ -235,7 +235,7 @@ def test_replayRecordingFillsNotebookInOrder(rec):
     assert skipped['X0NRMP_DA_0'] == 'PSQ_TrueRestingMembranePotential not ported'
     assert skipped['EXTPEXPEND180424_DA_0'] == 'no analysis function'
     # sweep 95: MIES DAQ was stopped by the user, so its early stop is not a mismatch
-    user = [s for c in res.sets for s in c.sweeps if s.sweep == 95][0]
+    user = [s for c in res.sets for s in c.sweeps if s.run.planned.sweep == 95][0]
     assert user.miesStoppedByUser and not any('early stop' in m for m in user.mismatches())
 
 
@@ -318,7 +318,6 @@ def test_earlyStopOnTheChunkMiesStoppedAtIsTaken():
     assert run.planned.data is recorded  # the comparison keeps no copy of the trace
     comp = SweepComparison(
         run=run,
-        sweep=0,
         miesSetSweepIndex=0,
         miesDascale=1.0,
         miesStoppedEarly=True,
