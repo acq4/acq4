@@ -50,7 +50,12 @@ class SequenceParamSet(GroupParameter):
                 ch = self.addChild(SeqParameter())
                 ch.setName(k)
                 ch.setState(state[k])
-        
+
+    def checkState(self, state):
+        """Raise the error that setState(*state*) would, without changing this set."""
+        for k in state:
+            SeqParameter(name=k).setState(state[k])
+
     def getState(self):
         state = collections.OrderedDict()
         for ch in self:
@@ -182,8 +187,6 @@ class SeqParameter(GroupParameter):
         
     def setState(self, state):
         for k, v in state.items():
-            if k == 'sequence' and v == 'range':
-                v = 'range (n)'  # legacy name
             self[k] = v
             self.param(k).setDefault(v)
         

@@ -642,21 +642,30 @@ class StimParamSet(GroupParameter):
         state = normalizeStimuliState(state)
         with self.treeChangeBlocker():
             self.clearChildren()
-            for item in state['items']:
-                stimState = item['stimulus']
-                ch = self.addChild(stimParamClass(stimState['type'])(name=item['name']))
-                ch.setStimulusState(stimState)
-                ch.setSequenceState(item.get('sequences', {}))
-                ch.setUiState(item.get('ui', {}))
+            self._addItems(state)
+
+    def checkState(self, state):
+        """Raise the error that setState(*state*) would, without changing this tree."""
+        # Loads into a scratch root with the same meta. Items built there aren't moved into this tree,
+        # because adding a parameter to a tree widget writes its value back clamped to the widget's limits.
+        scratch = StimParamSet()
+        scratch.meta = self.meta
+        scratch._addItems(normalizeStimuliState(state))
+
+    def _addItems(self, state):
+        for item in state['items']:
+            stimState = item['stimulus']
+            ch = self.addChild(stimParamClass(stimState['type'])(name=item['name']))
+            ch.setStimulusState(stimState)
+            ch.setSequenceState(item['sequences'])
+            ch.setUiState(item['ui'])
 
     def getState(self):
         items = []
         for ch in self:
-            stimState = {'schema_version': stimuli.STIMULUS_SCHEMA_VERSION}
-            stimState.update(ch.stimulusState())
             items.append({
                 'name': ch.name(),
-                'stimulus': stimState,
+                'stimulus': ch.stimulusState(),
                 'sequences': ch.sequenceState(),
                 'ui': ch.uiState(),
             })
