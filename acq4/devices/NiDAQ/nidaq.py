@@ -71,6 +71,24 @@ class NiDAQ(Device):
     def createTask(self, cmd, parentTask):
         return Task(self, cmd, parentTask)
 
+    def analogRange(self, chanType):
+        """Return the (min, max) voltage range, in V, of this device's analog channels of *chanType*.
+
+        This is the configured defaultAIRange ('ai') or defaultAORange ('ao'). Every analog channel
+        uses it, except a channel that a task adds with its own vRange (Task.addChannel, e.g. from
+        a DAQGeneric channel command's 'lowLevelConf').
+
+        Raises
+        ------
+        ValueError
+            If *chanType* is not 'ai' or 'ao'.
+        """
+        if chanType == 'ai':
+            return tuple(self._defaultAIRange)
+        if chanType == 'ao':
+            return tuple(self._defaultAORange)
+        raise ValueError(f"{self.name()}: no analog range for channel type {chanType!r}")
+
     def setChannelValue(self, chan, value, block=False, delaySetIfBusy=False, ignoreLock=False):
         """Set a channel on this DAQ. 
         Arguments:
@@ -95,7 +113,7 @@ class NiDAQ(Device):
 
         try:
             if 'ao' in chan:
-                self.n.writeAnalogSample(chan, value, vRange=self._defaultAORange)
+                self.n.writeAnalogSample(chan, value, vRange=self.analogRange('ao'))
             else:
                 if value is True or value == 1:
                     value = 0xFFFFFFFF
@@ -105,7 +123,7 @@ class NiDAQ(Device):
         except:
             self.logger.error(
                 f"Error while setting channel {chan} to {value!r} "
-                f"(range {self._defaultAORange}, block={block}, ignoreLock={ignoreLock})"
+                f"(range {self.analogRange('ao')}, block={block}, ignoreLock={ignoreLock})"
             )
             raise
         finally:
@@ -141,7 +159,7 @@ class NiDAQ(Device):
             return False
         try:
             if 'ai' in chan:
-                val = self.n.readAnalogSample(chan, mode=mode, vRange=self._defaultAIRange)
+                val = self.n.readAnalogSample(chan, mode=mode, vRange=self.analogRange('ai'))
             else:
                 val = self.n.readDigitalSample(chan)
                 if val <= 0:
@@ -257,14 +275,10 @@ class Task(DeviceTask):
         Also creates the channel's accumulator for this run, which getData() and settledData() read.
         """
         ## set default channel mode before adding
-        if type == 'ai':
-            if mode is None:
-                mode = self.dev.config.get('defaultAIMode', None)
-            if 'vRange' not in kwargs:
-                kwargs['vRange'] = self.dev._defaultAIRange
-        elif type == 'ao':
-            if 'vRange' not in kwargs:
-                kwargs['vRange'] = self.dev._defaultAORange
+        if type == 'ai' and mode is None:
+            mode = self.dev.config.get('defaultAIMode', None)
+        if type in ('ai', 'ao') and 'vRange' not in kwargs:
+            kwargs['vRange'] = self.dev.analogRange(type)
 
         self.st.addChannel(channel, type, mode, **kwargs)
         chan = self.st.absChanName(channel)
