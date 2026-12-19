@@ -184,10 +184,7 @@ class ResultAccumulator:
                 raise RuntimeError(
                     f"DAQ column {col.name!r} is settled to {filled} of {n} samples after getData()"
                 )
-        if n == self._buffer.shape[1]:
-            result = MetaArray(self._buffer, info=self._axes() + [buildInfo(infos)])
-        else:
-            result = MetaArray(self._buffer[:, :n], info=self._axes(n) + [buildInfo(infos)])
+        result = MetaArray(self._buffer[:, :n], info=self._axes(n) + [buildInfo(infos)])
         result.settlement = Settlement(
             dict.fromkeys([col.name for col in self._cols], n), complete=True
         )

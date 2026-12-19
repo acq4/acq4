@@ -470,25 +470,19 @@ class MultiClamp(PatchClamp):
         if mode not in ['VC', 'IC', 'I=0']:
             raise ValueError(f'MultiClamp mode "{mode}" not recognized.')
 
-        # these parameters change with clamp mode; need to invalidate cache
-        for param in self.mode_dependent_params:
-            self._paramCache.pop(param, None)
-
-        with self.dm.reserveDevices([self, self.config['commandChannel']['device']], reserver=f"{self.name()}.setMode"):
+        with self._modeSwitchReservation('setMode'):
             mcMode = self.mc.getMode()
             if mcMode == mode:  ## Mode is already correct
                 return
 
             # If switching ic <-> vc, switch to i=0 first
             if (mcMode=='IC' and mode=='VC') or (mcMode=='VC' and mode=='IC'):
-                self._switchingToMode = 'I=0'
-                self.mc.setMode('I=0')
+                self._switchMcMode('I=0')
                 mcMode = 'I=0'
             if mcMode=='I=0':
                 # Set holding level before leaving I=0 mode
                 self.setHolding(mode)
-            self._switchingToMode = mode
-            self.mc.setMode(mode)
+            self._switchMcMode(mode)
 
             # MC requires 200-400 ms to mode switch; don't allow anyone else to access during that time.
             time.sleep(0.5)
@@ -499,14 +493,34 @@ class MultiClamp(PatchClamp):
         Meant for use during a running IC task: the DAQ command keeps playing and the amplifier
         ignores it. Raises ValueError unless the current mode is IC.
         """
-        self._paramCache.clear()
-        with self.dm.reserveDevices([self], reserver=f"{self.name()}.switchToZeroCurrent"):
+        with self._modeSwitchReservation('switchToZeroCurrent'):
             mode = self.mc.getMode()
             if mode != 'IC':
                 raise ValueError(f"{self.name()}: switchToZeroCurrent requires IC mode, not {mode}")
-            self._switchingToMode = 'I=0'
-            self.mc.setMode('I=0')
+            self._switchMcMode('I=0')
             return ptime.time()
+
+    def _modeSwitchReservation(self, caller):
+        """Return the device reservation a mode switch holds: this clamp and its command DAQ."""
+        return self.dm.reserveDevices(
+            [self, self.config['commandChannel']['device']], reserver=f"{self.name()}.{caller}"
+        )
+
+    def _switchMcMode(self, mode):
+        """Switch the MCC to *mode*, invalidating the cached mode-dependent parameters; hold
+        _modeSwitchReservation() while calling.
+        """
+        for param in self.mode_dependent_params:
+            self._paramCache.pop(param, None)
+        self._switchingToMode = mode
+        self.mc.setMode(mode)
+
+    def commandRange(self, mode):
+        """Return the largest command magnitude in *mode* (PatchClamp.commandRange), in V (VC) or A
+        (IC): the command channel's DAQ output range times the external command sensitivity.
+        """
+        daq = self.dm.getDevice(self.getDAQName('command'))
+        return max(abs(v) for v in daq.analogRange('ao')) * self.extCmdScale(mode)
 
     def getDAQName(self, channel):
         """Return the DAQ name used by this device. (assumes there is only one DAQ for now)"""

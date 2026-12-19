@@ -206,6 +206,18 @@ class PatchClamp(Device):
         """
         raise NotImplementedError()
 
+    def commandRange(self, mode: Literal['VC', 'IC']) -> float:
+        """Return the largest command magnitude the amplifier can be given in *mode*, in SI units.
+
+        This is the full-scale output of the DA channel that drives the command input, as a command
+        (V in VC, A in IC); its DA converter's resolution is relative to it. math.inf means the
+        command has no such limit.
+
+        Not implemented in the base class: a clamp whose command limit is unknown must not pass for
+        one without a limit.
+        """
+        raise NotImplementedError()
+
     def _initTestPulse(self, params):
         self.resetTestPulseHistory()
         self._testPulseThread = TestPulseThread(self, params)
@@ -250,10 +262,11 @@ class PatchClamp(Device):
 
     @contextmanager
     def testPulsePaused(self):
-        """Keep the test pulse idle between pulses for the duration of the block; nests.
+        """Keep the test pulse idle for the duration of the block; nests.
 
-        A pulse already running finishes; reserve this device inside the block to wait for it.
-        The test pulse stays enabled, and resumes when the block exits.
+        Entering blocks until a pulse already running has finished with the devices, so no test
+        pulse uses them inside the block (TestPulseThread.pause()). The test pulse stays enabled,
+        and resumes when the block exits.
         """
         self._testPulseThread.pause()
         try:

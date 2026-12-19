@@ -105,9 +105,40 @@ def test_timing_tasks_stop_early_before_any_stop():
     result = task.getResult()
     assert result['protocol']['stoppedEarly'] is True
     assert result['protocol']['numPtsAcquired'] == {'DAQ': 123}
-    assert result['protocol']['stopTime'] == task.stopTime
+    assert result['protocol']['stopTime'] == task.stopTime == 0.0  # the device-reported time
     assert result['DAQ'] == 'DAQ' and result['Clamp'] == 'Clamp'
     assert dm.locked == 0
+
+
+def test_earliest_device_stop_time_is_published():
+    task, dm = makeTask(
+        {
+            'DAQ': (_TimingTask, {'earlyInfo': {'numPtsAcquired': 10, 'stopTime': 5.0}}),
+            'DAQ2': (_TimingTask, {'earlyInfo': {'numPtsAcquired': 12, 'stopTime': 3.0}}),
+            'Idle': (_TimingTask, {'earlyInfo': None}),
+        }
+    )
+    task.execute(block=False)
+    assert task.stopEarly() is True
+    protocol = task.getResult()['protocol']
+    assert protocol['numPtsAcquired'] == {'DAQ': 10, 'DAQ2': 12}
+    assert protocol['stopTime'] == task.stopTime == 3.0
+
+
+@pytest.mark.parametrize('done', [False, True], ids=['running', 'finished'])
+def test_stop_by_another_thread_after_is_done_leaves_the_task_stopped(done, monkeypatch):
+    """stop()/abort() landing between stopEarly()'s isDone() and its taskLock wins."""
+    task, dm = makeTask({'DAQ': (_TimingTask, {})})
+    task.execute(block=False)
+
+    def isDone():
+        task.abort()
+        return done
+
+    monkeypatch.setattr(task, 'isDone', isDone)
+    assert task.stopEarly() is False
+    assert not any(e[0] == 'stopEarly' for e in EVENTS)
+    assert task.result is None and dm.locked == 0
 
 
 def test_partial_results_end_before_devices_stop_early():

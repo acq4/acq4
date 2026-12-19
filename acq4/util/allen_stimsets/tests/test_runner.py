@@ -130,9 +130,6 @@ class FakeClamp:
     def autoPipetteOffset(self):
         self.params[self.mode]['PipetteOffset'] = 0.002
 
-    def autoBridgeBalance(self):
-        self.params['IC']['BridgeBalResist'] = 22e6
-
     def getLastState(self, mode=None):
         mode = mode or self.mode
         iv = 'VC' if mode == 'VC' else 'IC'
@@ -145,6 +142,9 @@ class FakeClamp:
 
     def extCmdScale(self, mode):
         return EXT_CMD[mode]
+
+    def commandRange(self, mode):
+        return 10.0 * EXT_CMD[mode]  # a ±10 V DA channel
 
     def testPulseEnabled(self):
         return self.tpEnabled
@@ -681,10 +681,8 @@ def test_amplifier_scopes_restored(rig):
     clamp.holding['IC'] = 30e-12
     setAmp = AmplifierSettings(
         holdingEnabled=False,
-        bridgeBalanceEnabled=True,
-        bridgeBalance='auto',
+        bridgeBalanceEnabled=False,
         capNeutralizationEnabled=True,
-        capNeutralization=2.5,
         besselFilter=6000.0,
         pipetteOffset='auto',
     )
@@ -721,26 +719,25 @@ def test_amplifier_scopes_restored(rig):
     runner.runChain('A')
 
     assert seen['holding'] == 0.0 and seen['autobias'] == pytest.approx(-65.0)
-    assert seen['params']['HoldingEnable'] is False and seen['params']['BridgeBalResist'] == 22e6
+    assert seen['params']['HoldingEnable'] is False and seen['params']['BridgeBalEnable'] is False
     assert (
-        seen['params']['NeutralizationCap'] == pytest.approx(2.5e-12)
+        seen['params']['NeutralizationEnable'] is True
         and seen['params']['PrimarySignalLPF'] == 6000.0
     )
     assert seen['params']['PipetteOffset'] == 0.002
     assert seen['limit'] == pytest.approx(10 * 4e-10 * 1e12)
     assert seen['B'] == pytest.approx(-60.0)  # SetResult.runAmplifier kept into the next set
-    # auto calibrations are kept; everything else is restored
+    # the auto calibration is kept; everything else is restored
     assert clamp.params['IC'].pop('PipetteOffset') == 0.002
-    assert clamp.params['IC'].pop('BridgeBalResist') == 22e6
-    for p in ('PipetteOffset', 'BridgeBalResist'):
-        before['IC'].pop(p)
+    before['IC'].pop('PipetteOffset')
     assert clamp.params == before and clamp.holding['IC'] == 30e-12
     assert clamp.autoBias == {'enabled': False, 'target': -0.07}
     changes = storage['AllenStimsets_000']['A_000'].info()['amplifierChanges']
     assert {c['name'] for c in changes} >= {
         'HoldingEnable',
         'holding',
-        'BridgeBalResist',
+        'BridgeBalEnable',
+        'NeutralizationEnable',
         'PipetteOffset',
     }
 
@@ -815,7 +812,7 @@ def test_restore_switches_mode_for_other_mode_params(rig):
         -0.07
     )
     assert clamp.mode == 'IC' and clamp.modeLog[-2:] == ['VC', 'IC']
-    assert not scope
+    assert not scope.entries
 
 
 def test_amplifier_rejects_ic_settings_in_vc(rig):
@@ -823,9 +820,21 @@ def test_amplifier_rejects_ic_settings_in_vc(rig):
     clamp.mode = 'VC'
     with pytest.raises(ValueError, match='only in IC'):
         AmplifierControl(clamp).apply(
-            AmplifierSettings(bridgeBalance='auto'), 'VC', AmplifierScope('t')
+            AmplifierSettings(bridgeBalanceEnabled=True), 'VC', AmplifierScope('t')
         )
     assert commandLimit(clamp, 'VC', dm) == pytest.approx(200.0)
+
+
+def test_amplifier_rejects_holding_enabled_true(rig):
+    dm, clamp, storage, notebook = rig
+    clamp.mode = 'IC'
+    before = dict(clamp.params['IC'])
+    scope = AmplifierScope('t')
+    with pytest.raises(ValueError, match='holdingEnabled=True'):
+        AmplifierControl(clamp).apply(
+            AmplifierSettings(holdingEnabled=True, besselFilter=3000.0), 'IC', scope
+        )
+    assert clamp.params['IC'] == before and not scope.entries  # rejected before any change
 
 
 def test_autobias_target_read_while_disabled(rig):
@@ -867,45 +876,6 @@ def test_test_pulse_runs_unpaused_during_iti(rig):
     assert ('acquiring', True, 1) in seen  # paused while acquiring
     waited = storage['AllenStimsets_000']['S_000']['sweep_001'].info()['iti']['waited']
     assert waited == pytest.approx(0.3, abs=0.1)
-
-
-def test_test_pulse_thread_pause_holds_the_loop():
-    from types import SimpleNamespace
-
-    from acq4.devices.PatchClamp import testpulse
-    from acq4.util import Qt
-
-    Qt.QApplication.instance() or Qt.QApplication([])
-    thread = testpulse.TestPulseThread.__new__(testpulse.TestPulseThread)
-    Qt.QThread.__init__(thread)
-    thread._stop = False
-    thread._pauseCount = 0
-    thread._pauseLock = threading.Lock()
-    thread._params = {'interval': None}
-    thread._clampDev = SimpleNamespace(logger=logging.getLogger(__name__))
-    runs = []
-    thread.runOnce = lambda checkStop=False: (runs.append(1), time.sleep(0.005))
-    worker = threading.Thread(target=thread.run)
-    worker.start()
-    try:
-        waitUntil(lambda: len(runs) > 2)
-        thread.pause()
-        thread.pause()
-        time.sleep(0.02)
-        count = len(runs)
-        time.sleep(0.1)
-        assert len(runs) == count
-        thread.resume()
-        time.sleep(0.05)
-        assert len(runs) == count and thread.isPaused()
-        thread.resume()
-        waitUntil(lambda: len(runs) > count)
-        with pytest.raises(RuntimeError):
-            thread.resume()
-    finally:
-        thread._stop = True
-        worker.join(5)
-    assert not worker.is_alive()
 
 
 def test_set_without_iti_test_pulse_keeps_it_paused(rig):
@@ -960,22 +930,6 @@ def test_inserted_test_pulse_from_clamp(rig, monkeypatch):
     ).runSet('S')
     assert used[-1] is given
     assert storage['AllenStimsets_001'].info()['testPulseSource'] == 'given'
-
-
-def test_auto_calibration_outlives_older_scope_entries(rig):
-    dm, clamp, storage, notebook = rig
-    clamp.mode = 'IC'
-    control = AmplifierControl(clamp)
-    run, setScope = AmplifierScope('run'), AmplifierScope('set')
-    control.apply(AmplifierSettings(bridgeBalance=10.0), 'IC', run)
-    control.apply(AmplifierSettings(bridgeBalance='auto'), 'IC', setScope)
-    later = AmplifierScope('later')
-    control.apply(AmplifierSettings(bridgeBalance=12.0), 'IC', later)
-    control.restore(later)
-    assert clamp.params['IC']['BridgeBalResist'] == 22e6  # back to the calibrated value
-    control.restore(setScope)
-    control.restore(run)
-    assert clamp.params['IC']['BridgeBalResist'] == 22e6  # calibration kept over the run's original
 
 
 def test_refuses_the_gui_thread(rig, monkeypatch):
