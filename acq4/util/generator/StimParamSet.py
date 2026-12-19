@@ -175,24 +175,6 @@ class SeqParameter(SimpleParameter):
                 self['sequence'] = 'off'
             self.param('sequence').setOpts(readonly=opts['readonly'], visible=False)
 
-    def setState(self, state):
-        self.setValue(state['value'])
-        self.setDefault(state['value'])
-        self.setSeqState({k: v for k, v in state.items() if k != 'value'})
-
-    def getState(self):
-        state = collections.OrderedDict()
-        for ch in self:
-            if not ch.opts['visible']:
-                continue
-            name = ch.name()
-            val = ch.value()
-            if val is False:
-                continue
-            state[name] = val
-        state['value'] = self.value()
-        return state
-
     def getSeqState(self):
         """Return the sequence spec ({'sequence': mode, ...}) without the value."""
         mode = self['sequence']

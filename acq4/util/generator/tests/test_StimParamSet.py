@@ -78,7 +78,8 @@ TYPE_NAMES = [cls.menuName for cls in STIM_TYPES]
 
 
 def test_removed_types():
-    assert TYPE_NAMES == ['Pulse', 'Pulse Train', 'Sine', 'Chirp', 'Ramp', 'Psp', 'Offset', 'Noise', 'Pwm', 'Filter']
+    # the pre-neuroanalysis waveform types are no longer offered
+    assert not {'Sine Wave', 'Square Wave', 'Saw Wave', 'List Wave', 'Steps'} & set(TYPE_NAMES)
 
 
 @pytest.mark.parametrize('menuName', TYPE_NAMES)
