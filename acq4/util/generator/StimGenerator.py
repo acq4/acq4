@@ -208,7 +208,8 @@ class StimGenerator(Qt.QWidget):
         self.setAdvancedMode(True)
         self.clearCache()
         self.pSpace = None
-        if self.test():
+        ## while stimParamsChanged drives (lockMode), funcChanged follows and does the test and update
+        if not self.lockMode and self.test():
             self.autoUpdate()
         self.sigParametersChanged.emit()
         self.sigStateChanged.emit()
