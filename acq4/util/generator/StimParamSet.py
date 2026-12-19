@@ -50,6 +50,20 @@ def _safeName(name):
     return '_' + name if name[0].isdigit() else name
 
 
+# options of SeqParameter's sequence-spec children by SEQ_KEYS name, which alone decides the children; those
+# marked 'valueAxis' take the parameter's own axis
+_SEQ_CHILD_OPTS = {
+    'sequence': {'type': 'list', 'value': 'off', 'limits': ['off', 'range (n)', 'range (step)', 'list']},
+    'start': {'type': 'float', 'valueAxis': True, 'value': 0, 'visible': False},
+    'stop': {'type': 'float', 'valueAxis': True, 'value': 0, 'visible': False},
+    'steps': {'type': 'int', 'value': 10, 'visible': False},
+    'step size': {'type': 'float', 'valueAxis': True, 'value': 10, 'visible': False},
+    'log spacing': {'type': 'bool', 'value': False, 'visible': False},
+    'list': {'type': 'str', 'value': '', 'visible': False},
+    'randomize': {'type': 'bool', 'value': False, 'visible': False},
+}
+
+
 class SeqParameter(SimpleParameter):
     """A numeric parameter that may be sequenced over a range or list of values."""
     def __init__(self, **args):
@@ -58,18 +72,11 @@ class SeqParameter(SimpleParameter):
         SimpleParameter.__init__(self, **args)
         initialParams = [ch.name() for ch in self]
 
-        newParams = [
-            {'name': 'sequence', 'type': 'list', 'value': 'off', 'limits': ['off', 'range (n)', 'range (step)', 'list']},
-            {'name': 'start', 'type': 'float', 'axis': axis, 'value': 0, 'visible': False},
-            {'name': 'stop', 'type': 'float', 'axis': axis, 'value': 0, 'visible': False},
-            {'name': 'steps', 'type': 'int', 'value': 10, 'visible': False},
-            {'name': 'step size', 'type': 'float', 'axis': axis, 'value': 10, 'visible': False},
-            {'name': 'log spacing', 'type': 'bool', 'value': False, 'visible': False},
-            {'name': 'list', 'type': 'str', 'value': '', 'visible': False},
-            {'name': 'randomize', 'type': 'bool', 'value': False, 'visible': False},
-        ]
-        for ch in newParams:
-            self.addChild(ch)
+        for name in SEQ_KEYS:
+            opts = dict(_SEQ_CHILD_OPTS[name], name=name)
+            if opts.pop('valueAxis', False):
+                opts['axis'] = axis
+            self.addChild(opts)
 
         self.visibleParams = {  ## list of params to display in each mode
             'off': initialParams+['sequence'],
