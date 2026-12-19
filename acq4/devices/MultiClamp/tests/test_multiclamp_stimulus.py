@@ -11,7 +11,8 @@ from neuroanalysis import stimuli
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, readerThreads, runTask, waitUntil
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.tests.task_fakes import FakeManager, waitUntil
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
 from acq4.devices.MultiClamp.tests.test_multiclamp_result import FakeMultiClamp
 from acq4.devices.PatchClamp import testpulse
@@ -99,7 +100,6 @@ def test_test_pulse_stimulus_end_to_end(dm):
     task.execute(block=False)
     waitUntil(task.isDone)
     tp = thread._makeTpResult(task)
-    waitUntil(lambda: readerThreads() == [])
     assert isinstance(tp, PatchClampTestPulse)
     assert tp._stimulus is square  # the object, not its saved state
 

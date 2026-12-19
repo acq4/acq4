@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 from neuroanalysis import stimuli
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.tests.task_fakes import FakeManager
 
 RATE = 10e3
 NPTS = 1000

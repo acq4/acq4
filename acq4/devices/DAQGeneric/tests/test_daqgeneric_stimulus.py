@@ -11,7 +11,8 @@ from pyqtgraph import PlotWidget
 from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.DAQGeneric import savedStimulus
 from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.tests.task_fakes import FakeManager
 from acq4.util import Qt
 
 RATE = 10e3
