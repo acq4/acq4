@@ -880,6 +880,26 @@ def test_sonicate_reports_the_original_error_even_if_the_restore_also_fails(ctx,
         sonicate(ctx, "quick clean", pressure=50e3)
 
 
+def test_sonicate_restores_pressure_when_pressurizing_fails_partway(ctx, pip):
+    """A setPressure that applies the regulator setpoint and then fails (e.g. on the
+    valve switch) is restored too, and its error propagates without sonicating."""
+    pip.pressureDevice = FakePressureControl(source="regulator", pressure=-3e3)
+    realSetPressure = pip.pressureDevice.setPressure
+
+    def failAfterSetpoint(source=None, pressure=None):
+        realSetPressure(source=source, pressure=pressure)
+        if pressure == 50e3:
+            raise RuntimeError("valve stuck")
+
+    pip.pressureDevice.setPressure = failAfterSetpoint
+
+    with pytest.raises(RuntimeError, match="valve stuck"):
+        sonicate(ctx, "quick clean", pressure=50e3)
+
+    assert pip.sonicatorDevice.calls == []
+    assert pip.pressureDevice.calls == [("regulator", 50e3), ("regulator", -3e3)]
+
+
 def test_sonicate_waits_with_a_bounded_timeout(ctx, pip):
     """An unbounded wait on a sonicator that never reports finished would park
     the run with the regulator charged."""

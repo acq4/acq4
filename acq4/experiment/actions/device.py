@@ -308,8 +308,10 @@ def held_pressure(pip, pressure: float | None, what: str):
             f"is configured on {pip.name()}"
         )
     restore = (dev.getSource(), dev.getPressure())
-    dev.setPressure(source="regulator", pressure=pressure)
     try:
+        # inside the try: a set that fails partway (e.g. the valve switch after the
+        # regulator setpoint) is restored too
+        dev.setPressure(source="regulator", pressure=pressure)
         yield
     finally:
         with log_and_ignore_exception(
