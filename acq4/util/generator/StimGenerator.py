@@ -19,12 +19,13 @@ import types
 
 import pyqtgraph.units as units
 from neuroanalysis import stimuli
+from neuroanalysis.data.loaders.acq4_stimulus import prepend_holding
 from acq4.logging_config import get_logger
 from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
 from .StimParamSet import STIM_TYPES, StimParamSet
-from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode, prependHolding
+from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
 logger = get_logger(__name__)
@@ -548,7 +549,7 @@ class StimGenerator(Qt.QWidget):
             if out is ret:
                 stimulus = root
         if stimulus is not None:
-            prependHolding(stimulus, self.offset)
+            prepend_holding(stimulus, self.offset)
 
         if isinstance(ret, np.ndarray):
             if ret.flags.writeable:

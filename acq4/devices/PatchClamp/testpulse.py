@@ -12,7 +12,7 @@ from acq4.util import Qt, ptime
 from acq4.util.Thread import Thread as QtThread
 from acq4.util.functions import downsample
 from neuroanalysis.data import TSeries, PatchClampRecording
-from acq4.util.generator.stimstate import prependHolding
+from neuroanalysis.data.loaders.acq4_stimulus import prepend_holding
 from neuroanalysis.stimuli import SquarePulse, Stimulus
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
@@ -25,7 +25,7 @@ def clampCommand(description, mode, holding, items, nPts, sampleRate):
     *nPts* samples, so the recorded stimulus is the delivered command by construction.
     """
     stimulus = Stimulus(description=description, units='V' if mode == 'VC' else 'A', items=items)
-    prependHolding(stimulus, holding)
+    prepend_holding(stimulus, holding)
     command = stimulus.eval(n_pts=nPts, t0=0, sample_rate=sampleRate).data
     return stimulus, command
 

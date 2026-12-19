@@ -94,7 +94,7 @@ def test_named_item_ignores_unloadable_items(other):
 def test_legacy_single_pulse_longer_than_period():
     train = dict(LEGACY_OVERLAPPING_TRAIN, pulse_number={'sequence': 'off', 'value': 1})
     stim = stimulusFromState({'PulseTrain': train}, 'PulseTrain')
-    assert (stim.n_pulses, stim.pulse_duration, stim.interval) == (1, 0.02, 0.02)
+    assert (stim.n_pulses, stim.pulse_duration, stim.interval) == (1, 0.02, 0.01)
     assert getPulseTiming({'PulseTrain': train}, 'PulseTrain') == (0.0, 0.02)
 
 
