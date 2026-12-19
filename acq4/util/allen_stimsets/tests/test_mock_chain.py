@@ -257,13 +257,15 @@ def checkStorage(storage, notebook: Notebook) -> int:
     return n
 
 
-def runMockChain(cellDir: Path, speed: float = SPEED, log=print):
-    """Run the plan on a fresh mock rig; return (runs, notebook, sweeps read back)."""
+def runMockChain(cellDir: Path, speed: float = SPEED):
+    """Run the plan on a fresh mock rig; return (runs, notebook reloaded from storage, sweeps read
+    back)."""
+    from acq4.util import DataManager
     from acq4.util.allen_stimsets.runner import StimsetRunner
 
     cellDir.mkdir(parents=True, exist_ok=True)
     with mockRig(cellDir, speed) as (dm, clamp, storage):
-        notebook = Notebook(cellDir / 'notebook.json')
+        notebook = Notebook(storage)
         runner = StimsetRunner(
             clamp,
             loadProductionStimsets(),
@@ -272,14 +274,9 @@ def runMockChain(cellDir: Path, speed: float = SPEED, log=print):
             manager=dm,
             testPulseDuringIti=False,
         )
-        runner.addListener(
-            lambda event, info: (
-                log(f"  {event} {info.get('stimset', '')}") if event in ('setStarted',) else None
-            )
-        )
         runs = runInThread(lambda: runPlan(runner, clamp))
         read = checkStorage(storage, notebook)
-    return runs, Notebook(cellDir / 'notebook.json'), read
+    return runs, Notebook(DataManager.getDirHandle(str(cellDir))), read
 
 
 def report(runs, notebook) -> str:
@@ -295,7 +292,7 @@ def report(runs, notebook) -> str:
 
 
 def test_mockChain(tmp_path):
-    runs, notebook, read = runMockChain(tmp_path / 'cell', log=lambda msg: None)
+    runs, notebook, read = runMockChain(tmp_path / 'cell')
     print(report(runs, notebook))
     for r in runs:
         assert r['before'] == r['after'], r['run']

@@ -267,7 +267,6 @@ def scripted(
             if preSet is not None:
                 return preSet(self)
             return SetConfig(
-                clampMode=mode,
                 sampleInterval=DT,
                 amplifier=amplifier or AmplifierSettings(),
                 runAmplifier=runAmplifier or AmplifierSettings(),
@@ -288,6 +287,7 @@ def scripted(
                     len(data.data),
                     bool(np.all(np.isnan(data.data[data.numValid :]))),
                     bool(np.all(np.isfinite(valid))),
+                    valid.copy(),
                 )
             )
             return mid(self, data) if mid is not None else None
@@ -315,7 +315,7 @@ def rig(tmp_path):
     WaveDAQ(dm, waves={AI0: primaryWave})
     clamp = FakeClamp(dm)
     storage = DataManager.getDirHandle(str(tmp_path / 'cell'), create=True)
-    notebook = Notebook(tmp_path / 'cell' / 'notebook.json')
+    notebook = Notebook(storage)
     yield dm, clamp, storage, notebook
     waitUntil(lambda: emitterThreads() == [])
 
@@ -359,8 +359,6 @@ def test_vc_set_events_data_storage_and_notebook(rig):
         'VC', post=post, postSet=lambda self: SetResult(True, values={Keys.FINAL_SCALE: 3.0})
     )
     runner = makeRunner(rig, {'S': makeStimset('S')}, {'S': fn})
-    events = []
-    runner.addListener(lambda ev, info: events.append(ev))
     result = runner.runSet('S')
 
     assert result.passed
@@ -384,6 +382,9 @@ def test_vc_set_events_data_storage_and_notebook(rig):
     assert data.clampMode == 'VC' and data.sampleInterval == DT
     expected = primaryWave(n, 1e3 / DT) * SCALE['VC'] * 1e12  # pA
     np.testing.assert_allclose(data.data, expected, rtol=1e-6, atol=1e-6)
+    # what midSweep saw while the sweep ran is the prefix of the final data, in pA
+    for m in mids:
+        np.testing.assert_allclose(m[5], expected[: m[1]], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(data.command[n // 2], 5.0 * 2.0)  # mV, no holding
     assert data.epochs.has('U_X') and data.epochs.get('E1').amplitude == 10.0
 
@@ -391,12 +392,16 @@ def test_vc_set_events_data_storage_and_notebook(rig):
     assert all(r.values[Keys.SWEEP_QC] for r in notebook.sweeps())
     assert notebook.set(0).values == {Keys.FINAL_SCALE: 3.0, Keys.SET_QC: True}
     assert [r.values[Keys.SPIKE_COUNT] for r in notebook.sweeps()] == [0, 1]
-    assert (notebook.path).exists()
+    reloaded = Notebook(storage)
+    assert [r.values for r in reloaded.sweeps()] == [r.values for r in notebook.sweeps()]
+    assert reloaded.set(0).values == notebook.set(0).values
 
     runDir = storage['AllenStimsets_000']
     assert runDir.info()['dirType'] == 'StimsetRun' and runDir.info()['asyncQC'] == 'skipped'
+    assert runDir.info()['sets'] == [{'stimset': 'S', 'sci': 0, 'passed': True}]
     setDir = runDir['S_000']
     assert setDir.info()['dirType'] == 'StimsetSet' and setDir.info()['result']['passed'] is True
+    assert setDir.info()['sweeps'] == [0, 1] and setDir.info()['clampMode'] == 'VC'
     sweepDir = setDir['sweep_000']
     sweepDir._index = None  # read back from the file
     info = sweepDir.info()
@@ -405,6 +410,8 @@ def test_vc_set_events_data_storage_and_notebook(rig):
     )
     assert [e['name'] for e in info['epochs']] == ['ST', 'E0', 'E1', 'E2', 'U_X']
     assert info['holding'] == pytest.approx(-70.0)
+    assert info['iti'] == {'iti': 0.0, 'extra': 0.0, 'waited': 0.0}  # first sweep: no wait
+    assert info['midSweep'] == [] and info['earlyStop'] is None and info['numValid'] == n
     assert sweepDir.exists('Clamp1.ma')
     stored = sweepDir['Clamp1.ma'].read()
     np.testing.assert_allclose(stored['primary'].asarray(), expected * 1e-12, rtol=1e-6, atol=1e-18)
@@ -412,7 +419,20 @@ def test_vc_set_events_data_storage_and_notebook(rig):
 
     assert clamp.mode == 'VC'
     assert clamp.tpEnabled is False and clamp.tpPauses == 0
-    assert events[0] == 'runStarted' and events[-1] == 'runFinished' and 'iti' in events
+
+
+def test_ic_mid_sweep_data_is_the_final_prefix_in_mv(rig):
+    dm, clamp, storage, notebook = rig
+    fn = scripted('IC')
+    makeRunner(rig, {'S': makeStimset('S', numSweeps=1)}, {'S': fn}).runSet('S')
+    n = int(200 / DT)
+    expected = primaryWave(n, 1e3 / DT) * SCALE['IC'] * 1e3  # mV
+    mids = calls(fn, 'midSweep')
+    assert any(m[1] < n for m in mids)
+    for m in mids:
+        np.testing.assert_allclose(m[5], expected[: m[1]], rtol=1e-6, atol=1e-9)
+    data = calls(fn, 'postSweep')[0][1]
+    np.testing.assert_allclose(data.data, expected, rtol=1e-6, atol=1e-9)
 
 
 def test_early_stop_truncates_and_extends_iti(rig):
@@ -633,12 +653,17 @@ def test_abort_set_in_pre_set(rig):
     assert notebook.set(0).values[Keys.SET_QC] is False
 
 
-def test_stop_ends_sweep_early_and_run(rig):
+@pytest.mark.parametrize('how', ['stop', 'stopCheck'])
+def test_stop_ends_sweep_early_and_run(rig, how):
     dm, clamp, storage, notebook = rig
     fn = scripted('VC')
-    runner = makeRunner(rig, {'S': makeStimset('S', numSweeps=3, duration=2000.0)}, {'S': fn})
-    threading.Timer(0.5, runner.stop).start()
+    stimsets = {'S': makeStimset('S', numSweeps=3, duration=2000.0)}
     t0 = time.time()
+    if how == 'stop':
+        runner = makeRunner(rig, stimsets, {'S': fn})
+        threading.Timer(0.5, runner.stop).start()
+    else:
+        runner = makeRunner(rig, stimsets, {'S': fn}, stopCheck=lambda: time.time() - t0 > 0.5)
     result = runner.runSet('S')
     assert time.time() - t0 < 1.8
     assert result.passed is False and notebook.set(0).values[Keys.SET_QC] is False
@@ -743,6 +768,38 @@ def test_restore_on_exception(rig):
     assert clamp.tpEnabled is False and clamp.tpPauses == 0
 
 
+def test_a_failed_restore_restores_the_rest_and_raises(rig):
+    dm, clamp, storage, notebook = rig
+    clamp.mode = 'IC'
+    holdingBefore = clamp.holding['IC']
+    lpfBefore = clamp.params['IC']['PrimarySignalLPF']
+    setParam = clamp.setParam
+
+    def failingRestore(name, value):
+        if name == 'PrimarySignalLPF' and value == lpfBefore:
+            raise RuntimeError('MCC gone')
+        setParam(name, value)
+
+    clamp.setParam = failingRestore
+    # restored newest first: the Bessel filter fails before the others are restored
+    setAmp = AmplifierSettings(holdingEnabled=False, bridgeBalanceEnabled=False, besselFilter=3e3)
+    fn = scripted('IC', amplifier=setAmp)
+    runner = makeRunner(rig, {'A': makeStimset('A', 1, duration=60.0)}, {'A': fn})
+    with pytest.raises(RuntimeError, match='MCC gone'):
+        runner.runSet('A')
+
+    params = clamp.params['IC']
+    assert params['PrimarySignalLPF'] == 3e3
+    assert params['HoldingEnable'] is True and params['BridgeBalEnable'] is True
+    assert clamp.holding['IC'] == holdingBefore
+    assert clamp.tpEnabled is False and clamp.tpPauses == 0
+    runDir = storage['AllenStimsets_000']
+    setInfo = runDir['A_000'].info()
+    assert setInfo['result']['passed'] is True and setInfo['sweeps'] == [0]
+    assert {c['name'] for c in setInfo['amplifierChanges']} >= {'PrimarySignalLPF', 'holding'}
+    assert runDir.info()['sets'] == [{'stimset': 'A', 'sci': 0, 'passed': True}]
+
+
 def test_restore_switches_mode_for_other_mode_params(rig):
     dm, clamp, storage, notebook = rig
     clamp.mode = 'VC'
@@ -783,16 +840,33 @@ def test_requires_function_for_stimset_without_one(rig):
         runner.runSet('S')
 
 
+def _recordTestPulse(clamp, seen):
+    """preSweep and midSweep callables recording the test pulse state; the ITI follows preSweep."""
+
+    def preSweep(self, i):
+        seen.append(('beforeIti', clamp.tpEnabled, clamp.tpPauses))
+        return SweepConfig(dascale=1.0)
+
+    def mid(self, data):
+        seen.append(('acquiring', clamp.tpEnabled, clamp.tpPauses))
+
+    return preSweep, mid
+
+
 def test_test_pulse_runs_unpaused_during_iti(rig):
     dm, clamp, storage, notebook = rig
     seen = []
+    preSweep, mid = _recordTestPulse(clamp, seen)
     runner = makeRunner(
-        rig, {'S': makeStimset('S', numSweeps=2, iti=0.3, duration=60.0)}, {'S': scripted('VC')}
+        rig,
+        {'S': makeStimset('S', numSweeps=2, iti=0.3, duration=60.0)},
+        {'S': scripted('VC', preSweep=preSweep, mid=mid)},
     )
-    runner.addListener(lambda ev, info: seen.append((ev, clamp.tpEnabled, clamp.tpPauses)))
     runner.runSet('S')
-    assert ('iti', True, 0) in seen
-    assert ('sweepStarted', True, 1) in seen  # paused while acquiring
+    assert ('beforeIti', True, 0) in seen
+    assert ('acquiring', True, 1) in seen  # paused while acquiring
+    waited = storage['AllenStimsets_000']['S_000']['sweep_001'].info()['iti']['waited']
+    assert waited == pytest.approx(0.3, abs=0.1)
 
 
 def test_test_pulse_thread_pause_holds_the_loop():
@@ -839,16 +913,16 @@ def test_set_without_iti_test_pulse_keeps_it_paused(rig):
     seen = []
 
     def preSet(self):
-        return SetConfig(clampMode='VC', sampleInterval=DT, testPulseDuringIti=False)
+        return SetConfig(sampleInterval=DT, testPulseDuringIti=False)
 
+    preSweep, mid = _recordTestPulse(clamp, seen)
     runner = makeRunner(
         rig,
         {'S': makeStimset('S', numSweeps=2, iti=0.3, duration=60.0)},
-        {'S': scripted('VC', preSet=preSet)},
+        {'S': scripted('VC', preSet=preSet, preSweep=preSweep, mid=mid)},
     )
-    runner.addListener(lambda ev, info: seen.append((ev, clamp.tpPauses)))
     runner.runSet('S')
-    assert ('iti', 1) in seen and ('sweepStarted', 2) in seen
+    assert ('beforeIti', True, 1) in seen and ('acquiring', True, 2) in seen
     assert clamp.tpPauses == 0
     assert storage['AllenStimsets_000']['S_000'].info()['testPulseDuringIti'] is False
 

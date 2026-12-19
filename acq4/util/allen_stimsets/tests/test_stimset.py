@@ -16,9 +16,10 @@ import numpy as np
 import pytest
 
 from acq4.util.allen_stimsets import core
-from acq4.util.allen_stimsets.mies_nwb import MiesRecording
+from acq4.util.allen_stimsets.tools.mies_nwb import MiesRecording
 from acq4.util.allen_stimsets.stimset import (
     buildSweep,
+    decodeParams,
     frozenNoise,
     linkDependencies,
     loadProductionStimsets,
@@ -477,3 +478,17 @@ def test_noise_stimsets_match_pxp_waves():
         theirs = waves[name][0].astype(np.float64)
         assert len(ours) == len(theirs)
         assert np.abs(ours - theirs).max() < 1e-3, name
+
+
+def test_decodeParams():
+    p = decodeParams(
+        'SamplingMultiplier:variable=4,MaxAccessResistance:variable=inf,AsyncQCChannels:wave=3|,'
+        'NextStimSetName:string=X1PS%2CSub_DA_0,Names:textwave=a%7Cb|c|,'
+    )
+    assert p == {
+        'SamplingMultiplier': 4.0,
+        'MaxAccessResistance': float('inf'),
+        'AsyncQCChannels': [3.0],
+        'NextStimSetName': 'X1PS,Sub_DA_0',
+        'Names': ['a|b', 'c'],
+    }

@@ -1,7 +1,7 @@
 """Tests for the stimset actions, against a fake StimsetRunner."""
 
 import sys
-import threading
+import time
 import types
 
 import pytest
@@ -10,23 +10,16 @@ from acq4.experiment.actions import run_stimset, run_stimset_chain
 from acq4.experiment.actions import stimsets as stimsets_mod
 from acq4.experiment.context import ExecutionContext
 from acq4.experiment.exceptions import AdvanceToNextCell, OrchestrationError
+from acq4.util import DataManager
 from acq4.util.allen_stimsets import stimset as stimset_mod
 from acq4.util.allen_stimsets.core import SetResult
 from acq4.util.allen_stimsets.notebook import Notebook
-from acq4.util.task import Stopped
-
-
-class _Dir:
-    def __init__(self, path):
-        self.path = path
-
-    def name(self):
-        return str(self.path)
+from acq4.util.task import Stopped, ThreadTask
 
 
 class _Manager:
     def __init__(self, path):
-        self.current = _Dir(path)
+        self.current = DataManager.getDirHandle(str(path), create=True)
 
     def getCurrentDir(self):
         return self.current
@@ -58,19 +51,25 @@ class _Pipette:
 
 
 class FakeRunner:
-    """Returns canned results; with ``block`` set, runs until stop() is called."""
+    """Returns canned results; with ``block`` set, runs until its stop check is true, as the
+    real runner ends its set early."""
 
     def __init__(self, results=None, block=False, error=None):
         self.results = results or {}
         self.block = block
         self.error = error
         self.calls = []
-        self.stopped = threading.Event()
+        self.stopCheck = None
         self.pressureDuringRun = None
 
     def _wait(self):
-        if self.block and not self.stopped.wait(5):
-            raise AssertionError("runner was never stopped")
+        deadline = time.monotonic() + 5
+        while self.block and not self.stopCheck():
+            if time.monotonic() > deadline:
+                raise AssertionError("runner was never stopped")
+            time.sleep(0.01)
+        if self.block:
+            self.calls.append(("stopped",))
 
     def runSet(self, name):
         self.calls.append(("runSet", name))
@@ -84,10 +83,6 @@ class FakeRunner:
         self._wait()
         return list(self.results.items())
 
-    def stop(self):
-        self.calls.append(("stop",))
-        self.stopped.set()
-
 
 @pytest.fixture
 def ctx(tmp_path):
@@ -100,6 +95,7 @@ def _useRunner(monkeypatch, runner):
     def newRunner(ctx, source, test_pulse, param_overrides, functions=None):
         made.append((source, test_pulse, param_overrides))
         runner.functions = functions
+        runner.stopCheck = stimsets_mod._stopCheck(ctx)
         return runner
 
     monkeypatch.setattr(stimsets_mod, "_newRunner", newRunner)
@@ -181,23 +177,22 @@ def test_run_stimset_does_not_checkpoint_by_default(tmp_path, monkeypatch):
 # -- stopping ---------------------------------------------------------------------
 
 
-def test_stopping_the_run_stops_the_runner(ctx, monkeypatch):
+def test_stopping_the_run_stops_the_runner_then_raises(ctx, monkeypatch):
+    """The runner runs on the action's thread and sees the task's stop through its stop
+    check; Stopped is raised once it has returned."""
     runner = FakeRunner({"A": SetResult(passed=True)}, block=True)
     _useRunner(monkeypatch, runner)
-    polls = {"n": 0}
-
-    def fake_check_stop():
-        polls["n"] += 1
-        if polls["n"] > 2:
-            raise Stopped("operator stop")
-
-    monkeypatch.setattr(stimsets_mod, "check_stop", fake_check_stop)
+    task = ThreadTask(run_stimset, (ctx, "A"))
+    deadline = time.monotonic() + 5
+    while ("runSet", "A") not in runner.calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    task.stop()
     with pytest.raises(Stopped):
-        run_stimset(ctx, "A")
-    assert ("stop",) in runner.calls
+        task.wait(5)
+    assert runner.calls == [("runSet", "A"), ("stopped",)]
 
 
-def test_next_cell_stops_the_runner(tmp_path, monkeypatch):
+def test_next_cell_stops_the_runner_then_raises(tmp_path, monkeypatch):
     runner = FakeRunner({"A": SetResult(passed=True)}, block=True)
     _useRunner(monkeypatch, runner)
     ctx = ExecutionContext(
@@ -205,7 +200,7 @@ def test_next_cell_stops_the_runner(tmp_path, monkeypatch):
     )
     with pytest.raises(AdvanceToNextCell):
         run_stimset_chain(ctx, "X0NRMP_DA_0", "X7RampN3_DA_0")
-    assert ("stop",) in runner.calls
+    assert runner.calls[-1] == ("stopped",)
 
 
 # -- run_stimset_chain --------------------------------------------------------------
@@ -272,6 +267,24 @@ def test_pressure_is_restored_when_the_set_raises(tmp_path, monkeypatch):
     assert (pressure.source, pressure.pressure) == ("atmosphere", 0.0)
 
 
+def test_a_failed_pressure_restore_does_not_replace_the_next_cell_signal(tmp_path, monkeypatch):
+    pressure = _Pressure()
+    setPressure = pressure.setPressure
+
+    def failOnRestore(source=None, pressure=None):
+        if source != "regulator":
+            raise RuntimeError("regulator offline")
+        setPressure(source=source, pressure=pressure)
+
+    pressure.setPressure = failOnRestore
+    ctx = ExecutionContext(
+        pipette=_Pipette(pressure), manager=_Manager(tmp_path), next_cell_requested=lambda: True
+    )
+    _useRunner(monkeypatch, FakeRunner({"A": SetResult(passed=True)}, block=True))
+    with pytest.raises(AdvanceToNextCell):
+        run_stimset(ctx, "A", pressure=3500.0)
+
+
 def test_pressure_without_a_pressure_device_raises(ctx, monkeypatch):
     runner = FakeRunner({"A": SetResult(passed=True)})
     _useRunner(monkeypatch, runner)
@@ -283,29 +296,16 @@ def test_pressure_without_a_pressure_device_raises(ctx, monkeypatch):
 # -- the cell notebook ----------------------------------------------------------------
 
 
-def test_the_notebook_lives_in_the_cell_directory_and_is_shared(ctx, monkeypatch, tmp_path):
-    _useRunner(monkeypatch, FakeRunner({"A": SetResult(passed=True)}))
+def test_a_retried_cell_reloads_the_saved_notebook(ctx):
     notebook = stimsets_mod.cell_notebook(ctx)
-    assert notebook.path == tmp_path / "notebook.json"
-    run_stimset(ctx, "A")
-    assert stimsets_mod.cell_notebook(ctx) is notebook
-    assert notebook.path.exists()
-
-
-def test_a_retried_cell_reloads_the_saved_notebook(ctx, monkeypatch, tmp_path):
-    _useRunner(monkeypatch, FakeRunner({"A": SetResult(passed=True)}))
-    stimsets_mod.cell_notebook(ctx).newSet("EXTPBREAKN180424_DA_0", "AR")
-    run_stimset(ctx, "A")
+    assert notebook.dirHandle is ctx.manager.getCurrentDir()
+    notebook.newSet("EXTPBREAKN180424_DA_0", "AR")
+    notebook.save()
+    assert ctx.manager.getCurrentDir().exists("notebook.yaml")
     retry = ExecutionContext(pipette=ctx.pipette, manager=ctx.manager)
     assert [s.stimset for s in stimsets_mod.cell_notebook(retry).sets()] == [
         "EXTPBREAKN180424_DA_0"
     ]
-
-
-def test_the_notebook_is_created_where_the_first_stimset_ran(ctx, tmp_path):
-    notebook = stimsets_mod.cell_notebook(ctx)
-    ctx.manager.current = _Dir(tmp_path / "elsewhere")
-    assert stimsets_mod.cell_notebook(ctx) is notebook
 
 
 # -- runner construction -----------------------------------------------------------------
@@ -330,8 +330,9 @@ def test_new_runner_wires_clamp_notebook_and_storage(ctx, monkeypatch):
     assert built["clamp"] is ctx.pipette.clampDevice
     assert built["stimsets"] == {"prod": 1}
     assert isinstance(built["notebook"], Notebook)
-    assert built["notebook"] is stimsets_mod.cell_notebook(ctx)
+    assert built["notebook"].dirHandle is ctx.manager.getCurrentDir()
     assert built["storageDir"] is ctx.manager.getCurrentDir()
+    assert built["stopCheck"]() is False
     assert built["testPulse"] == "tp"
     assert built["paramOverrides"] == {"A": {}}
     assert built["manager"] is ctx.manager

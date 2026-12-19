@@ -38,7 +38,7 @@ class SquarePulse(PatchSeqIC):
         self.nextDascale = STEP_UP_LARGE
         self.zeroSpikes = 0
         self.passes = 0
-        return SetConfig('IC', dt, insertTestPulse=False, testPulseDuringIti=False)
+        return SetConfig(dt, insertTestPulse=False, testPulseDuringIti=False)
 
     def preSweep(self, setSweepIndex, layout) -> SweepConfig:
         self.sweepIndex = setSweepIndex

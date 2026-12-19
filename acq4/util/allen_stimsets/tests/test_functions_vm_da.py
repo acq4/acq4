@@ -1,3 +1,9 @@
+"""PSQ_TrueRestingMembranePotential and PSQ_DAScale: synthetic cases and replay.
+
+The synthetic cases run anywhere. The replays need the recorded cells on the Allen share
+(``//allen/programs/celltypes/production/...``) and skip outside the Allen network.
+"""
+
 import math
 
 import numpy as np
@@ -10,11 +16,13 @@ from acq4.util.allen_stimsets.functions import true_resting_vm as vm
 from acq4.util.allen_stimsets.functions.base import RunContext, _registry
 from acq4.util.allen_stimsets.functions.dascale import DAScale
 from acq4.util.allen_stimsets.functions.true_resting_vm import TrueRestingMembranePotential
-from acq4.util.allen_stimsets.mies_nwb import MiesRecording, userKey
+from acq4.util.allen_stimsets.tools.mies_nwb import MiesRecording, userKey
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
-from acq4.util.allen_stimsets.replay import replaySet
+from acq4.util.allen_stimsets.setdriver import SetDriver, bindFunction
+from acq4.util.allen_stimsets.tools.replay import replaySet
 from acq4.util.allen_stimsets.stimset import EpochDef, StimsetDef
 
+from .synthetic_source import SyntheticSource
 from .test_mies_nwb import HUMAN_CELLS, MOUSE_CELLS, cellFile
 
 RB = 'PSQ_Rheobase'
@@ -314,12 +322,18 @@ def makeContext(target=TARGET_V, limit=1e6) -> RunContext:
     )
 
 
-def makeSweep(sweep, stimset, dascale, ad, userEpochs=()) -> SweepData:
-    layout = layoutOf(stimset, dascale)
-    cmd = np.zeros(len(ad))
+def commandOf(layout: EpochTable, n: int) -> np.ndarray:
+    """Return the *n*-sample command of the stimset epochs in *layout*."""
+    cmd = np.zeros(n)
     for ep in layout:
         if ep.name.startswith('E') and ep.amplitude:
             cmd[int(round(ep.start / DT)) : int(round(ep.end / DT))] = ep.amplitude
+    return cmd
+
+
+def makeSweep(sweep, stimset, dascale, ad, userEpochs=()) -> SweepData:
+    layout = layoutOf(stimset, dascale)
+    cmd = commandOf(layout, len(ad))
     layout.add(*userEpochs)
     return SweepData(sweep, 'IC', DT, np.asarray(ad, float), cmd, len(ad), layout, dascale)
 
@@ -340,27 +354,28 @@ def spikeTimes(count, start=PULSE[0], stop=PULSE[1]):
 
 
 def runSet(cls, stimset, notebook, context, adFor, firstSweep=None):
-    """Drive one set like the runner; *adFor(setSweepIndex, dascale)* returns the AD trace."""
-    fn = cls(stimset, stimset.params, notebook, context)
-    fn.setRecord = notebook.newSet(stimset.name, cls.analysisType)
-    config = fn.preSet()
-    sweep = notebook.nextSweepNumber() if firstSweep is None else firstSweep
-    decisions, configs = [], []
-    for k in range(stimset.numSweeps):
-        cfg = fn.preSweep(k, layoutOf(stimset))
-        data = makeSweep(sweep, stimset, cfg.dascale, adFor(k, cfg.dascale), cfg.userEpochs)
-        fn.midSweep(data)
-        rec = notebook.addSweep(sweep, fn.setRecord.sci, cfg.dascale)
-        dec = fn.postSweep(data)
-        rec.values.setdefault(Keys.SWEEP_QC, dec.sweepPassed)
-        decisions.append(dec)
-        configs.append(cfg)
-        sweep += 1
-        if dec.action != 'continue':
-            break
-    result = fn.postSet()
-    fn.setRecord.values.setdefault(Keys.SET_QC, result.passed)
-    return fn, config, configs, decisions, result
+    """Drive one set with the runner's set driver, each sweep delivered whole (one midSweep call).
+
+    *adFor(setSweepIndex, dascale)* returns the AD trace.
+    """
+    fn = bindFunction(cls, stimset, stimset.params, notebook, context)
+    n = int(round((ONSET + sum(e.duration for e in stimset.epochs)) / DT))
+
+    def build(k, dascale):
+        layout = layoutOf(stimset, dascale)
+        return commandOf(layout, n), layout
+
+    def respond(planned):
+        return adFor(planned.setSweepIndex, planned.dascale)
+
+    chunk = n * DT  # the whole sweep in one poll
+    source = SyntheticSource(
+        notebook, stimset.numSweeps, 'IC', DT, build, respond, chunk, None, firstSweep
+    )
+    run = SetDriver(fn).run(source)
+    configs = [s.planned.config for s in run.sweeps]
+    decisions = [s.decision for s in run.sweeps]
+    return fn, run.setConfig, configs, decisions, run.result
 
 
 def test_registered():

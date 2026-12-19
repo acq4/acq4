@@ -1,16 +1,21 @@
+"""Tests for the MIES recording reader (``tools.mies_nwb``).
+
+Needs the recorded cells on the Allen share (``//allen/programs/celltypes/production/...``):
+outside the Allen network every test that reads a cell skips (``cellFile``).
+"""
+
 import glob
 import os
 
 import numpy as np
 import pytest
 
-from acq4.util.allen_stimsets.mies_nwb import (
+from acq4.util.allen_stimsets.tools.mies_nwb import (
     DATA_ACQUISITION_MODE,
     TEST_PULSE_MODE,
     UNKNOWN_MODE,
     Labnotebook,
     MiesRecording,
-    decodeParams,
     parseEpochs,
     parseStimWaveNote,
     userKey,
@@ -115,20 +120,6 @@ def test_lastSettingUsesNewestBlockOfSweep():
     # rows of sweep 0 separated by a sourced row of another sweep: only the newest block counts
     assert nb.lastSetting(0, 'A', UNKNOWN_MODE) is None
     assert nb.lastSetting(0, 'B', UNKNOWN_MODE)[0] == 3.0
-
-
-def test_decodeParams():
-    p = decodeParams(
-        'SamplingMultiplier:variable=4,MaxAccessResistance:variable=inf,AsyncQCChannels:wave=3|,'
-        'NextStimSetName:string=X1PS%2CSub_DA_0,Names:textwave=a%7Cb|c|,'
-    )
-    assert p == {
-        'SamplingMultiplier': 4.0,
-        'MaxAccessResistance': float('inf'),
-        'AsyncQCChannels': [3.0],
-        'NextStimSetName': 'X1PS,Sub_DA_0',
-        'Names': ['a|b', 'c'],
-    }
 
 
 def test_parseEpochs():

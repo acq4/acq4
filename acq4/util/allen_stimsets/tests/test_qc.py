@@ -6,7 +6,7 @@ import pytest
 from acq4.util.allen_stimsets import qc
 from acq4.util.allen_stimsets.core import AbortSet, EarlyStop, Epoch, EpochTable, SweepData
 from acq4.util.allen_stimsets.functions import functionFor
-from acq4.util.allen_stimsets.mies_nwb import LBN_PREFIX, MiesRecording
+from acq4.util.allen_stimsets.tools.mies_nwb import LBN_PREFIX, MiesRecording
 
 from .test_mies_nwb import cellFile
 

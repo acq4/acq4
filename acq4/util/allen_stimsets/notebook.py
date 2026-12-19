@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Optional
+
+import numpy as np
 
 
 class Keys:
@@ -31,6 +31,8 @@ class Keys:
 
 ASYNC_QC_SKIPPED = 'skipped'
 
+FILE_NAME = 'notebook.yaml'  # in the notebook's DataManager directory, file type YamlFile
+
 
 @dataclass
 class SweepRecord:
@@ -52,18 +54,24 @@ class SetRecord:
 
 
 class Notebook:
-    """Append-only sweep and set records for one cell, optionally saved as JSON.
+    """Append-only sweep and set records for one cell, optionally saved in a DataManager directory.
 
     Sweep numbers are experiment-wide and increase monotonically; ``sci`` (MIES stimset cycle id)
     numbers each pass through a stimset. Queries return records oldest first.
+
+    Parameters
+    ----------
+    dirHandle : DirHandle, optional
+        Directory (the cell's) to load ``notebook.yaml`` from, if it exists, and to save it to. None
+        keeps the notebook in memory only.
     """
 
-    def __init__(self, path: Optional[Path | str] = None):
-        self.path = Path(path) if path is not None else None
+    def __init__(self, dirHandle=None):
+        self.dirHandle = dirHandle
         self._sweeps: dict[int, SweepRecord] = {}
         self._sets: dict[int, SetRecord] = {}
-        if self.path is not None and self.path.exists():
-            self._load()
+        if dirHandle is not None and dirHandle.exists(FILE_NAME):
+            self._load(dirHandle[FILE_NAME].read())
 
     def nextSweepNumber(self) -> int:
         return max(self._sweeps, default=-1) + 1
@@ -138,27 +146,36 @@ class Notebook:
         return found[-1] if found else None
 
     def save(self) -> None:
-        """Write the notebook to ``path``; no-op when the notebook has no path."""
-        if self.path is None:
+        """Write ``notebook.yaml`` through the directory handle; no-op without one.
+
+        numpy values are stored as Python numbers and lists; tuples, non-string dict keys, NaN and
+        inf survive the round trip.
+        """
+        if self.dirHandle is None:
             return
         doc = {
-            'sets': [asdict(s) for s in self.sets()],
-            'sweeps': [asdict(s) for s in self.sweeps()],
+            'sets': [_plainValue(asdict(s)) for s in self.sets()],
+            'sweeps': [_plainValue(asdict(s)) for s in self.sweeps()],
         }
-        tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(doc, indent=1, default=_jsonDefault))
-        tmp.replace(self.path)
+        self.dirHandle.writeFile(doc, FILE_NAME, fileType='YamlFile')
 
-    def _load(self) -> None:
-        doc = json.loads(self.path.read_text())
+    def _load(self, doc: dict) -> None:
         for s in doc['sets']:
             self._sets[s['sci']] = SetRecord(**s)
         for s in doc['sweeps']:
             self._sweeps[s['sweep']] = SweepRecord(**s)
 
 
-def _jsonDefault(obj):
-    # numpy scalars and arrays
-    if hasattr(obj, 'tolist'):
-        return obj.tolist()
-    raise TypeError(f"not JSON serializable: {type(obj).__name__}")
+def _plainValue(v):
+    """Return *v* with numpy scalars and arrays replaced by Python numbers and lists."""
+    if isinstance(v, dict):
+        return {_plainValue(k): _plainValue(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_plainValue(x) for x in v]
+    if isinstance(v, tuple):
+        return tuple(_plainValue(x) for x in v)
+    if isinstance(v, np.ndarray):
+        return v.tolist()
+    if isinstance(v, np.generic):
+        return v.item()
+    return v

@@ -118,7 +118,6 @@ class TrueRestingMembranePotential(AnalysisFunction):
         self._spikeFailTarget: Optional[float] = None
         self._bl: Optional[qc.BaselineQC] = None
         return SetConfig(
-            clampMode='IC',
             sampleInterval=self.sampleInterval(),
             insertTestPulse=True,
             runAmplifier=AmplifierSettings(

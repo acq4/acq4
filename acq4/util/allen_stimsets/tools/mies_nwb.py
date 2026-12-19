@@ -1,5 +1,8 @@
 """Reader for MIES-recorded NWB files: sweeps, labnotebook, epochs and stimset cycles.
 
+Validation tooling for the replay (``tools.replay``) and the tests, not used on the rig; the stimset
+parameter decoder the runtime needs is ``stimset.decodeParams``.
+
 Units follow the analysis-function boundary (see ``core``): ms, pA, mV. Recorded AD data are pA (VC)
 or mV (IC). Recorded DA data are the output command (mV in VC, pA in IC) including DAScale and the
 inserted test pulse but excluding holding. MIES marks an early-stopped sweep by NaN-filling AD and DA
@@ -10,18 +13,15 @@ length.
 from __future__ import annotations
 
 import math
-import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 import h5py
 import numpy as np
 
-from .core import ClampMode, Epoch, EpochTable, SweepData
-
-if TYPE_CHECKING:
-    from .stimset import StimsetDef
+from ..core import ClampMode, Epoch, EpochTable, SweepData
+from ..stimset import EpochDef, StimsetDef, decodeParams, igorNum, loadStimsets
 
 NUM_HEADSTAGES = 8
 INDEP = 8  # labnotebook layer for headstage-independent entries
@@ -69,38 +69,6 @@ def userKey(miesName: str, name: str) -> str:
     return f'USER_{LBN_PREFIX[miesName]} {name}'
 
 
-def decodeParams(encoded: str) -> dict[str, Any]:
-    """Decode a MIES analysis-parameter string (``name:type=value,...``).
-
-    Returns float for 'variable', str for 'string', list[float] for 'wave' and list[str] for
-    'textwave'; strings are percent-decoded as MIES does.
-    """
-    out: dict[str, Any] = {}
-    for item in encoded.split(','):
-        if not item:
-            continue
-        nameType, _, value = item.partition('=')
-        name, _, typ = nameType.partition(':')
-        if typ == 'variable':
-            out[name] = _igorNum(value)
-        elif typ == 'string':
-            out[name] = urllib.parse.unquote(value)
-        elif typ == 'wave':
-            out[name] = [_igorNum(v) for v in value.split('|') if v != '']
-        elif typ == 'textwave':
-            out[name] = [urllib.parse.unquote(v) for v in value.split('|') if v != '']
-        else:
-            raise ValueError(f"unknown analysis parameter type {typ!r} in {item!r}")
-    return out
-
-
-def _igorNum(s: str) -> float:
-    try:
-        return float(s)
-    except ValueError:
-        return float('nan')  # Igor str2num of a non-number
-
-
 def _str(x) -> str:
     return x.decode('utf-8') if isinstance(x, bytes) else str(x)
 
@@ -131,7 +99,7 @@ class Labnotebook:
     def _num(self, col) -> np.ndarray:
         if not self.text:
             return np.asarray(col, dtype=float)
-        return np.array([_igorNum(v) if v != '' else np.nan for v in col], dtype=float)
+        return np.array([igorNum(v) if v != '' else np.nan for v in col], dtype=float)
 
     def has(self, key: str) -> bool:
         return key.lower() in self._index
@@ -370,20 +338,16 @@ class MiesRecording:
         """File holding the embedded stimsets (``general/stimsets``), for ``stimset.loadStimsets``."""
         return self.path
 
-    def stimsets(self) -> dict[str, 'StimsetDef']:
+    def stimsets(self) -> dict[str, StimsetDef]:
         """Return the embedded stimsets via ``stimset.loadStimsets``."""
-        from .stimset import loadStimsets
-
         return loadStimsets(self.stimsetPath)
 
-    def labnotebookStimset(self, sweep: int, headstage: Optional[int] = None) -> 'StimsetDef':
+    def labnotebookStimset(self, sweep: int, headstage: Optional[int] = None) -> StimsetDef:
         """Return a ``StimsetDef`` built from the sweep's labnotebook (stim wave note, ITI, function).
 
         ``epochs`` are those of stimset sweep 0. Carries no WP/WPT detail, so its ``wave`` and
         ``epochTable`` may not match the embedded stimset; use `stimsets` when those are needed.
         """
-        from .stimset import EpochDef, StimsetDef
-
         hs = self._headstage(sweep, headstage)
         note = self.stimWaveNote(sweep, hs)
         epochs = []
@@ -702,7 +666,7 @@ def parseEpochs(s: str) -> EpochTable:
             tags[k] = v if sep else ''
         name = tags.pop('ShortName', tagStr)
         tags['TreeLevel'] = level
-        amp = _igorNum(tags['Amplitude']) if 'Amplitude' in tags else float('nan')
+        amp = igorNum(tags['Amplitude']) if 'Amplitude' in tags else float('nan')
         out.append(Epoch(name, round(float(start) * 1e3, 4), round(float(end) * 1e3, 4), amp, tags))
     return EpochTable(out)
 
@@ -719,7 +683,7 @@ def parseStimWaveNote(note: str) -> dict[str, Any]:
             if sep:
                 entry[k.strip()] = v.strip()
         if 'Version' in entry and 'Sweep' not in entry:
-            version = _igorNum(entry['Version'])
+            version = igorNum(entry['Version'])
         if 'Sweep' not in entry:
             continue
         sw = int(float(entry['Sweep']))

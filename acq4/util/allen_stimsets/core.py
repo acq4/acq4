@@ -165,9 +165,11 @@ class AmplifierSettings:
 
 @dataclass
 class SetConfig:
-    """Returned by ``preSet``: acquisition settings for every sweep of the set."""
+    """Returned by ``preSet``: acquisition settings for every sweep of the set.
 
-    clampMode: ClampMode
+    The clamp mode is the function's ``clampMode`` class attribute.
+    """
+
     sampleInterval: float  # ms; MIN_SAMPLE_INTERVAL x SamplingMultiplier
     insertTestPulse: bool = True
     testPulseDuringIti: bool = True  # MIES "TP during ITI"

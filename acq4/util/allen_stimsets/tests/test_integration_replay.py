@@ -3,6 +3,9 @@
 Unlike the per-function replays, no set takes its inputs from the MIES labnotebook: SquarePulse
 feeds Rheobase, Rheobase feeds AdaptiveSupra, DAScale Sub and VM feed Chirp. Each mismatch with MIES
 must be one of the per-function expected differences or listed in CHAIN_EXPECTED.
+
+Needs the recorded cells on the Allen share (``//allen/programs/celltypes/production/...``):
+outside the Allen network every test here skips.
 """
 
 import re
@@ -11,9 +14,9 @@ import types
 import pytest
 
 from acq4.util.allen_stimsets.functions.base import functionFor
-from acq4.util.allen_stimsets.mies_nwb import MiesRecording
+from acq4.util.allen_stimsets.tools.mies_nwb import MiesRecording
 from acq4.util.allen_stimsets.notebook import Keys
-from acq4.util.allen_stimsets.replay import replayRecording
+from acq4.util.allen_stimsets.tools.replay import replayRecording
 
 from . import test_functions_sp_rb_ra_cr as icTests
 from . import test_functions_vc as vcTests

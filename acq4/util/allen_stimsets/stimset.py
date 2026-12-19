@@ -7,6 +7,7 @@ import json
 import lzma
 import math
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -15,7 +16,6 @@ from typing import Any, Optional
 import numpy as np
 
 from .core import MIN_SAMPLE_INTERVAL, ClampMode, Epoch, EpochTable, TestPulseSettings
-from .mies_nwb import decodeParams
 
 ASSET_DIR = Path(__file__).parent / 'assets'
 
@@ -208,6 +208,39 @@ def linkDependencies(stimsets: dict[str, StimsetDef]) -> None:
 
 def _str(x) -> str:
     return x.decode('utf-8', 'replace') if isinstance(x, bytes) else str(x)
+
+
+def decodeParams(encoded: str) -> dict[str, Any]:
+    """Decode a MIES analysis-parameter string (``name:type=value,...``).
+
+    Returns float for 'variable', str for 'string', list[float] for 'wave' and list[str] for
+    'textwave'; strings are percent-decoded as MIES does.
+    """
+    out: dict[str, Any] = {}
+    for item in encoded.split(','):
+        if not item:
+            continue
+        nameType, _, value = item.partition('=')
+        name, _, typ = nameType.partition(':')
+        if typ == 'variable':
+            out[name] = igorNum(value)
+        elif typ == 'string':
+            out[name] = urllib.parse.unquote(value)
+        elif typ == 'wave':
+            out[name] = [igorNum(v) for v in value.split('|') if v != '']
+        elif typ == 'textwave':
+            out[name] = [urllib.parse.unquote(v) for v in value.split('|') if v != '']
+        else:
+            raise ValueError(f"unknown analysis parameter type {typ!r} in {item!r}")
+    return out
+
+
+def igorNum(s: str) -> float:
+    """Return *s* as a float, NaN for a non-number (Igor ``str2num``)."""
+    try:
+        return float(s)
+    except ValueError:
+        return float('nan')
 
 
 def stimsetFromWaves(

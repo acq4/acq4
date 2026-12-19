@@ -1,34 +1,46 @@
 """Stimset actions: run one MIES stimset, or a chain of them, on this pipette's clamp
-through StimsetRunner, storing into the current data directory and the cell's notebook."""
+through StimsetRunner, storing into the current data directory and the cell's notebook.
+
+Amplifier settings an analysis function asks for are undone automatically, and when
+depends on their scope:
+
+- Set scope: settings for one stimset only (e.g. PipetteInBath turning holding off,
+  Chirp's Bessel filter). Undone as soon as that stimset ends.
+- Run scope: settings MIES keeps for the rest of the cell. The one that matters is the
+  autobias target that X0NRMP (TrueRestingMembranePotential, "VM") measures: the IC
+  stimsets after it (Rheobase, Ramp, Chirp, ...) hold the cell at that target and check
+  their baseline against it. Run-scope settings last until the action that made them
+  returns -- one `run_stimset` or `run_stimset_chain` call -- and are then undone.
+
+Why per action: between actions the protocol moves the pipette through ACQ4 patch
+states (seal, break-in, reseal, ...), and each state sets the amplifier up as it needs
+and expects to find it as it left it, not with a stimset's leftover autobias.
+
+The consequence for protocols: stimsets that must share a run-scope setting have to run
+in one action. A later `run_stimset_chain("C2CHIRPA180503_DA_0", ...)` starts from the
+autobias target as it was before X0NRMP ran, so its baseline checks would compare the
+cell against the wrong voltage. Pass the later chains in ``then=`` instead:
+``run_stimset_chain(ctx, "X0NRMP_DA_0", "X7RampN3_DA_0",
+then=[("C2CHIRPA180503_DA_0", "C2CHIRPB180503_DA_0")])`` runs the chirps in the same run,
+at the target VM measured, and undoes it only when the whole call returns.
+"""
 
 from __future__ import annotations
 
-import contextlib
-import threading
-from pathlib import Path
-
 from acq4.util.allen_stimsets.notebook import Notebook
-from acq4.util.task import check_stop
+from acq4.util.task import check_stop, current_task
 
-from ..exceptions import OrchestrationError
-
-NOTEBOOK_FILENAME = "notebook.json"
-
-# Time allowed for a stopped runner to finish its sweep teardown before the action re-raises.
-_STOP_TIMEOUT = 30.0
+from .device import held_pressure
 
 
 def cell_notebook(ctx):
-    """Return this cell's stimset Notebook, creating it on first use.
+    """Return this cell's stimset Notebook, loaded from the current data directory.
 
-    Kept on ``ctx.stimset_notebook``. Created in the current data directory (the cell's,
-    at the start of a protocol) as ``notebook.json``, loading the file if it exists, so a
-    retried cell continues the same notebook.
+    The orchestrator makes the cell's directory current for its protocol, so this is
+    the cell's ``notebook.yaml``; a retried cell reloads it and continues the same
+    notebook. Loaded afresh on every call (each stimset action loads it once).
     """
-    if ctx.stimset_notebook is None:
-        cellDir = Path(ctx.manager.getCurrentDir().name())
-        ctx.stimset_notebook = Notebook(cellDir / NOTEBOOK_FILENAME)
-    return ctx.stimset_notebook
+    return Notebook(ctx.manager.getCurrentDir())
 
 
 def _loadStimsets(source):
@@ -38,6 +50,13 @@ def _loadStimsets(source):
     if source is None:
         return stimset.loadProductionStimsets()
     return stimset.loadStimsets(source)
+
+
+def _stopCheck(ctx):
+    """Return a callable that is True once this action's task is stopped or the
+    operator asked for the next cell. Built on, and polled from, the action's thread."""
+    task = current_task()
+    return lambda: (task is not None and task.is_stopped) or ctx.next_cell_requested()
 
 
 def _newRunner(ctx, source, test_pulse, param_overrides, functions=None):
@@ -54,72 +73,21 @@ def _newRunner(ctx, source, test_pulse, param_overrides, functions=None):
         paramOverrides=param_overrides,
         manager=ctx.manager,
         functions=functions,
+        stopCheck=_stopCheck(ctx),
     )
 
 
-def _runUntilDone(ctx, runner, fn, poll_interval=0.1):
-    """Call *fn* on a worker thread and return its result, polling for stop and next cell.
-
-    On Stopped or a flow signal, calls ``runner.stop()``, waits up to _STOP_TIMEOUT for
-    *fn* to return, then re-raises. Re-raises any exception *fn* raised.
-    """
-    done = threading.Event()
-    outcome = {}
-
-    def target():
-        try:
-            outcome["result"] = fn()
-        except BaseException as exc:
-            outcome["error"] = exc
-        finally:
-            done.set()
-
-    threading.Thread(target=target, name="StimsetRunner", daemon=True).start()
-    try:
-        while not done.wait(poll_interval):
-            check_stop()
-            if ctx.next_cell_requested():
-                ctx.next_cell()
-    except BaseException:
-        runner.stop()
-        if not done.wait(_STOP_TIMEOUT):
-            ctx.log(f"stimset runner still running {_STOP_TIMEOUT:.0f} s after stop")
-        raise
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["result"]
-
-
-@contextlib.contextmanager
-def _heldPressure(ctx, pressure):
-    """Hold *pressure* (Pa) from the regulator, then restore the previous source and value.
-
-    No-op for None. Raises OrchestrationError if the pipette has no pressure device.
-    """
-    if pressure is None:
-        yield
-        return
-    dev = ctx.pipette.pressureDevice
-    if dev is None:
-        raise OrchestrationError(
-            f"pressure was requested but {ctx.pipette.name()} has no pressureDevice"
-        )
-    source, previous = dev.getSource(), dev.getPressure()
-    dev.setPressure(source="regulator", pressure=pressure)
-    try:
-        yield
-    finally:
-        dev.setPressure(source=source, pressure=previous)
+def _raiseIfStopped(ctx) -> None:
+    """Raise Stopped, or the next-cell flow signal, if either ended the run early."""
+    check_stop()
+    if ctx.next_cell_requested():
+        ctx.next_cell()
 
 
 def _resultLines(name, result) -> list[str]:
     lines = [f"{name}: {'passed' if result.passed else 'FAILED'}"]
     lines += [f"  {key}: {value}" for key, value in result.values.items()]
     return lines
-
-
-def _saveNotebook(ctx) -> None:
-    cell_notebook(ctx).save()
 
 
 def run_stimset(
@@ -135,7 +103,13 @@ def run_stimset(
     """Run one stimset with its analysis function and return its SetResult.
 
     Blocks until the set ends. A failed set is returned, not raised; the caller decides.
-    Stopping the run or requesting the next cell stops the runner first.
+    The runner runs on this action's thread. Stopping the run or requesting the next
+    cell stops the current sweep early and ends the set (its data and notebook entries
+    are kept); then Stopped or the next-cell flow signal is raised.
+
+    Amplifier settings the stimset's analysis function requests are undone when this
+    call returns, run-scope ones (e.g. VM's autobias target) included; see the module
+    docstring for what that means for the stimsets that follow.
 
     Parameters
     ----------
@@ -164,11 +138,9 @@ def run_stimset(
 
             functions = {name: plainRecording(clamp_mode)}
         runner = _newRunner(ctx, source, test_pulse, param_overrides, functions)
-        try:
-            with _heldPressure(ctx, pressure):
-                result = _runUntilDone(ctx, runner, lambda: runner.runSet(name))
-        finally:
-            _saveNotebook(ctx)
+        with held_pressure(ctx.pipette, pressure, action_entry.name):
+            result = runner.runSet(name)
+        _raiseIfStopped(ctx)
         lines = _resultLines(name, result)
         action_entry.set_status(lines[0])
         action_entry.set_details("text", {"lines": lines})
@@ -189,9 +161,15 @@ def run_stimset_chain(
     """Run stimsets from *start* through *end* and return ``[(name, SetResult), ...]``.
 
     Chaining and where the chain stops are StimsetRunner.runChain's; results are in run
-    order. *then* lists further ``(start, end)`` chains run afterwards in the same run, so
-    run-scope amplifier settings (VM's autobias target) carry into them; a failed chain does not
-    skip them. Other behavior and parameters as for run_stimset(), without `pressure`.
+    order. *then* lists further ``(start, end)`` chains run afterwards in the same run; a
+    failed chain does not skip them.
+
+    Use *then* whenever a later chain depends on a run-scope setting an earlier one made:
+    all chains of one call share run-scope amplifier settings, and they are undone only
+    when the call returns. The production case is the chirps, which must run at the
+    autobias target X0NRMP (VM) measured, so they go in ``then`` of the X0NRMP..X7RampN3
+    chain rather than in a call of their own (see the module docstring). Other behavior
+    and parameters as for run_stimset(), without `pressure`.
     """
     chains = [(start, end), *then]
     title = " ; ".join(f"{s} -> {e}" if e is not None else f"from {s}" for s, e in chains)
@@ -199,10 +177,8 @@ def run_stimset_chain(
     with ctx.log_action(title, pausable=pausable) as action_entry:
         action_entry.set_status(f"running from {start}")
         runner = _newRunner(ctx, source, test_pulse, param_overrides)
-        try:
-            results = _runUntilDone(ctx, runner, lambda: runner.runChains(chains))
-        finally:
-            _saveNotebook(ctx)
+        results = runner.runChains(chains)
+        _raiseIfStopped(ctx)
         lines = []
         for setName, result in results:
             lines += _resultLines(setName, result)

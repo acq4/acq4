@@ -12,13 +12,15 @@ def plainRecording(
     clampMode: ClampMode, sampleInterval: float = DEFAULT_SAMPLE_INTERVAL
 ) -> type[AnalysisFunction]:
     """Return an AnalysisFunction class that plays every sweep at DAScale 1 in *clampMode* and passes."""
+    mode = clampMode
 
     class PlainRecording(AnalysisFunction):
         miesName = ''
         analysisType = 'PLAIN'
+        clampMode = mode
 
         def preSet(self) -> SetConfig:
-            return SetConfig(clampMode, sampleInterval)
+            return SetConfig(sampleInterval)
 
         def preSweep(self, setSweepIndex, layout) -> SweepConfig:
             return SweepConfig(1.0)
@@ -29,5 +31,4 @@ def plainRecording(
         def postSet(self) -> SetResult:
             return SetResult(True)
 
-    PlainRecording.clampMode = clampMode
     return PlainRecording

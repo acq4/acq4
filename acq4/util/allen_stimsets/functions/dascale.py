@@ -348,7 +348,6 @@ class DAScale(AnalysisFunction):
             self._values = [float(v) for v in self.param('DAScales')]
         self._setDAScale(limitCheck=False)
         return SetConfig(
-            clampMode='IC',
             sampleInterval=self.sampleInterval(),
             insertTestPulse=True,
             runAmplifier=AmplifierSettings(autobiasEnabled=True),

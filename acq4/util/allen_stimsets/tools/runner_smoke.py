@@ -35,6 +35,7 @@ IC_STIMSET = 'X1PS_SubThresh_DA_0'
 
 
 def passThrough(
+    clamp,
     mode,
     sampleInterval,
     numSweeps,
@@ -47,6 +48,7 @@ def passThrough(
     """Return an AnalysisFunction class that plays *numSweeps* sweeps and records what it saw.
 
     *mid* is {set sweep index: (time ms, action)}: midSweep returns action once data reaches time.
+    It also records *clamp*'s test pulse count before each sweep's ITI and after the sweep.
     """
     mid = mid or {}
 
@@ -58,7 +60,6 @@ def passThrough(
 
         def preSet(self):
             return SetConfig(
-                clampMode=mode,
                 sampleInterval=sampleInterval,
                 amplifier=amplifier or AmplifierSettings(),
                 runAmplifier=runAmplifier or AmplifierSettings(),
@@ -68,6 +69,7 @@ def passThrough(
             self.i = i
             self.acted = False
             self.calls = []
+            self.tpBefore = clamp._testPulseHistorySize
             return SweepConfig(dascale=dascale)
 
         def midSweep(self, data):
@@ -92,6 +94,8 @@ def passThrough(
                     'midSweepCalls': len(self.calls),
                     'partialCounts': [n for _, n in self.calls],
                     'mean': float(np.mean(valid)) if len(valid) else None,
+                    'testPulsesBefore': self.tpBefore,  # test pulses run so far, before the ITI
+                    'testPulsesAfter': clamp._testPulseHistorySize,
                 }
             )
             last = self.i + 1 >= numSweeps
@@ -101,6 +105,30 @@ def passThrough(
             return SetResult(passed=True)
 
     return PassThrough
+
+
+def storedRun(runDir) -> list[dict]:
+    """Return, per sweep of the stored run *runDir*, what the runner recorded in its ``.index``."""
+    keys = (
+        'stimset',
+        'sweep',
+        'iti',
+        'holding',
+        'earlyStop',
+        'commandZero',
+        'midSweep',
+        'numValid',
+    )
+    out = []
+    for setName in runDir.ls():
+        setDir = runDir[setName]
+        if not setDir.isDir():
+            continue
+        for sweepName in setDir.ls():
+            if setDir[sweepName].isDir():
+                info = setDir[sweepName].info()
+                out.append({k: info.get(k) for k in keys})
+    return out
 
 
 def ampState(clamp):
@@ -129,9 +157,9 @@ def run(man, clampName='Clamp1', storageDir=None, icDascale=20.0, vcIti=2.0, icI
         storageDir = man.getCurrentDir()
     notebook = Notebook()
     report = {'before': ampState(clamp)}
-    tpCounts = []
 
     vc = passThrough(
+        clamp,
         'VC',
         0.005,
         numSweeps=2,
@@ -139,6 +167,7 @@ def run(man, clampName='Clamp1', storageDir=None, icDascale=20.0, vcIti=2.0, icI
         iti=vcIti,
     )
     ic = passThrough(
+        clamp,
         'IC',
         0.02,
         numSweeps=3,
@@ -161,26 +190,22 @@ def run(man, clampName='Clamp1', storageDir=None, icDascale=20.0, vcIti=2.0, icI
         storageDir,
         manager=man,
         functions={VC_STIMSET: vc, IC_STIMSET: ic},
-        recordSecondary=True,
     )
-    runner.addListener(
-        lambda ev, info: (
-            tpCounts.append((ev, time.time(), clamp._testPulseHistorySize))
-            if ev in ('iti', 'sweepStarted', 'sweepFinished')
-            else None
-        )
-    )
+    runDirs = []
     for name, fn in [(VC_STIMSET, vc), (IC_STIMSET, ic)]:
         t0 = time.time()
+        before = set(storageDir.ls())
         result = runner.runSet(name)
+        (runName,) = set(storageDir.ls()) - before
         report[name] = {
             'passed': result.passed,
             'duration': time.time() - t0,
             'sweeps': list(fn.seen),
             'during': ampStateAfterSet(clamp),
         }
+        runDirs.append(storageDir[runName])
     report['after'] = ampState(clamp)
-    report['tpCounts'] = tpCounts
+    report['stored'] = [storedRun(d) for d in runDirs]
     report['notebook'] = [(r.sweep, r.stimset) for r in notebook.sweeps()]
     report['storage'] = storageDir.name()
     return report

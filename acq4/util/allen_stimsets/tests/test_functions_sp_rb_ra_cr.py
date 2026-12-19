@@ -1,4 +1,8 @@
-"""Tests for PSQ_SquarePulse, PSQ_Rheobase, PSQ_Ramp and PSQ_Chirp: synthetic cases and replay."""
+"""Tests for PSQ_SquarePulse, PSQ_Rheobase, PSQ_Ramp and PSQ_Chirp: synthetic cases and replay.
+
+The replays need the recorded cells on the Allen share (``//allen/programs/celltypes/production/...``)
+and skip outside the Allen network; the synthetic cases run anywhere.
+"""
 
 import dataclasses
 import math
@@ -35,11 +39,13 @@ from acq4.util.allen_stimsets.functions.rheobase import (
     Rheobase,
 )
 from acq4.util.allen_stimsets.functions.square_pulse import SPIKE_WITH_DASCALE_ZERO, SquarePulse
-from acq4.util.allen_stimsets.mies_nwb import UNKNOWN_MODE, MiesRecording, userKey
+from acq4.util.allen_stimsets.tools.mies_nwb import UNKNOWN_MODE, MiesRecording, userKey
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
-from acq4.util.allen_stimsets.replay import replayRecording
+from acq4.util.allen_stimsets.setdriver import SetDriver, bindFunction
+from acq4.util.allen_stimsets.tools.replay import replayRecording
 from acq4.util.allen_stimsets.stimset import EpochDef, StimsetDef, buildSweep
 
+from .synthetic_source import SyntheticSource
 from .test_mies_nwb import HUMAN_CELLS, MOUSE_CELLS, cellFile
 
 DT = 0.02  # ms, SamplingMultiplier 4
@@ -67,80 +73,45 @@ def context(target=TARGET_V):
 
 def makeFunction(cls, stimset, notebook=None, ctx=None):
     nb = Notebook() if notebook is None else notebook
-    fn = cls(stimset, stimset.params, nb, ctx or context())
-    fn.setRecord = nb.newSet(stimset.name, cls.analysisType)
-    return fn
+    return bindFunction(cls, stimset, stimset.params, nb, ctx or context())
 
 
 class SyntheticCell:
-    """Drives an analysis function with sweeps built from the stimset and a response model.
+    """Drives an analysis function with the runner's set driver on sweeps built from the stimset
+    and a response model.
 
     *response(dascale, t, command)* returns the membrane potential (mV) for sweep time *t* (ms).
     """
 
-    def __init__(self, fn, response, chunk=50.0, testPulse=None):
+    def __init__(self, fn, response, chunk=50.0):
         self.fn, self.response, self.chunk = fn, response, chunk
-        self.sweep = fn.notebook.nextSweepNumber()
-        self.testPulse = testPulse
-        self.log = []  # (dascale, midSweep actions, decision)
+        self.log = []  # (dascale, [(ms, midSweep action)], decision)
 
-    def runSweep(self, i):
+    def run(self, numSweeps=None):
+        """Run the set; *numSweeps* plays at most that many sweeps (default: the stimset's)."""
         fn = self.fn
-        cfgSet = self.setConfig
-        built = buildSweep(
-            fn.stimset, i, 1.0, cfgSet.sampleInterval, 'IC', None, cfgSet.userOnsetDelay
-        )
-        cfg = fn.preSweep(i, built.epochs)
-        sweep = buildSweep(
-            fn.stimset, i, cfg.dascale, cfgSet.sampleInterval, 'IC', None, cfgSet.userOnsetDelay
-        )
-        epochs = sweep.epochs.copy()
-        epochs.add(*cfg.userEpochs)
-        dt = sweep.sampleInterval
-        t = np.arange(len(sweep.command)) * dt
-        full = self.response(cfg.dascale, t, sweep.command)
-        data = np.full(len(full), np.nan)
-        command = sweep.command.copy()
-        actions = []
-        zeroedAt = None
-        step = int(round(self.chunk / dt))
-        n = 0
-        stopped = False
-        while n < len(full):
-            n = min(n + step, len(full))
-            data[:n] = full[:n]
-            if zeroedAt is not None:
-                data[:n] = self.response(cfg.dascale, t, command)[:n]
-            sd = SweepData(
-                self.sweep, 'IC', dt, data, command, n, epochs, cfg.dascale, False, zeroedAt
-            )
-            action = fn.midSweep(sd)
-            if action is not None:
-                actions.append((n * dt, action))
-            if isinstance(action, ZeroCommand):
-                zeroedAt = n * dt
-                command[n:] = 0.0
-            if isinstance(action, EarlyStop):
-                stopped = True
-                break
-        sd = SweepData(
-            self.sweep, 'IC', dt, data, command, n, epochs, cfg.dascale, stopped, zeroedAt
-        )
-        fn.notebook.addSweep(self.sweep, fn.setRecord.sci, cfg.dascale)
-        decision = fn.postSweep(sd)
-        fn.notebook.sweep(self.sweep).values.setdefault(Keys.SWEEP_QC, decision.sweepPassed)
-        self.sweep += 1
-        self.log.append((cfg.dascale, actions, decision))
-        return decision
+        driver = SetDriver(fn)
+        self.setConfig = driver.preSet()
+        dt = self.setConfig.sampleInterval
 
-    def run(self):
-        self.setConfig = self.fn.preSet()
-        for i in range(self.fn.stimset.numSweeps):
-            decision = self.runSweep(i)
-            if decision.action != 'continue':
-                break
-        self.result = self.fn.postSet()
-        self.fn.setRecord.values.setdefault(Keys.SET_QC, self.result.passed)
+        def build(i, dascale):
+            built = buildSweep(
+                fn.stimset, i, dascale, dt, 'IC', None, self.setConfig.userOnsetDelay
+            )
+            return built.command, built.epochs
+
+        def respond(planned):
+            t = np.arange(len(planned.command)) * dt
+            return self.response(planned.dascale, t, planned.command)
+
+        numSweeps = fn.stimset.numSweeps if numSweeps is None else numSweeps
+        source = SyntheticSource(fn.notebook, numSweeps, 'IC', dt, build, respond, self.chunk)
+        run = driver.runSweeps(source)
+        self.log = [
+            (s.planned.dascale, [(a.at, a.action) for a in s.actions], s.decision)
+            for s in run.sweeps
+        ]
+        self.result = run.result
         return self
 
     @property
@@ -264,6 +235,59 @@ def test_rheobase_zeroDAScale():
     assert cell.dascales == [10, 2]
     assert cell.actions == ['continue', 'abort']
     assert cell.fn.setRecord.values[LIMITED_RESOLUTION] and not cell.result.passed
+
+
+def assertSameValue(a, b):
+    """Assert *a* and *b* are equal and of the same types all the way down (NaN equals NaN).
+
+    numpy scalars and arrays on the *a* side count as the Python numbers and lists they hold.
+    """
+    if isinstance(a, np.generic):
+        a = a.item()
+    elif isinstance(a, np.ndarray):
+        a = a.tolist()
+    assert type(a) is type(b), (a, b)
+    if isinstance(a, dict):
+        assert set(a) == set(b)  # YAML stores keys sorted
+        for k in a:
+            assertSameValue(a[k], b[k])
+    elif isinstance(a, (list, tuple)):
+        assert len(a) == len(b)
+        for x, y in zip(a, b):
+            assertSameValue(x, y)
+    elif isinstance(a, float) and math.isnan(a):
+        assert math.isnan(b)
+    else:
+        assert a == b
+
+
+def test_rheobase_continues_from_a_reloaded_notebook(tmp_path):
+    """A retried cell continues the saved notebook: what SP and RB wrote reads back unchanged, and
+    Rheobase decides the same from the reloaded SquarePulse set as from the one in memory."""
+    from acq4.util import DataManager
+
+    cellDir = DataManager.getDirHandle(str(tmp_path), create=True)
+    nb = Notebook(cellDir)
+    sp = squareStimset('X2SP_Search_DA_0', 50, 3, 100, numSweeps=30)
+    SyntheticCell(makeFunction(SquarePulse, sp, nb), spikingAbove(232)).run()
+    nb.save()
+    reloaded = Notebook(cellDir)
+
+    rb = squareStimset('X3SP_Rheo_DA_0', 500, 3, 1100, 10, 'PSQ_Rheobase')
+    cells = [
+        SyntheticCell(makeFunction(Rheobase, rb, book), spikingAbove(232), chunk=100.0).run()
+        for book in (nb, reloaded)
+    ]
+    assert cells[0].dascales == cells[1].dascales == [240, 230]
+    assert cells[0].actions == cells[1].actions
+    assertSameValue(cells[0].fn.setRecord.values, cells[1].fn.setRecord.values)
+
+    nb.save()  # now with the RB set, whose AP crossings DAScale's AdaptiveSupra reads
+    again = Notebook(cellDir)
+    assert [s.sweep for s in again.sweeps()] == [s.sweep for s in nb.sweeps()]
+    for ours, back in zip(nb.sweeps() + nb.sets(), again.sweeps() + again.sets()):
+        assertSameValue(ours.values, back.values)
+    assert Keys.AP_CROSSINGS in again.sweeps('RB')[0].values
 
 
 def test_rheobase_needsSquarePulseResult():
@@ -491,8 +515,7 @@ def test_chirp_spikeModifierAppliedOnce():
     # 20 pA x 0.2 mV/pA = 4 mV trough: inside bounds; a spike in sweep 0 scales DAScale by 0.9
     cell = SyntheticCell(fn, chirpResponse(0.2, spikeSweeps=(0,), cell=holder), chunk=100.0)
     holder.append(cell)
-    cell.setConfig = fn.preSet()
-    decision = cell.runSweep(0)
+    decision = cell.run(numSweeps=1).log[0][2]
     assert not decision.sweepPassed and fn.nextDascale == 18  # round(20 x 0.9), once
     # later midSweep calls after the stop request do not apply it again
     actions = cell.log[0][1]

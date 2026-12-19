@@ -104,7 +104,6 @@ class VCQCFunction(AnalysisFunction):
         *amplifier* changes are restored at set end (auto calibrations are kept).
         """
         return SetConfig(
-            clampMode='VC',
             sampleInterval=self.sampleInterval(),
             amplifier=amplifier or AmplifierSettings(),
         )

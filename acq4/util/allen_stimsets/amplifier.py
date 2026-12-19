@@ -43,7 +43,7 @@ class AmplifierScope:
     def __init__(self, label: str):
         self.label = label
         self.entries: list[_Entry] = []
-        self.changes: list[dict] = []  # applied changes, for storage
+        self.applied: list[dict] = []  # applied changes, for storage
 
     def remember(self, kind: str, name: str, mode: Optional[str], value: Any) -> None:
         if not any(e.kind == kind and e.name == name and e.mode == mode for e in self.entries):
@@ -199,7 +199,7 @@ class AmplifierControl:
         self._logChange(scope, param, mode, before, self.clamp.getParam(param), auto=True)
 
     def _logChange(self, scope: AmplifierScope, name, mode, before, after, auto=False) -> None:
-        scope.changes.append(
+        scope.applied.append(
             {'name': name, 'mode': mode, 'before': before, 'after': after, 'auto': auto}
         )
         how = 'auto-set' if auto else 'set'

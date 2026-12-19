@@ -58,7 +58,7 @@ class Ramp(PatchSeqIC):
         self.checkStimsetLength(MIN_STIMSET_LENGTH)
         self.passes = 0
         self.acquired = 0
-        return SetConfig('IC', dt, runAmplifier=AmplifierSettings(autobiasEnabled=True))
+        return SetConfig(dt, runAmplifier=AmplifierSettings(autobiasEnabled=True))
 
     def preSweep(self, setSweepIndex, layout) -> SweepConfig:
         self.requireAutobiasTarget()

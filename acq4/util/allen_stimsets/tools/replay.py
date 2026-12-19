@@ -1,37 +1,35 @@
 """Offline replay of ported analysis functions over recorded MIES stimset cycles.
 
-The driver plays one recorded SCI (or a whole recording, in order) through an ``AnalysisFunction``
-the way the runner would: ``preSet``, then per sweep ``preSweep``, ``midSweep`` on growing partial data,
-``postSweep`` on the full recorded sweep, and ``postSet``. Data is always what MIES recorded; the
-function's requests (DAScale, EarlyStop, ZeroCommand, set end) are recorded and compared with the
-labnotebook.
+Plays one recorded SCI (or a whole recording, in order) through an ``AnalysisFunction`` with the
+runner's own set driver (`setdriver.SetDriver`), using the recorded sweeps as its sweep source. Data
+is always what MIES recorded; the function's requests (DAScale, EarlyStop, ZeroCommand, set end) are
+recorded and compared with the labnotebook. Validation tooling: needs recorded MIES NWB files.
 """
 
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 import numpy as np
 
-from .core import (
-    AbortSet,
+from ..core import (
     EarlyStop,
     Epoch,
     EpochTable,
     SetConfig,
     SetResult,
     SweepConfig,
-    SweepData,
+    SweepDecision,
+    ZeroCommand,
 )
-from .core import SweepDecision, ZeroCommand
-from .functions.base import AnalysisFunction, RunContext, functionFor
+from ..functions.base import AnalysisFunction, RunContext, functionFor
+from ..notebook import Notebook, SetRecord
+from ..setdriver import PlannedSweep, SetDriver, SweepRun, bindFunction
+from ..stimset import StimsetDef
 from .mies_nwb import LBN_PREFIX, UNKNOWN_MODE, MiesRecording, MiesSet, MiesSweep, userKey
-from .notebook import Keys, Notebook, SetRecord
-
-if TYPE_CHECKING:
-    from .stimset import StimsetDef
 
 # user-epoch name prefixes MIES adds during MID_SWEEP; a port cannot produce them in preSweep
 MID_SWEEP_EPOCH_PREFIXES = ('U_BLC',)
@@ -121,8 +119,8 @@ class SetComparison:
         if self.aborted is not None:
             out.append(f"aborted ({self.aborted}), MIES ran the set")
         if self.setConfig is not None:
-            if self.setConfig.clampMode != self.miesClampMode:
-                out.append(f"clamp mode {self.setConfig.clampMode} != MIES {self.miesClampMode}")
+            if self.function.clampMode != self.miesClampMode:
+                out.append(f"clamp mode {self.function.clampMode} != MIES {self.miesClampMode}")
             if not math.isclose(
                 self.setConfig.sampleInterval, self.miesSampleInterval, rel_tol=1e-9
             ):
@@ -169,7 +167,7 @@ def unscaledLayout(epochs: EpochTable, dascale: float) -> EpochTable:
     return EpochTable(out)
 
 
-def stimsetLookup(recording: MiesRecording, stimsets) -> Callable[[str], 'StimsetDef']:
+def stimsetLookup(recording: MiesRecording, stimsets) -> Callable[[str], StimsetDef]:
     """Return a name -> ``StimsetDef`` lookup.
 
     *stimsets*: 'nwb' (embedded stimsets via ``stimset.loadStimsets``), 'labnotebook'
@@ -179,7 +177,7 @@ def stimsetLookup(recording: MiesRecording, stimsets) -> Callable[[str], 'Stimse
         table = recording.stimsets()
         return table.__getitem__
     if stimsets == 'labnotebook':
-        cache: dict[str, 'StimsetDef'] = {}
+        cache: dict[str, StimsetDef] = {}
 
         def lookup(name: str):
             if name not in cache:
@@ -198,7 +196,7 @@ def stimsetLookup(recording: MiesRecording, stimsets) -> Callable[[str], 'Stimse
 def labnotebookContext(
     recording: MiesRecording,
     current: Callable[[], MiesSweep],
-    stimsets: Callable[[str], 'StimsetDef'],
+    stimsets: Callable[[str], StimsetDef],
 ) -> RunContext:
     """Return a ``RunContext`` reading autobias and holding from the labnotebook of ``current()``.
 
@@ -238,24 +236,21 @@ def replaySet(
     chunk : ms of new data per ``midSweep`` call; the last call has all recorded samples.
     stopTolerance : allowed |our EarlyStop time - MIES acquired time| in ms; defaults to *chunk*.
 
-    ``midSweep`` receives a new ``SweepData`` per call, but all calls of one sweep share one data buffer
-    that is filled in place. After an EarlyStop no further ``midSweep`` calls are made; after a
-    ZeroCommand ``commandZeroedAt`` is set but ``command`` stays as recorded. As in the runner, the
-    notebook sweep record (with the function's DAScale) is added after ``midSweep`` and before
-    ``postSweep``, and ``SweepQC``/``SetQC`` are filled from the decision/result when the function did not
-    set them. ``AbortSet`` ends the replay without ``postSet``.
+    The set runs through `setdriver.SetDriver`, so sequencing and notebook bookkeeping are the
+    runner's. The source feeds the recorded AD in *chunk* ms steps up to the last recorded sample;
+    ``postSweep`` gets every recorded sample, whatever the function requested: an EarlyStop ends the
+    ``midSweep`` calls but not the data, and after a ZeroCommand ``commandZeroedAt`` is the acquired
+    time at the request while ``command`` stays as recorded. ``SweepData.dascale`` is the recorded
+    DAScale; the notebook records the function's. An aborted set has ``aborted`` set and no
+    ``result``.
     """
     notebook = Notebook() if notebook is None else notebook
     cls = functionFor(mset.analysisFunction) if cls is None else cls
     lookup = stimsets if callable(stimsets) else stimsetLookup(recording, stimsets)
-    hs = mset.headstage
-    first = recording.sweep(mset.sweeps[0], hs)
-    state = {'current': first}
-    context = labnotebookContext(recording, lambda: state['current'], lookup)
-    stimset = lookup(mset.stimset)
-    numSweeps = recording.stimWaveNote(first.sweep, hs)['numSweeps']
+    source = _RecordedSource(recording, mset, chunk)
+    context = labnotebookContext(recording, lambda: source.current, lookup)
     miesName = mset.analysisFunction or cls.miesName
-
+    first = source.current
     cmp = SetComparison(
         mset=mset,
         miesName=miesName,
@@ -263,41 +258,40 @@ def replaySet(
         miesSampleInterval=first.sampleInterval,
         miesSetPassed=_miesSetPassed(recording, mset, miesName),
     )
-    af = cls(stimset, mset.params, notebook, context)
-    setRec = notebook.newSet(mset.stimset, cls.analysisType)
-    af.setRecord = setRec
-    cmp.function, cmp.setRecord = af, setRec
-    try:
-        cmp.setConfig = af.preSet()
-    except AbortSet as exc:
-        cmp.aborted = f"preSet: {exc}"
-        return cmp
+    af = bindFunction(cls, lookup(mset.stimset), mset.params, notebook, context, mset.stimset)
+    cmp.function, cmp.setRecord = af, af.setRecord
+    run = SetDriver(af).run(source)
+    cmp.setConfig = run.setConfig
+    cmp.unreplayed = mset.sweeps[len(run.sweeps) :]
+    if run.abort is not None:
+        i = run.abort.setSweepIndex
+        where = 'preSet' if i is None else f"preSweep {mset.sweeps[i]}"
+        cmp.aborted = f"{where}: {run.abort.reason}"
+    else:
+        cmp.result = run.result
 
     tol = chunk if stopTolerance is None else stopTolerance
-    for k, sweepNo in enumerate(mset.sweeps):
-        ms = recording.sweep(sweepNo, hs)
-        state['current'] = ms
-        planned = recording.plannedEpochs(sweepNo, hs)
-        try:
-            swCfg = af.preSweep(k, unscaledLayout(planned, ms.dascale))
-        except AbortSet as exc:
-            cmp.aborted = f"preSweep {sweepNo}: {exc}"
-            cmp.unreplayed = mset.sweeps[k:]
-            return cmp
-        epochs = planned.copy()
-        epochs.add(*swCfg.userEpochs)
-        sc = _feedSweep(af, ms, epochs, chunk)
-        notebook.addSweep(sweepNo, setRec.sci, swCfg.dascale)
-        sc.update(
-            sweepConfig=swCfg,
+    numSweeps = recording.stimWaveNote(first.sweep, mset.headstage)['numSweeps']
+    hs = mset.headstage
+    for k, sweep in enumerate(run.sweeps):
+        ms = recording.sweep(sweep.planned.sweep, hs)
+        comp = SweepComparison(
+            sweep=ms.sweep,
             setSweepIndex=ms.setSweepIndex,
             clampMode=ms.clampMode,
+            sweepConfig=sweep.planned.config,
             miesDascale=ms.dascale,
+            midSweepCalls=sweep.midSweepCalls,
+            earlyStop=sweep.earlyStop,
+            earlyStopAt=sweep.earlyStopAt,
+            zeroCommand=sweep.zeroCommand,
+            zeroCommandAt=sweep.zeroCommandAt,
             miesStoppedEarly=ms.stoppedEarly,
             miesAcquired=ms.acquiredDuration,
             stoppedByUser=ms.stoppedByUser,
+            decision=sweep.decision,
             miesSweepPassed=(
-                _bool(recording.setting(sweepNo, userKey(miesName, 'Sweep QC'), hs, UNKNOWN_MODE))
+                _bool(recording.setting(ms.sweep, userKey(miesName, 'Sweep QC'), hs, UNKNOWN_MODE))
                 if miesName in LBN_PREFIX
                 else None
             ),
@@ -306,35 +300,14 @@ def replaySet(
             dascaleRtol=dascaleRtol,
             stopTolerance=tol,
         )
-        full = SweepData(
-            sweep=sweepNo,
-            clampMode=ms.clampMode,
-            sampleInterval=ms.sampleInterval,
-            data=ms.data.copy(),
-            command=ms.command.copy(),
-            numValid=ms.numValid,
-            epochs=epochs,
-            dascale=ms.dascale,
-            stoppedEarly=ms.stoppedEarly,
-            commandZeroedAt=sc['zeroCommandAt'],
-        )
-        decision = af.postSweep(full)
-        notebook.sweep(sweepNo).values.setdefault(Keys.SWEEP_QC, decision.sweepPassed)
-        comp = SweepComparison(decision=decision, sweep=sweepNo, **sc)
-        comp.userEpochDiffs = _userEpochDiffs(recording, ms, swCfg.userEpochs)
+        comp.userEpochDiffs = _userEpochDiffs(recording, ms, sweep.planned.config.userEpochs)
         if ms.setSweepIndex != k:
             comp.notes.append(f"stimset sweep {ms.setSweepIndex} played as set sweep {k}")
-        if ms.clampMode != cmp.setConfig.clampMode:
+        if ms.clampMode != cls.clampMode:
             comp.notes.append(f"MIES clamp mode {ms.clampMode}")
         if ms.stoppedByUser:
             comp.notes.append("MIES DAQ stopped by user")
         cmp.sweeps.append(comp)
-        if decision.action != 'continue':
-            cmp.unreplayed = mset.sweeps[k + 1 :]
-            break
-
-    cmp.result = af.postSet()
-    setRec.values.setdefault(Keys.SET_QC, cmp.result.passed)
     return cmp
 
 
@@ -374,39 +347,72 @@ def replayRecording(
     return result
 
 
-def _feedSweep(af: AnalysisFunction, ms: MiesSweep, epochs: EpochTable, chunk: float) -> dict:
-    """Call ``midSweep`` on growing partial data; return the recorded requests as SweepComparison fields."""
-    dt = ms.sampleInterval
-    step = max(1, int(round(chunk / dt)))
-    recorded, command = ms.data, ms.command.copy()
-    buf = np.full(len(recorded), np.nan)
-    out = dict(
-        earlyStop=None, earlyStopAt=None, zeroCommand=None, zeroCommandAt=None, midSweepCalls=0
-    )
-    pos = 0
-    while pos < ms.numValid:
-        new = min(pos + step, ms.numValid)
-        buf[pos:new] = recorded[pos:new]
-        pos = new
-        partial = SweepData(
+class _RecordedSource:
+    """`setdriver.SweepSource` playing the recorded sweeps of one SCI, in order."""
+
+    def __init__(self, recording: MiesRecording, mset: MiesSet, chunk: float):
+        self.recording = recording
+        self.mset = mset
+        self.chunk = chunk
+        self.numSweeps = len(mset.sweeps)
+        self.current: MiesSweep = recording.sweep(mset.sweeps[0], mset.headstage)
+        self._planned: Optional[EpochTable] = None  # the current sweep's recorded layout
+
+    def layout(self, setSweepIndex: int) -> EpochTable:
+        """Make set sweep *setSweepIndex* current (the RunContext reads it) and return its layout."""
+        self.current = self.recording.sweep(self.mset.sweeps[setSweepIndex], self.mset.headstage)
+        ms = self.current
+        self._planned = self.recording.plannedEpochs(ms.sweep, ms.headstage)
+        return unscaledLayout(self._planned, ms.dascale)
+
+    def plan(self, setSweepIndex: int, config: SweepConfig) -> PlannedSweep:
+        ms = self.current
+        return PlannedSweep(
+            setSweepIndex=setSweepIndex,
+            config=config,
             sweep=ms.sweep,
             clampMode=ms.clampMode,
-            sampleInterval=dt,
-            data=buf,
-            command=command,
-            numValid=pos,
-            epochs=epochs,
+            sampleInterval=ms.sampleInterval,
+            data=np.full(ms.numPoints, np.nan),
+            command=ms.command.copy(),
+            epochs=self._planned.copy(),
             dascale=ms.dascale,
-            commandZeroedAt=out['zeroCommandAt'],
         )
-        action = af.midSweep(partial)
-        out['midSweepCalls'] += 1
-        if isinstance(action, EarlyStop):
-            out.update(earlyStop=action, earlyStopAt=pos * dt)
-            break
-        if isinstance(action, ZeroCommand) and out['zeroCommand'] is None:
-            out.update(zeroCommand=action, zeroCommandAt=pos * dt)
-    return out
+
+    @contextmanager
+    def acquire(self, sweep: PlannedSweep):
+        yield _RecordedAcquisition(self.current, sweep, self.chunk)
+
+    def sweepFinished(self, sweep: SweepRun) -> None:
+        pass
+
+
+class _RecordedAcquisition:
+    """`setdriver.Acquisition` of a recorded sweep: *chunk* ms more data per poll, as recorded."""
+
+    def __init__(self, ms: MiesSweep, sweep: PlannedSweep, chunk: float):
+        self.ms = ms
+        self.recorded = ms.data
+        self.sweep = sweep
+        self.step = max(1, int(round(chunk / ms.sampleInterval)))
+        self.pos = 0
+
+    def poll(self) -> tuple[int, bool]:
+        new = min(self.pos + self.step, self.ms.numValid)
+        self.sweep.data[self.pos : new] = self.recorded[self.pos : new]
+        self.pos = new
+        return new, new >= self.ms.numValid
+
+    def stopEarly(self, action: EarlyStop) -> None:
+        pass  # the recording is what it is; the request is compared with MIES's
+
+    def zeroCommand(self, action: ZeroCommand) -> float:
+        return self.pos * self.ms.sampleInterval
+
+    def finish(self) -> tuple[int, bool]:
+        n = self.ms.numValid
+        self.sweep.data[:n] = self.recorded[:n]
+        return n, self.ms.stoppedEarly
 
 
 def _userEpochDiffs(

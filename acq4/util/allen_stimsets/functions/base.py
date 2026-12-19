@@ -35,10 +35,11 @@ class RunContext:
     """Read-only rig state an analysis function may consult.
 
     Callables are evaluated when called, so they reflect settings applied earlier in the run.
+    ``commandLimit`` is fixed for the set: it depends only on the function's clamp mode.
     """
 
     autobiasTarget: Callable[[], Optional[float]]  # mV, also while autobias is off; None if unknown
-    holding: Callable[[], float]  # pA (IC) or mV (VC), current holding command
+    holding: Callable[[], float]  # pA (IC) or mV (VC), holding command in the function's mode
     commandLimit: float  # largest |command| the DA channel can output, pA (IC) / mV (VC)
     stimsets: Callable[
         [str], 'StimsetDef'
@@ -53,7 +54,8 @@ class AnalysisFunction:
     function never touches hardware or the notebook's other sets except through return values and reads.
 
     Subclasses set ``miesName`` (e.g. 'PSQ_DAScale'), ``analysisType`` (MIES prefix, e.g. 'DA') and
-    ``clampMode``, and register with ``@register``.
+    ``clampMode`` ('VC' or 'IC': every sweep of the set is played in it), and register with
+    ``@register``.
     """
 
     miesName: str = ''
@@ -67,7 +69,7 @@ class AnalysisFunction:
         self.params = params
         self.notebook = notebook
         self.context = context
-        self.setRecord: Optional[SetRecord] = None  # assigned by the runner before preSet
+        self.setRecord: Optional[SetRecord] = None  # assigned by setdriver.bindFunction
 
     def param(self, name: str, default: Any = _REQUIRED) -> Any:
         """Return analysis parameter *name*; AbortSet when absent and no *default* is given."""
@@ -140,6 +142,13 @@ class AnalysisFunction:
 
     def postSet(self) -> SetResult:
         raise NotImplementedError
+
+
+def requireClampMode(cls: type[AnalysisFunction]) -> str:
+    """Return ``cls.clampMode``; ValueError unless it is 'VC' or 'IC'."""
+    if cls.clampMode not in ('VC', 'IC'):
+        raise ValueError(f"{cls.__name__}.clampMode is {cls.clampMode!r}; must be 'VC' or 'IC'")
+    return cls.clampMode
 
 
 _registry: dict[str, type[AnalysisFunction]] = {}

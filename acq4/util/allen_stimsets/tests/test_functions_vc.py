@@ -1,4 +1,8 @@
-"""PB, SE and AR: replay against recorded MIES cells and synthetic edge cases."""
+"""PB, SE and AR: replay against recorded MIES cells and synthetic edge cases.
+
+The replays need the recorded cells on the Allen share (``//allen/programs/celltypes/production/...``)
+and skip outside the Allen network; the synthetic cases run anywhere.
+"""
 
 import dataclasses
 import math
@@ -8,17 +12,19 @@ import pytest
 from scipy.signal import lfilter
 
 from acq4.util.allen_stimsets import core, qc
-from acq4.util.allen_stimsets.core import MIN_SAMPLE_INTERVAL, AbortSet, EarlyStop, SweepData
+from acq4.util.allen_stimsets.core import MIN_SAMPLE_INTERVAL, EarlyStop, SweepData
 from acq4.util.allen_stimsets.functions import _vc_common as vc
 from acq4.util.allen_stimsets.functions.access_resistance_smoke import AccessResistanceSmoke
 from acq4.util.allen_stimsets.functions.base import RunContext, functionFor
 from acq4.util.allen_stimsets.functions.pipette_in_bath import PipetteInBath
 from acq4.util.allen_stimsets.functions.seal_evaluation import SealEvaluation
-from acq4.util.allen_stimsets.mies_nwb import UNKNOWN_MODE, MiesRecording, userKey
+from acq4.util.allen_stimsets.tools.mies_nwb import UNKNOWN_MODE, MiesRecording, userKey
 from acq4.util.allen_stimsets.notebook import ASYNC_QC_SKIPPED, Keys, Notebook
-from acq4.util.allen_stimsets.replay import replayRecording
+from acq4.util.allen_stimsets.setdriver import SetDriver, bindFunction
+from acq4.util.allen_stimsets.tools.replay import replayRecording
 from acq4.util.allen_stimsets.stimset import buildSweep, loadProductionStimsets
 
+from .synthetic_source import SyntheticSource
 from .test_mies_nwb import HUMAN_CELLS, MOUSE_CELLS, cellFile
 
 FUNCTIONS = {c.miesName: c for c in (PipetteInBath, SealEvaluation, AccessResistanceSmoke)}
@@ -209,57 +215,33 @@ class SetRun:
     sweeps: list
     result: object
     notebook: Notebook
+    abort: object  # setdriver.SetAbort or None
 
 
 def runSet(cls, stimset, params, response, chunk=50.0, stopAfter=None):
-    """Play *stimset* through *cls* like the runner: growing midSweep data, then postSweep, postSet.
+    """Play *stimset* through *cls* with the runner's set driver on synthetic sweeps.
 
     *response* gives the AD trace (pA) per sweep; *stopAfter* (ms) truncates acquisition (user stop).
     """
     nb = Notebook()
-    fn = cls(stimset, params, nb, _context({stimset.name: stimset}))
-    fn.setRecord = nb.newSet(stimset.name, cls.analysisType)
-    cfg = fn.preSet()
-    dt = cfg.sampleInterval
-    sweeps = []
-    for i in range(stimset.numSweeps):
-        layout = buildSweep(stimset, i, 1.0, dt, 'VC', TEST_PULSE).epochs
-        swCfg = fn.preSweep(i, layout)
-        built = buildSweep(stimset, i, swCfg.dascale, dt, 'VC', TEST_PULSE)
-        epochs = built.epochs.copy()
-        epochs.add(*swCfg.userEpochs)
-        full = response(i, built.command, dt, epochs)
-        n = len(full) if stopAfter is None else int(round(stopAfter / dt))
-        buf = np.full(len(full), np.nan)
-        sweepNo = nb.nextSweepNumber()
-        step = int(round(chunk / dt))
-        pos, stop = 0, None
-        while pos < n:
-            new = min(pos + step, n)
-            buf[pos:new] = full[pos:new]
-            pos = new
-            data = SweepData(sweepNo, 'VC', dt, buf, built.command, pos, epochs, swCfg.dascale)
-            action = fn.midSweep(data)
-            if isinstance(action, EarlyStop):
-                stop = action
-                break
-        data = SweepData(
-            sweepNo,
-            'VC',
-            dt,
-            buf.copy(),
-            built.command,
-            pos,
-            epochs,
-            swCfg.dascale,
-            pos < len(full),
-        )
-        rec = nb.addSweep(sweepNo, fn.setRecord.sci, swCfg.dascale)
-        decision = fn.postSweep(data)
-        sweeps.append(SweepRun(data, stop, decision, rec.values))
-        if decision.action != 'continue':
-            break
-    return SetRun(fn, cfg, sweeps, fn.postSet(), nb)
+    fn = bindFunction(cls, stimset, params, nb, _context({stimset.name: stimset}))
+    driver = SetDriver(fn)
+    cfg = driver.preSet()
+    if cfg is not None:
+        dt = cfg.sampleInterval
+
+        def build(i, dascale):
+            built = buildSweep(stimset, i, dascale, dt, 'VC', TEST_PULSE)
+            return built.command, built.epochs
+
+        def respond(planned):
+            return response(planned.setSweepIndex, planned.command, dt, planned.epochs)
+
+        source = SyntheticSource(nb, stimset.numSweeps, 'VC', dt, build, respond, chunk, stopAfter)
+        driver.runSweeps(source)
+    run = driver.outcome
+    sweeps = [SweepRun(s.sweepData(), s.earlyStop, s.decision, s.record.values) for s in run.sweeps]
+    return SetRun(fn, cfg, sweeps, run.result, nb, run.abort)
 
 
 def _replaceEpoch(stimset, i, **changes):
@@ -295,7 +277,6 @@ def test_registered():
 
 def test_pbPasses(pbStimset):
     run = runSet(PipetteInBath, pbStimset, dict(pbStimset.params), resistor(7.0, noise=1.0))
-    assert run.setConfig.clampMode == 'VC'
     assert run.setConfig.sampleInterval == MIN_SAMPLE_INTERVAL
     assert run.setConfig.amplifier.changes() == {'holdingEnabled': False, 'pipetteOffset': 'auto'}
     assert run.setConfig.runAmplifier.changes() == {}
@@ -392,18 +373,27 @@ def test_pbInvalidParams(pbStimset, change):
             params.pop(k)
         else:
             params[k] = v
-    with pytest.raises(AbortSet):
-        runSet(PipetteInBath, pbStimset, params, resistor(7.0))
+    assert runSet(PipetteInBath, pbStimset, params, resistor(7.0)).abort is not None
 
 
 def test_pbStimsetChecks(pbStimset):
     params = dict(pbStimset.params)
-    with pytest.raises(AbortSet):  # pre-pulse baseline must be in [500, 1000) ms
-        runSet(PipetteInBath, _replaceEpoch(pbStimset, 0, duration=1000.0), params, resistor(7.0))
-    with pytest.raises(AbortSet):  # TP pulse epoch with zero amplitude
-        runSet(PipetteInBath, _replaceEpoch(pbStimset, 5, amplitude=0.0), params, resistor(7.0))
-    with pytest.raises(AbortSet):  # 4 TPs need 14 epochs
-        runSet(PipetteInBath, pbStimset, dict(params, NumberOfTestpulses=4), resistor(7.0))
+    assert (
+        runSet(
+            PipetteInBath, _replaceEpoch(pbStimset, 0, duration=1000.0), params, resistor(7.0)
+        ).abort
+        is not None
+    )  # pre-pulse baseline must be in [500, 1000) ms
+    assert (
+        runSet(
+            PipetteInBath, _replaceEpoch(pbStimset, 5, amplitude=0.0), params, resistor(7.0)
+        ).abort
+        is not None
+    )  # TP pulse epoch with zero amplitude
+    assert (
+        runSet(PipetteInBath, pbStimset, dict(params, NumberOfTestpulses=4), resistor(7.0)).abort
+        is not None
+    )  # 4 TPs need 14 epochs
 
 
 def test_pbTwoTestpulses(pbStimset):
@@ -502,8 +492,7 @@ def test_seInvalid(seStimset, change):
             params.pop(k)
         else:
             params[k] = v
-    with pytest.raises(AbortSet):
-        runSet(SealEvaluation, seStimset, params, resistor(2000.0))
+    assert runSet(SealEvaluation, seStimset, params, resistor(2000.0)).abort is not None
 
 
 def test_seRmsThresholdUpTo100(seStimset):
@@ -513,8 +502,7 @@ def test_seRmsThresholdUpTo100(seStimset):
 
 def test_seNeeds22Epochs(seStimset):
     short = dataclasses.replace(seStimset, epochs=seStimset.epochs[:21])
-    with pytest.raises(AbortSet):
-        runSet(SealEvaluation, short, dict(seStimset.params), resistor(2000.0))
+    assert runSet(SealEvaluation, short, dict(seStimset.params), resistor(2000.0)).abort is not None
 
 
 # ---- AR
@@ -584,8 +572,10 @@ def test_arRatioParam(arStimset):
     assert runSet(AccessResistanceSmoke, arStimset, params, cell(10.0, 300.0, 0.05)).result.passed
     for bad in (float('nan'), -1):
         params = dict(arStimset.params, MaxAccessToSteadyStateResistanceRatio=bad)
-        with pytest.raises(AbortSet):
-            runSet(AccessResistanceSmoke, arStimset, params, cell(10.0, 300.0, 0.05))
+        assert (
+            runSet(AccessResistanceSmoke, arStimset, params, cell(10.0, 300.0, 0.05)).abort
+            is not None
+        )
 
 
 @pytest.mark.parametrize(
@@ -605,8 +595,9 @@ def test_arInvalidParams(arStimset, change):
             params.pop(k)
         else:
             params[k] = v
-    with pytest.raises(AbortSet):
-        runSet(AccessResistanceSmoke, arStimset, params, cell(10.0, 300.0, 0.05))
+    assert (
+        runSet(AccessResistanceSmoke, arStimset, params, cell(10.0, 300.0, 0.05)).abort is not None
+    )
 
 
 def test_belowLimit():

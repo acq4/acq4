@@ -1,3 +1,9 @@
+"""Tests for the offline replay (``tools.replay``) of analysis functions over recorded MIES cells.
+
+Needs the recorded cells on the Allen share (``//allen/programs/celltypes/production/...``):
+outside the Allen network these tests skip, except `test_unscaledLayout`.
+"""
+
 import numpy as np
 import pytest
 
@@ -13,9 +19,9 @@ from acq4.util.allen_stimsets.core import (
     ZeroCommand,
 )
 from acq4.util.allen_stimsets.functions.base import AnalysisFunction
-from acq4.util.allen_stimsets.mies_nwb import MiesRecording
+from acq4.util.allen_stimsets.tools.mies_nwb import MiesRecording
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
-from acq4.util.allen_stimsets.replay import replayRecording, replaySet, unscaledLayout
+from acq4.util.allen_stimsets.tools.replay import replayRecording, replaySet, unscaledLayout
 
 from .test_mies_nwb import cellFile
 
@@ -43,7 +49,7 @@ class DummyDA(AnalysisFunction):
 
     def preSet(self):
         self.calls, self.layouts, self.posts = [], [], []
-        return SetConfig('IC', MIN_SAMPLE_INTERVAL * self.param('SamplingMultiplier'))
+        return SetConfig(MIN_SAMPLE_INTERVAL * self.param('SamplingMultiplier'))
 
     def preSweep(self, i, layout):
         self.layouts.append(layout)

@@ -221,7 +221,6 @@ class Chirp(PatchSeqIC):
         if not p('AmpBesselFilterRestore', 1):
             setAmp, runAmp.besselFilter = AmplifierSettings(), lpf
         return SetConfig(
-            'IC',
             dt,
             userOnsetDelay=p('UserOnsetDelay', 0.0),
             amplifier=setAmp,

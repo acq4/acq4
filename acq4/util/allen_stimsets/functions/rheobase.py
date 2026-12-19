@@ -66,7 +66,7 @@ class Rheobase(PatchSeqIC):
         self.exceeded = False
         self.limitedResolution = False
         self.setRecord.values[INITIAL_SCALE] = final
-        return SetConfig('IC', dt, runAmplifier=AmplifierSettings(autobiasEnabled=True))
+        return SetConfig(dt, runAmplifier=AmplifierSettings(autobiasEnabled=True))
 
     def preSweep(self, setSweepIndex, layout) -> SweepConfig:
         self.requireAutobiasTarget()
