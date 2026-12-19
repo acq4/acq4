@@ -29,6 +29,7 @@ from ._patchseq import (
     lastSetValue,
 )
 from .base import register
+from .dascale import SUB, lastPassingDAScaleSet
 
 # notebook values
 RESISTANCE = 'InputResistance'  # MOhm, set: DA Sub resistance the initial DAScale comes from
@@ -201,9 +202,7 @@ class Chirp(PatchSeqIC):
             if self.operator not in ('+', '*'):
                 raise AbortSet(f"{self.miesName}: DAScaleOperator {self.operator!r} not '+' or '*'")
 
-        sub = self.notebook.lastPassingSet(
-            'DA', lambda s: s.values.get(Keys.OPERATION_MODE) == 'Sub'
-        )
+        sub = lastPassingDAScaleSet(self.notebook, SUB)
         resistance = (
             None if sub is None else lastSetValue(sub, self.notebook, Keys.RESISTANCE_FROM_FIT)
         )

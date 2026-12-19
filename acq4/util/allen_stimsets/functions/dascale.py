@@ -58,6 +58,13 @@ MAX_DASCALE_NORM = 'MaxNormDAScaleStep'  # pA/Hz
 NEG_SLOPE_FILLIN = 'NegSlopeFillin'  # bool
 
 SUB, SUPRA, ADAPTIVE = 'Sub', 'Supra', 'AdaptiveSupra'
+
+
+def lastPassingDAScaleSet(notebook: Notebook, mode: str) -> Optional[SetRecord]:
+    """Return the newest passing DAScale set run in operation *mode* (SUB, SUPRA, ...), or None."""
+    return notebook.lastPassingSet('DA', lambda s: s.values.get(Keys.OPERATION_MODE) == mode)
+
+
 RHEOBASE_MIN_PULSE = 500.0  # ms, PSQ_RHEOBASE_DURATION
 MIN_STIMSET_LENGTH = 3 * qc.BL_CHUNK_LENGTH  # ms
 MAX_FREQ_OFFSET = 2.0  # %, PSQ_DS_MAX_FREQ_OFFSET
@@ -602,9 +609,7 @@ class DAScale(AnalysisFunction):
         RhSuAd: passing-baseline sweeps of the newest passing long-pulse RB set, passing sweeps of
         the newest passing Supra set, and passing sweeps of qualifying failed adaptive sets.
         """
-        supraSet = self.notebook.lastPassingSet(
-            'DA', lambda s: s.values.get(Keys.OPERATION_MODE) == SUPRA
-        )
+        supraSet = lastPassingDAScaleSet(self.notebook, SUPRA)
         if supraSet is None:
             raise AbortSet(f"{self.miesName}: no passing Supra DAScale set")
         rb = lastPassingLongRheobaseSweep(self.notebook)
