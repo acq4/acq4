@@ -148,7 +148,7 @@ def lastPassingLongRheobaseSweep(
     Older passing long-pulse sets are searched when a set has no spiking sweep. None if none.
     """
     for s in reversed(notebook.sets('RB')):
-        if not s.values.get(Keys.SET_QC):
+        if not s.passed:
             continue
         dur = s.values.get(Keys.PULSE_DURATION)
         if dur is None or dur < minDuration:
@@ -158,14 +158,6 @@ def lastPassingLongRheobaseSweep(
             if rec.values.get(Keys.SPIKE_DETECT):
                 return rec
     return None
-
-
-def lastPassingDAScaleSet(notebook: Notebook, mode: str) -> Optional[SetRecord]:
-    """Return the newest DA set in operation *mode* with a passing set QC, or None."""
-    return notebook.lastSet(
-        'DA',
-        lambda s: bool(s.values.get(Keys.SET_QC)) and s.values.get(Keys.OPERATION_MODE) == mode,
-    )
 
 
 def g15(v: float) -> float:
@@ -435,7 +427,7 @@ class DAScale(AnalysisFunction):
         """Set the next sweep's DAScale from the list entry at the current index.
 
         With *limitCheck*, a DAScale out of range for the next stimset sweep sets ``_oor`` instead
-        (not checked after the stimset's last sweep, `outOfRange`).
+        (not checked after the stimset's last sweep, `nextSweepOutOfRange`).
         """
         if self.mode == ADAPTIVE:
             values = [parseFuture(e)[1] for e in self._future]
@@ -445,7 +437,7 @@ class DAScale(AnalysisFunction):
             return
         v = values[self._index] * (1 + self._modifier)
         dascale = v + self._offset if self._operator == '+' else v * self._offset
-        if limitCheck and self.outOfRange(dascale, self._setSweepIndex):
+        if limitCheck and self.nextSweepOutOfRange(dascale, self._setSweepIndex):
             self._oor = True
             return
         self._dascale = float(dascale)
@@ -610,7 +602,9 @@ class DAScale(AnalysisFunction):
         RhSuAd: passing-baseline sweeps of the newest passing long-pulse RB set, passing sweeps of
         the newest passing Supra set, and passing sweeps of qualifying failed adaptive sets.
         """
-        supraSet = lastPassingDAScaleSet(self.notebook, SUPRA)
+        supraSet = self.notebook.lastPassingSet(
+            'DA', lambda s: s.values.get(Keys.OPERATION_MODE) == SUPRA
+        )
         if supraSet is None:
             raise AbortSet(f"{self.miesName}: no passing Supra DAScale set")
         rb = lastPassingLongRheobaseSweep(self.notebook)
@@ -658,7 +652,7 @@ class DAScale(AnalysisFunction):
             if (
                 s.analysisType == 'DA'
                 and s.values.get(Keys.OPERATION_MODE) == ADAPTIVE
-                and not s.values.get(Keys.SET_QC, False)
+                and not s.passed
                 and s.values.get(PARAMS) == dict(self.params)
             ):
                 t0 = self.notebook.sweep(s.sweeps[0]).values.get(AUTOBIAS_TARGET)

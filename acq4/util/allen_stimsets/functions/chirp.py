@@ -29,7 +29,6 @@ from ._patchseq import (
     lastSetValue,
 )
 from .base import register
-from .dascale import lastPassingDAScaleSet
 
 # notebook values
 RESISTANCE = 'InputResistance'  # MOhm, set: DA Sub resistance the initial DAScale comes from
@@ -202,7 +201,9 @@ class Chirp(PatchSeqIC):
             if self.operator not in ('+', '*'):
                 raise AbortSet(f"{self.miesName}: DAScaleOperator {self.operator!r} not '+' or '*'")
 
-        sub = lastPassingDAScaleSet(self.notebook, 'Sub')
+        sub = self.notebook.lastPassingSet(
+            'DA', lambda s: s.values.get(Keys.OPERATION_MODE) == 'Sub'
+        )
         resistance = (
             None if sub is None else lastSetValue(sub, self.notebook, Keys.RESISTANCE_FROM_FIT)
         )
@@ -266,7 +267,7 @@ class Chirp(PatchSeqIC):
     def _setNext(self, dascale: float) -> bool:
         """Make *dascale* (pA, rounded) the next sweep's DAScale unless it fails the limit check."""
         new = float(igorRound(dascale))
-        self.oor = self.outOfRange(new, self.sweepIndex)
+        self.oor = self.nextSweepOutOfRange(new, self.sweepIndex)
         if not self.oor:
             self.nextDascale = new
         return not self.oor
@@ -405,7 +406,7 @@ class Chirp(PatchSeqIC):
         if passed:
             target = None
             if self.param('UseTrueRestingMembranePotentialVoltage', 1):
-                vm = self.lastPassingSet('VM')
+                vm = self.notebook.lastPassingSet('VM')
                 if vm is not None:
                     target = lastSetValue(vm, self.notebook, Keys.FULL_AVERAGE)
             if target is None:

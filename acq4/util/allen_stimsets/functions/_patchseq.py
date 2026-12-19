@@ -14,7 +14,7 @@ import numpy as np
 
 from .. import qc
 from ..core import EpochTable, SweepData, truncPoints
-from ..notebook import Keys, SetRecord
+from ..notebook import SetRecord
 from .base import AnalysisFunction
 
 STEP_SIZE = 'StepSize'  # pA; SP: step after this sweep's update, RB: this sweep's step
@@ -102,10 +102,3 @@ class PatchSeqIC(AnalysisFunction):
             self._pulseCache = cached = (key, dur)
         return cached[1]
 
-    def lastPassingSet(self, analysisType: str, where=None) -> Optional[SetRecord]:
-        """Return the newest set of *analysisType* with a true set value ``SET_QC`` that matches
-        *where*."""
-        return self.notebook.lastSet(
-            analysisType,
-            where=lambda s: bool(s.values.get(Keys.SET_QC)) and (where is None or where(s)),
-        )

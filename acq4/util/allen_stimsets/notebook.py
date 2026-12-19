@@ -52,6 +52,12 @@ class SetRecord:
     sweeps: list[int] = field(default_factory=list)
     values: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def passed(self) -> bool:
+        """The set QC (``Keys.SET_QC``), written by the set driver at the set's end; False while
+        the set runs."""
+        return bool(self.values.get(Keys.SET_QC))
+
 
 class Notebook:
     """Append-only sweep and set records for one cell, optionally saved in a DataManager directory.
@@ -139,6 +145,12 @@ class Notebook:
         """Return the newest set of *analysisType* matching *where*, or None."""
         found = self.sets(analysisType, where=where)
         return found[-1] if found else None
+
+    def lastPassingSet(
+        self, analysisType: str, where: Optional[Callable[[SetRecord], bool]] = None
+    ) -> Optional[SetRecord]:
+        """Return the newest passed set of *analysisType* matching *where*, or None."""
+        return self.lastSet(analysisType, lambda s: s.passed and (where is None or where(s)))
 
     def lastSweepWith(self, key: str, analysisType: Optional[str] = None) -> Optional[SweepRecord]:
         """Return the newest sweep that has a value for *key*, or None (MIES GetLastSweepWithSetting)."""

@@ -77,7 +77,7 @@ class SquarePulse(PatchSeqIC):
                 self.step = STEP_UP_SMALL
             newScale = x + self.step
 
-        oor = None if newScale is None else self.outOfRange(newScale, self.sweepIndex)
+        oor = None if newScale is None else self.nextSweepOutOfRange(newScale, self.sweepIndex)
         if newScale is not None and not oor:
             self.nextDascale = newScale
         if oor:

@@ -154,19 +154,12 @@ class AnalysisFunction:
             raise AbortSet(f"{self.miesName}: autobias target is {target}")
         return target
 
-    def dascaleOutOfRange(self, dascale: float, setSweepIndex: int) -> bool:
-        """Return whether *dascale* fails the DAC limit check for stimset sweep *setSweepIndex*."""
-        lo, hi = self.stimset.extremes(setSweepIndex)
-        return qc.dascaleOutOfRange(
-            dascale, lo, hi, self.context.commandLimit, self.context.holding()
-        )
-
     def isLastSweep(self, setSweepIndex: int) -> bool:
         """Return whether *setSweepIndex* is the stimset's last sweep."""
         return setSweepIndex >= self.stimset.numSweeps - 1
 
-    def outOfRange(self, dascale: float, setSweepIndex: int) -> Optional[bool]:
-        """Return whether *dascale* fails the limit check for the sweep after *setSweepIndex*.
+    def nextSweepOutOfRange(self, dascale: float, setSweepIndex: int) -> Optional[bool]:
+        """Return whether *dascale* fails the DAC limit check on the sweep after *setSweepIndex*.
 
         Returns None (not checked) when *setSweepIndex* is the stimset's last sweep, as MIES does.
         For Chirp this is a deliberate deviation (``functions`` DEVIATIONS D3): MIES's last-sweep
@@ -174,7 +167,10 @@ class AnalysisFunction:
         """
         if self.isLastSweep(setSweepIndex):
             return None
-        return self.dascaleOutOfRange(dascale, setSweepIndex + 1)
+        lo, hi = self.stimset.extremes(setSweepIndex + 1)
+        return qc.dascaleOutOfRange(
+            dascale, lo, hi, self.context.commandLimit, self.context.holding()
+        )
 
     def baselineQC(self, **thresholds) -> qc.BaselineQC:
         """Return a BaselineQC with the ``BaselineRMS*Threshold`` and ``BaselineTargetVThreshold``

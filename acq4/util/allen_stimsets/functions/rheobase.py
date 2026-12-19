@@ -137,7 +137,7 @@ class Rheobase(PatchSeqIC):
         if diff > MAX_DASCALE_DIFF or isClose(diff, MAX_DASCALE_DIFF):
             self.exceeded = True
             return self._end(usable, False, 'abort', f"DAScale {x:g} pA exceeds the allowed range")
-        oor = self.outOfRange(x, self.sweepIndex)
+        oor = self.nextSweepOutOfRange(x, self.sweepIndex)
         if oor is not None:
             values[Keys.DASCALE_OUT_OF_RANGE] = oor
         if oor:

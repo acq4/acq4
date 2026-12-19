@@ -29,9 +29,9 @@ D2. Chirp evaluates bounds over the chirp cycles only (``chirp.Chirp.midSweep``)
     (and its pulse duration differs by DAC rounding of that DAScale).
 
 D3. Chirp runs the DAScale limit check on every sweep but the stimset's last
-    (``base.AnalysisFunction.outOfRange``). MIES: the last-sweep test reads the previous set's
-    sweep count, so it can skip the check on a sweep that is not the last. Port: uses this set's
-    stimset sweep index. Why: a DAScale beyond the DAC range must not be played. Fires in cell
+    (``base.AnalysisFunction.nextSweepOutOfRange``). MIES: the last-sweep test reads the previous
+    set's sweep count, so it can skip the check on a sweep that is not the last. Port: uses this
+    set's stimset sweep index. Why: a DAScale beyond the DAC range must not be played. Fires in cell
     1544261931, C2CHIRPB180503_DA_0 (SCI 4309349), sweep 72: checked (in range) where MIES did
     not check; there the decision is the same, elsewhere an out-of-range DAScale ends the set.
 
