@@ -129,7 +129,7 @@ class LaserTaskGui(DAQGenericTaskGui):
     def restoreState(self, state):
         """Restore the state of the widget from a dictionary previously generated using saveState"""
         return DAQGenericTaskGui.restoreState(self, state['daqState'])
-    
+
     def describe(self, params=None):
         state = self.saveState()
         ps = state['daqState']['channels']['power']
@@ -151,12 +151,9 @@ class LaserTaskGui(DAQGenericTaskGui):
         """Return a cmd dictionary suitable for passing to LaserTask."""
         
         ## Params looks like: {'amp': 7} where 'amp' is the name of a sequence parameter, and 7 is the 7th value in the list of 'amp'
-        for k,v in params.items():
-            if k.startswith('power.'):
-                del params[k]
-                params[k[6:]] = v
+        params = {(k[6:] if k.startswith('power.') else k): v for k, v in (params or {}).items()}
         rate = self.powerWidget.rate
-        wave = self.powerWidget.getSingleWave(params)
+        wave, stim = self.powerWidget.getSingleWaveAndStimulus(params)
         rawCmds = self.getChannelCmds(wave, rate)
         
         ### structure task in DAQGeneric-compatible way
@@ -167,6 +164,8 @@ class LaserTaskGui(DAQGenericTaskGui):
             
         cmd['powerWaveform'] = wave  ## just to allow the device task to store this data
         cmd['ignorePowerWaveform'] = True
+        if stim is not None:
+            cmd['stimulus'] = stim
         return  cmd
     
     def getChannelCmds(self, powerWave, rate):

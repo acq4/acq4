@@ -501,11 +501,13 @@ class DAQGenericTask(DeviceTask):
             if self.dev._DGConfig[ch]['type'] in ['ao', 'do']:
                 daqState[ch]['holding'] = self.holdingVals[ch]
 
-        protInfo = self._DAQCmd.copy()  ## copy everything but the command arrays and low-level configuration info
-        for ch in protInfo:
-            protInfo[ch] = protInfo[ch].copy()
-            protInfo[ch].pop('command', None)
-            protInfo[ch].pop('lowLevelConf', None)
+        ## copy everything but the command arrays and low-level configuration info
+        protInfo = {}
+        for ch, chCmd in self._DAQCmd.items():
+            chInfo = {k: v for k, v in chCmd.items() if k not in ('command', 'lowLevelConf')}
+            if 'stimulus' in chInfo:
+                chInfo['stimulus'] = chInfo['stimulus'].save()
+            protInfo[ch] = chInfo
 
         return {'DAQ': daqState, 'Protocol': protInfo}
 

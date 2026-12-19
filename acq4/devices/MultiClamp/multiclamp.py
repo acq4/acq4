@@ -691,8 +691,9 @@ class MultiClampTask(DeviceTask):
 
         info = {'ClampState': self.state, 'DAQ': daqState}
         taskInfo = self.cmd.copy()
-        if 'command' in taskInfo:
-            del taskInfo['command']
+        taskInfo.pop('command', None)
+        if 'stimulus' in taskInfo:
+            taskInfo['stimulus'] = taskInfo['stimulus'].save()
         info['Protocol'] = taskInfo
         info['startTime'] = next(iter(infos.values()))['startTime']
         return info

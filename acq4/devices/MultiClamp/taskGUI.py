@@ -136,6 +136,9 @@ class MultiClampTaskGui(TaskGui):
         self.timeVals = numpy.linspace(0, float(self.numPts)/self.rate, self.numPts)
         self.updateWaves()
         
+    def sequenceRenames(self):
+        return self.ui.waveGeneratorWidget.sequenceRenames()
+
     def listSequence(self):
         return self.ui.waveGeneratorWidget.listSequences()
 
@@ -229,24 +232,28 @@ class MultiClampTaskGui(TaskGui):
             task['secondaryGain'] = state['secondaryGainSpin']
         if mode != 'I=0':
             ## Must scale command to V or A before sending to task system.
-            wave = self.getSingleWave(params)
+            wave, stim = self.getSingleWaveAndStimulus(params)
             if wave is not None:
                 task['command'] = wave
+                if stim is not None:
+                    task['stimulus'] = stim
             if state['holdingCheck']:
                 task['holding'] = state['holdingSpin']
         #print "Task:", task
         return task
     
     def getSingleWave(self, params=None):
-        state = self.stateGroup.state()
-        h = state['holdingSpin']
-        self.ui.waveGeneratorWidget.setOffset(h)
         ## waveGenerator generates values in V or A
-        wave = self.ui.waveGeneratorWidget.getSingle(self.rate, self.numPts, params)
-        
-        if wave is None:
-            return None
-        return wave
+        return self._applyHoldingOffset().getSingle(self.rate, self.numPts, params)
+
+    def getSingleWaveAndStimulus(self, params=None):
+        """Return ``(waveform, Stimulus or None)`` for sequence point *params*, offset by the holding value."""
+        return self._applyHoldingOffset().getSingleAndStimulus(self.rate, self.numPts, params)
+
+    def _applyHoldingOffset(self):
+        """Set the wave generator's offset to the current holding value; return the generator."""
+        self.ui.waveGeneratorWidget.setOffset(self.stateGroup.state()['holdingSpin'])
+        return self.ui.waveGeneratorWidget
         
         
     def getMode(self):
