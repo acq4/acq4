@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import threading
-
 import numpy as np
 from gentletask import check_stop
 from pyqtgraph import disconnect
@@ -18,7 +16,7 @@ class CellAttachedState(PatchPipetteState):
 
     - automatically transition to 'break in' after a delay
     - monitor for spontaneous break-in or loss of attached cell
-    - or, once held (see `hold`), do neither until another state is set
+    - or, with `hold`, do neither until another state is set
 
     Parameters
     ----------
@@ -49,6 +47,10 @@ class CellAttachedState(PatchPipetteState):
     spontaneousDetachmentState : str
         Name of state to transition to when the pipette completely loses its seal. Default is 'fouled', but
         consider using 'seal' or 'cell detect' for a retry.
+    hold : bool
+        If True, ignore test pulses and never leave this state on its own (no automatic or
+        spontaneous break-in, no detachment) until another state is set. Read once, when the state
+        starts. actions.fsm.seal() sets it for the cell attached state it ends in. Default False.
     """
 
     stateName = 'cell attached'
@@ -67,25 +69,8 @@ class CellAttachedState(PatchPipetteState):
         'resistanceThreshold': {'type': 'float', 'default': 500e6, 'suffix': 'Ω'},
         'spontaneousBreakInState': {'type': 'str', 'default': 'break in'},
         'spontaneousDetachmentState': {'type': 'str', 'default': 'fouled'},
+        'hold': {'type': 'bool', 'default': False},
     }
-
-    def __init__(self, *args, **kwds):
-        self._holdRequested = threading.Event()
-        super().__init__(*args, **kwds)
-        if self.config.get('hold'):
-            self._holdRequested.set()
-
-    def hold(self):
-        """Stop monitoring test pulses and never leave this state on its own.
-
-        Thread-safe. Takes effect before run() starts, or within 0.2 s once it is running. Sets
-        ``config['hold']`` so a state re-created from this config also holds.
-        """
-        self.config['hold'] = True
-        self._holdRequested.set()
-
-    def isHolding(self) -> bool:
-        return self._holdRequested.is_set()
 
     def _hold(self):
         """Wait until stopped, ignoring test pulses. Raises Stopped."""
@@ -96,7 +81,7 @@ class CellAttachedState(PatchPipetteState):
         sleep(float('inf'))
 
     def run(self):
-        if self._holdRequested.is_set():
+        if self.config['hold']:
             return self._hold()
         self.monitorTestPulse()
         patchrec = self.dev.patchRecord()
@@ -106,8 +91,6 @@ class CellAttachedState(PatchPipetteState):
         ssr_avg = None
         delay = config['autoBreakInDelay']
         while True:
-            if self._holdRequested.is_set():
-                return self._hold()
             if delay is not None and ptime.time() - startTime > delay:
                 return {"state": 'break in'}
 

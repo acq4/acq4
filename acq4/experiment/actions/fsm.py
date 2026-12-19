@@ -330,7 +330,6 @@ def _drive_fsm(
     record_full_test_pulses=True,
     outcome_info=None,
     pausable=True,
-    on_state=None,
 ) -> str:
     """Drive the PatchPipette FSM from entry_state and return the terminal state
     it reaches. Abnormal states not in `terminals` raise (see raise_if_abnormal).
@@ -360,9 +359,6 @@ def _drive_fsm(
     `pausable` governs only the boundary *before* the drive starts. Nothing
     pauses once the FSM is driving: it runs on its own thread, so holding this
     poll loop would park the observer while the pipette kept going.
-
-    `on_state(pip, state)` is called for every state change, synchronously on the
-    thread making it; exceptions it raises are logged and dropped.
     """
     with ctx.log_action(name, pausable=pausable) as action_entry:
         pip = ctx.pipette
@@ -373,11 +369,6 @@ def _drive_fsm(
         states = Queue()
 
         def onStateChanged(_pip, state, _oldState):
-            if on_state is not None:
-                try:
-                    on_state(pip, state)
-                except Exception as exc:
-                    ctx.log(f"{name}: state hook failed in {state!r}: {exc}")
             states.put((time.time(), state))
 
         connected = False
@@ -512,17 +503,6 @@ def patch(ctx, record_events: bool = True, record_full_test_pulses: bool = True,
 _SEAL_TERMINALS = {"cell attached", "whole cell", "bath", "broken", "fouled"}
 
 
-def _holdCellAttached(pip, state) -> None:
-    """Hold the pipette's state job if it is a just-entered "cell attached"."""
-    if state != "cell attached":
-        return
-    job = pip.getState()
-    if job is None or job.stateName != "cell attached":
-        # the state manager makes a state current before announcing it
-        raise RuntimeError(f"announced 'cell attached' but the current state is {job!r}")
-    job.hold()
-
-
 def seal(
     ctx, record_events: bool = True, record_full_test_pulses: bool = True, **entry_config
 ) -> str:
@@ -531,35 +511,27 @@ def seal(
     Returns the terminal state: "cell attached", or "whole cell" (spontaneous
     break-in while sealing), "bath", "broken" or "fouled".
 
-    On "cell attached" the state is held (CellAttachedState.hold): no test-pulse
-    monitoring, no automatic or spontaneous break-in, no detachment, until
-    break_in() or another state change. The hold is requested from the state
-    change itself, before the state job starts. Raises OrchestrationError if the
-    pipette has already left cell attached when the drive returns.
+    The "cell attached" state is held (CellAttachedState's `hold` parameter): no
+    test-pulse monitoring, no automatic or spontaneous break-in, no detachment,
+    until break_in() or another state change. Every "cell attached" state this
+    pipette builds during the drive is built held, through the state manager's
+    stateConfigOverrides(), so the hold reaches no other pipette sharing the
+    patch profile; the held state keeps it after seal() returns.
 
     Options and recording are as for patch(); `entry_config` goes to "approach".
     """
-    reached = _drive_fsm(
-        ctx,
-        "Seal",
-        "approach",
-        _SEAL_TERMINALS,
-        entry_config,
-        record_events=record_events,
-        record_full_test_pulses=record_full_test_pulses,
-        pausable=False,
-        on_state=_holdCellAttached,
-    )
-    if reached == "cell attached":
-        job = ctx.pipette.getState()
-        if job is None or job.stateName != "cell attached":
-            current = None if job is None else job.stateName
-            raise OrchestrationError(
-                f"Seal: pipette left 'cell attached' before holding (now {current!r})"
-            )
-        if not job.isHolding():
-            raise OrchestrationError("Seal: 'cell attached' was not held (state hook failed)")
-    return reached
+    overrides = ctx.pipette.stateManager().stateConfigOverrides
+    with overrides({"cell attached": {"hold": True}}):
+        return _drive_fsm(
+            ctx,
+            "Seal",
+            "approach",
+            _SEAL_TERMINALS,
+            entry_config,
+            record_events=record_events,
+            record_full_test_pulses=record_full_test_pulses,
+            pausable=False,
+        )
 
 
 def break_in(
