@@ -1,5 +1,4 @@
 """Simple-mode stimulus tree for StimGenerator, built on neuroanalysis.stimuli."""
-import collections
 import numbers
 import re
 import textwrap
