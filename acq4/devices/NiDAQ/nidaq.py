@@ -297,8 +297,7 @@ class Task(DeviceTask):
         """
         if not self.st.hasTasks():
             return None
-        earlyStop = self.st.stopEarly(multiple=binSize(self.cmd))
-        return None if earlyStop is None else dict(earlyStop)
+        return self.st.stopEarly(multiple=binSize(self.cmd))
 
     def getResult(self):
         ## Results should be collected by individual devices using getData

@@ -93,10 +93,49 @@ def test_stop_early_truncates_every_channel_consistently(rig, daqCmd):
     assert 0 < n < NPTS and n % ds == 0
     assert prot['startTime'] < prot['stopTime'] == task.stopTime
     assert task.runTime() < NPTS / RATE
-    assert final._info[-1]['DAQ']['In0']['stopTime'] <= prot['stopTime']
+    assert final._info[-1]['DAQ']['In0']['stopTime'] == prot['stopTime']
 
     assertTruncatedGen(final, n, ds)
     checkTruncatedPartials(rec, final, NPTS // ds, outputs=('Out', 'DOut'))
+
+
+def test_stop_early_on_two_daqs_cuts_to_the_shorter_board(rig):
+    """One device's channels on two DAQ devices, stopped one after the other: the result is cut to
+    the board that kept fewer samples, and the earlier board's stop time is published.
+    """
+    dm, gen = rig
+    WaveDAQ(dm, name='DAQ2', waves={AI1: aiWave(1.0)})
+    channels = {
+        'In0': dict(CHANNELS['In0']),
+        'In1': dict(CHANNELS['In1'], device='DAQ2'),
+        'Out': dict(CHANNELS['Out']),
+    }
+    DAQGeneric(dm, {'channels': channels}, 'Split')
+    command = taskCommand(channels=())
+    del command['Gen']
+    command['DAQ2'] = dict(command['DAQ'])
+    command['Split'] = genCommand(('In0', 'In1', 'Out'), NPTS)
+    rec = PartialRecorder('Split')
+    task, truncated, result = runTaskStoppedEarly(dm, command, rec)
+    assert truncated is True
+    final = result['Split']
+    prot = result['protocol']
+    boards = {'In0': 'DAQ', 'In1': 'DAQ2', 'Out': 'DAQ'}
+
+    acquired = prot['numPtsAcquired']
+    assert set(acquired) == {'DAQ', 'DAQ2'}
+    assert all(0 < n < NPTS for n in acquired.values())
+    m = min(acquired.values())
+    assert final.shape[1] == m == len(final.xvals('Time'))
+    names = final.listColumns('Channel')
+    assert sorted(names) == sorted(boards)
+    daqInfo = final._info[-1]['DAQ']
+    for i, ch in enumerate(names):
+        np.testing.assert_allclose(final.asarray()[i], expectedRow(ch, 1, NPTS)[:m], rtol=1e-12)
+        assert daqInfo[ch]['numPtsAcquired'] == acquired[boards[ch]]
+    assert prot['stopTime'] == min(daqInfo['In0']['stopTime'], daqInfo['In1']['stopTime'])
+    assert prot['stopTime'] == task.stopTime
+    checkTruncatedPartials(rec, final, NPTS, outputs=('Out',))
 
 
 def test_outputs_return_to_holding(rig, monkeypatch):

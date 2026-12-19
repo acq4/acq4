@@ -1100,8 +1100,8 @@ class Task:
         self.stopped = False
         self.abortRequested = False
         self._done = False
-        self._earlyStopped = False  # stopEarly() is stopping, or has stopped, the device tasks
-        self._earlyStopInfo = None  # entries stopEarly() adds to result['protocol']
+        # entries stopEarly() adds to result['protocol']; set (not None) once stopEarly() has begun
+        self._earlyStopInfo = None
 
         self._executed = False  # a Task runs once; execute() raises if called again
 
@@ -1357,7 +1357,7 @@ class Task:
         # For testing tasks that fail to complete
         if getattr(self, 'test_endless', False):
             return False
-        if not self.abortRequested and not self._earlyStopped:
+        if not self.abortRequested and self._earlyStopInfo is None:
             if self.startTime is None or ptime.time() - self.startTime < self.cfg['duration']:
                 return False
         self._done = self._tasksDone()
@@ -1469,9 +1469,12 @@ class Task:
         outputs return to holding as on a normal stop, and getResult() returns it. Values that
         partial-result handlers saw as settled are unchanged in it.
 
-        result['protocol'] gets 'stoppedEarly' (bool), and if True also 'stopTime' (ptime seconds)
-        and 'numPtsAcquired' ({DAQ device name: samples acquired}). A task that has already
-        finished is stopped normally, with 'stoppedEarly' False; one already stopped stays as it is.
+        result['protocol'] gets 'stoppedEarly' (bool), and if True also 'stopTime' and
+        'numPtsAcquired' ({DAQ device name: samples acquired}). 'stopTime' (ptime seconds) is when
+        the stimulus ended: the earliest 'stopTime' reported by a device that truncated its data
+        (for a DAQ, just after its outputs stopped, before the last samples were read); runTime()
+        ends there too. A task that has already finished is stopped normally, with 'stoppedEarly'
+        False; one already stopped stays as it is.
 
         Every device task must have supportsEarlyStop True. Partial results end first, as in
         stop(); then each started device's DeviceTask.stopEarly() is called before any device's
@@ -1514,21 +1517,28 @@ class Task:
         with self.taskLock:
             if self.stopped:  # stopped by another thread since isDone()
                 return self._stoppedEarly()
-            self._earlyStopped = True
+            # from here on _updateDone() no longer waits for the requested duration
+            self._earlyStopInfo = {'stoppedEarly': False}
             acquired = {}
+            stopTimes = []
             try:
                 for devName in self.startedDevs:
                     info = self.tasks[devName].stopEarly()
                     if info is not None:
                         acquired[devName] = info['numPtsAcquired']
+                        stopTimes.append(info['stopTime'])
             except BaseException:
                 self.stop(abort=True)  # the emitter is stopped, so this may hold taskLock
                 raise
-            self.stopTime = ptime.time()
-            self._earlyStopInfo = {'stoppedEarly': bool(acquired)}
             if acquired:
-                self._earlyStopInfo['stopTime'] = self.stopTime
-                self._earlyStopInfo['numPtsAcquired'] = acquired
+                self.stopTime = min(stopTimes)
+                self._earlyStopInfo = {
+                    'stoppedEarly': True,
+                    'stopTime': self.stopTime,
+                    'numPtsAcquired': acquired,
+                }
+            else:
+                self.stopTime = ptime.time()
         self.stop()
         return bool(acquired)
 

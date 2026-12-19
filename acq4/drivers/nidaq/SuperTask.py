@@ -397,7 +397,7 @@ class SuperTask:
         if self.isDone():
             return None
         counts = []
-        for key in sorted(self.tasks, key=lambda k: not self.tasks[k].isOutputTask()):
+        for key in self._tasksOutputsFirst():
             task = self.tasks[key]
             if not task.isOutputTask():
                 break
@@ -411,6 +411,14 @@ class SuperTask:
             return None
         self.earlyStop = {'numPtsAcquired': n - n % int(multiple), 'stopTime': stopTime}
         return self.earlyStop
+
+    def _tasksOutputsFirst(self):
+        """Return the task keys, output tasks first (stopping them first ends the stimulus first)."""
+        return sorted(self.tasks, key=lambda k: not self.tasks[k].isOutputTask())
+
+    def _recordLength(self):
+        """Return the number of samples in the record: numPts, or the samples kept by stopEarly()."""
+        return self.numPts if self.earlyStop is None else self.earlyStop['numPtsAcquired']
 
     def isDone(self):
         """Return True once every NI task has finished, or once stopEarly() cut the record short."""
@@ -437,7 +445,7 @@ class SuperTask:
         DAQReadTimeout
             If the record's last samples are not acquired within _READ_TIMEOUT.
         """
-        n = self.numPts if self.earlyStop is None else self.earlyStop['numPtsAcquired']
+        n = self._recordLength()
         for key in self._inputs:
             self._readTo(key, n, _READ_TIMEOUT)
         return {key: (raw.buffer[:n].T, n) for key, raw in self._inputs.items()}
@@ -462,7 +470,7 @@ class SuperTask:
                 self.getResult()
 
         finally:
-            for t in sorted(self.tasks, key=lambda k: not self.tasks[k].isOutputTask()):
+            for t in self._tasksOutputsFirst():
                 try:
                     # print "  ST Stopping task", t
                     self.tasks[t].stop()
@@ -488,9 +496,7 @@ class SuperTask:
                 # print "  ", k
                 if self.tasks[k].isOutputTask():
                     # print "    output task"
-                    d = self.getTaskData(k)
-                    if self.earlyStop is not None:
-                        d = d[:, : self.earlyStop['numPtsAcquired']]
+                    d = self.getTaskData(k)[:, : self._recordLength()]
                     # print "output data set to:"
                     # print d
                 else:
@@ -521,7 +527,7 @@ class SuperTask:
                 ),
             }
             if self.earlyStop is not None:
-                n = self.earlyStop["numPtsAcquired"]
+                n = self._recordLength()
                 ret["info"]["numPts"] = n
                 ret["info"]["stoppedEarly"] = True
                 ret["info"]["numPtsRequested"] = self.numPts

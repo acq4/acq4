@@ -220,7 +220,9 @@ class DeviceTask(object):
         """Stop acquisition now for Manager.Task.stopEarly(), before any device's stop().
 
         Only tasks that own acquisition timing override this; they return {'numPtsAcquired': n,
-        'stopTime': t} when the run was truncated, or None when it had already finished.
+        'stopTime': t} when the run was truncated, or None when it had already finished. t is
+        when the device stopped generating its stimulus (ptime seconds); the Manager publishes
+        the earliest one as result['protocol']['stopTime'].
         """
         return None
 
