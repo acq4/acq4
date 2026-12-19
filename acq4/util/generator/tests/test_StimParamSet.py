@@ -226,6 +226,41 @@ def test_invalid_parameters_reported(gen):
     assert 'duration' in gen.ui.errorText.toPlainText()
 
 
+def test_simple_mode_error_at_real_sample_rate(gen):
+    sine = _add(gen.stimParams, 'Sine')
+    sine['amplitude'] = 1e-9
+    gen.getSingle(RATE, NPTS)
+    assert gen.test()
+    sine['frequency'] = RATE  # above Nyquist only at the real rate
+    assert not gen.test()
+    assert 'twice the frequency' in gen.ui.errorText.toPlainText()
+
+
+def test_warning_pulse_shorter_than_sample(gen):
+    train = _add(gen.stimParams, 'Pulse Train')
+    train['amplitude'] = 1e-9
+    gen.getSingle(RATE, NPTS)
+    assert gen.ui.errorText.toPlainText() == ''
+    train['pulse_duration'] = 0.5 / RATE
+    assert gen.ui.errorText.toPlainText() == 'WARNING: Pulse width 5e-05 s is too short for rate 10000 Hz'
+    train['pulse_duration'] = 1 / RATE
+    assert gen.ui.errorText.toPlainText() == ''
+
+
+def test_warning_stimulus_past_waveform_end(gen):
+    pwm = _add(gen.stimParams, 'Pwm')
+    pwm['start_time'] = 0
+    pwm['amplitude'] = 1e-9
+    sine = _add(pwm.param('duty'), 'Sine')  # nested inputs count too
+    sine['duration'] = NPTS / RATE
+    gen.getSingle(RATE, NPTS)
+    assert gen.ui.errorText.toPlainText() == ''
+    sine['start_time'] = 0.01
+    assert 'longer than generated waveform' in gen.ui.errorText.toPlainText()
+    sine['start_time'] = 0
+    assert gen.ui.errorText.toPlainText() == ''
+
+
 def test_sequences(gen):
     pulse = _add(gen.stimParams, 'Pulse')
     pulse['amplitude'] = 1e-9

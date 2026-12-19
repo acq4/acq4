@@ -246,7 +246,8 @@ class StimGenerator(Qt.QWidget):
             self._evalFunction(1, 1, {}, evalStimuli=False)
             self.setError()
             if not self.advancedMode and self.cacheRate is not None:
-                ## evaluate at the real sample rate
+                ## evaluate at the real sample rate (not cached, so its warnings are shown)
+                self.cache.pop((), None)
                 self.getSingle(self.cacheRate, self.cacheNPts)
             return True
         except:
@@ -423,6 +424,9 @@ class StimGenerator(Qt.QWidget):
         def stim(*items):
             root = stimuli.Stimulus(description='StimGenerator', units=stimUnits, items=items)
             if evalStimuli:
+                warnings = _stimulusWarnings(root, rate, nPts)
+                if warnings:
+                    arg['message'] = '\n'.join(warnings)
                 out = root.eval(n_pts=nPts, sample_rate=rate).data
             else:
                 out = np.zeros(nPts)
@@ -478,6 +482,23 @@ class StimGenerator(Qt.QWidget):
         return lambda *args, **kwargs: obj(arg, *args, **kwargs)
         
 
+
+
+def _stimulusWarnings(root, rate, nPts):
+    """Return warnings for square pulses shorter than one sample and for stimuli ending after the waveform."""
+    warnings = {}
+    end = 0
+    todo = [root]
+    while todo:
+        s = todo.pop()
+        todo.extend(s.items)
+        todo.extend(s.inputs.values())
+        end = max(end, s.global_end_time)
+        if isinstance(s, stimuli.SquarePulse) and s.duration * rate < 1:
+            warnings[f"WARNING: Pulse width {s.duration:g} s is too short for rate {rate:g} Hz"] = None
+    if end > nPts / rate:
+        warnings["WARNING: Function is longer than generated waveform."] = None
+    return list(warnings)
 
 
 ## Old sequence parsing functions for backward compatibility:
