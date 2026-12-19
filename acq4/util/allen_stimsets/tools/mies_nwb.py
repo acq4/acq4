@@ -313,6 +313,7 @@ class MiesRecording:
         self.textual = Labnotebook(g['textualKeys'][()], g['textualValues'][()])
         self._traces: dict[tuple, np.ndarray] = {}
         self._sweepCache: dict[tuple[int, int], MiesSweep] = {}
+        self._stimsets: Optional[dict[str, StimsetDef]] = None
         self._channels = self._scanChannels()
 
     def close(self) -> None:
@@ -335,8 +336,10 @@ class MiesRecording:
         return self.path
 
     def stimsets(self) -> dict[str, StimsetDef]:
-        """Return the embedded stimsets via ``stimset.loadStimsets``."""
-        return loadStimsets(self.stimsetPath)
+        """Return the embedded stimsets via ``stimset.loadStimsets`` (read once)."""
+        if self._stimsets is None:
+            self._stimsets = loadStimsets(self.stimsetPath)
+        return self._stimsets
 
     def labnotebookStimset(self, sweep: int, headstage: Optional[int] = None) -> StimsetDef:
         """Return a ``StimsetDef`` built from the sweep's labnotebook (stim wave note, ITI, function).
@@ -569,9 +572,11 @@ class MiesRecording:
     ) -> EpochTable:
         """Return the sweep's epochs as planned, before any early stop truncated them.
 
-        Drops ``UA`` and (unless *user*) user epochs. For early-stopped sweeps, stimset epochs ``ST`` and
-        ``E<i>`` that MIES cut or removed are rebuilt from the stim wave note; rebuilt epochs carry the
-        tag ``Reconstructed=True``. Epochs below ``E<i>`` (e.g. pulse-train pulses) are not rebuilt.
+        Drops ``UA`` and (unless *user*) user epochs. For early-stopped sweeps, the stimset epochs
+        ``ST``, ``E<i>`` and their chirp cycle sub-epochs that MIES cut or removed are rebuilt with
+        the runner's builder (``StimsetDef.epochTable`` of the embedded stimset, see
+        `_stimsetEpochs`); rebuilt epochs carry the tag ``Reconstructed=True``. Other epochs below
+        ``E<i>`` (e.g. pulse-train pulses) are not rebuilt.
         """
         hs = self._headstage(sweep, headstage)
         rec = self.sweep(sweep, hs)
@@ -595,42 +600,36 @@ class MiesRecording:
         return EpochTable(sorted(out, key=lambda ep: ep.start))
 
     def _stimsetEpochs(self, rec: MiesSweep) -> list[Epoch]:
-        """Rebuild ``ST`` and ``E<i>`` from the stim wave note and onset delays."""
+        """Rebuild ``ST``, ``E<i>`` and the chirp cycle sub-epochs of *rec* as MIES records them.
+
+        Built by ``StimsetDef.epochTable`` (the runner's layout) from the recorded onset delays;
+        amplitudes have the sweep's DAScale applied, times are rounded to 0.1 µs, and every epoch
+        ends at the latest one sample before the stimset end, as in MIES's epoch records.
+        """
         hs = rec.headstage
-        note = self.stimWaveNote(rec.sweep, hs)
         delay = self.setting(rec.sweep, 'Delay onset auto', hs) + self.setting(
             rec.sweep, 'Delay onset user', hs
         )
         oodDAQ = self.setting(rec.sweep, 'Delay onset oodDAQ', hs)  # absent in older files
         delay += 0.0 if oodDAQ is None else oodDAQ
         dt = rec.sampleInterval
-        eps = note['sweeps'][rec.setSweepIndex]
-        total = sum(float(ep['Duration']) for ep in eps)
-        stEnd = round(delay + total - dt, 4)
+        table = self.stimsets()[rec.stimset].epochTable(rec.setSweepIndex, delay, dt)
+        stEnd = round(max(ep.end for ep in table) - dt, 4)
         out = [
             Epoch(
                 'ST',
-                delay,
+                round(delay, 4),
                 stEnd,
                 tags={'Type': 'Stimset', 'TreeLevel': '0', 'Reconstructed': 'True'},
             )
         ]
-        t = delay
-        for ep in eps:
-            i = int(float(ep['Epoch']))
-            dur = float(ep['Duration'])
-            amp = float(ep['Amplitude']) * rec.dascale if 'Amplitude' in ep else float('nan')
-            tags = {
-                'Type': 'Epoch',
-                'EpochType': ep['Type'],
-                'Epoch': str(i),
-                'TreeLevel': '1',
-                'Reconstructed': 'True',
-            }
+        for ep in table:
+            amp = ep.amplitude * rec.dascale
+            level = '1' if '_' not in ep.name else '3' if 'HalfCycle' in ep.tags else '2'
+            tags = dict(ep.tags, TreeLevel=level, Reconstructed='True')
             if not math.isnan(amp):
                 tags['Amplitude'] = f'{amp:g}'
-            out.append(Epoch(f'E{i}', round(t, 4), min(round(t + dur, 4), stEnd), amp, tags))
-            t += dur
+            out.append(Epoch(ep.name, round(ep.start, 4), min(round(ep.end, 4), stEnd), amp, tags))
         return out
 
     def stimWaveNote(self, sweep: int, headstage: Optional[int] = None) -> dict[str, Any]:

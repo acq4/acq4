@@ -324,15 +324,12 @@ def test_plannedEpochReconstructionMatchesCompleteSweeps(rec0601):
     for s in rec0601.sweeps():
         if s.stoppedEarly:
             continue
-        recorded = {
-            e.name: e
-            for e in s.epochs()
-            if e.name == 'ST' or (e.name[0] == 'E' and '_' not in e.name)
-        }
+        recorded = {e.name: e for e in s.epochs() if e.name == 'ST' or e.name[0] == 'E'}
         for e in rec0601._stimsetEpochs(s):
             r = recorded[e.name]
             assert (r.start, r.end) == pytest.approx((e.start, e.end), abs=1e-3), (s.sweep, e.name)
-            assert r.amplitude == pytest.approx(e.amplitude, nan_ok=True)
+            if '_' not in e.name:
+                assert r.amplitude == pytest.approx(e.amplitude, nan_ok=True)
             checked += 1
     assert checked > 200
 
