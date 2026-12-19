@@ -28,6 +28,16 @@ from acq4.tests.task_fakes import emitterThreads, waitUntil
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
 from acq4.util.allen_stimsets.stimset import loadProductionStimsets
 
+from acq4.modules.Autopatch.example_protocols._example_patch_seq_allen_stimsets import (
+    BREAK_IN,
+    CELL_ATTACHED,
+    CHIRP_CHAIN,
+    EXPERIMENT_END,
+    IN_BATH,
+    SMOKE_TEST,
+    WHOLE_CELL_CHAIN,
+)
+
 from .test_runner import RunnerManager
 
 pytestmark = [
@@ -36,15 +46,7 @@ pytestmark = [
 ]
 
 SPEED = 8.0  # mock clock seconds per wall-clock second
-VC_SETS = [
-    'EXTPSMOKET180424_DA_0',
-    'EXTPINBATH180424_DA_0',
-    'EXTPCllATT180424_DA_0',
-    'EXTPBREAKN180424_DA_0',
-]
-WHOLE_CELL_CHAIN = ('X0NRMP_DA_0', 'X7RampN3_DA_0')
-CHIRP_CHAIN = ('C2CHIRPA180503_DA_0', 'C2CHIRPB180503_DA_0')
-EXPERIMENT_END = 'EXTPEXPEND180424_DA_0'
+VC_SETS = [SMOKE_TEST, IN_BATH, CELL_ATTACHED, BREAK_IN]
 CLAMP_CONFIG = {
     'simulator': 'neuroanalysis',
     'commandChannel': {'device': 'DAQ', 'channel': '/Dev1/ao0', 'type': 'ao'},
@@ -132,9 +134,15 @@ def mockRig(cellDir: Path, speed: float = SPEED):
 
 
 def ampState(clamp) -> dict:
-    """Return what the runner may change on *clamp*: parameters, holdings, autobias."""
+    """Return what the runner may change on *clamp*: parameters, holdings, autobias.
+
+    MockClamp reads a parameter it does not model as None, also after a restore wrote that None
+    back into its table, so None entries are left out.
+    """
     return {
-        'params': {m: dict(p) for m, p in clamp.params.items()},
+        'params': {
+            m: {k: v for k, v in p.items() if v is not None} for m, p in clamp.params.items()
+        },
         'holding': dict(clamp.holding),
         'autobias': (clamp.autoBiasEnabled(), clamp.autoBiasTarget()),
         'testPulse': clamp.testPulseEnabled(),
@@ -142,27 +150,22 @@ def ampState(clamp) -> dict:
 
 
 def runPlan(runner, clamp) -> list[dict]:
-    """Run the VC sets, the whole-cell chain, the chirps and EXTPEXPEND; return one entry per run.
+    """Run the example protocol's stimset stages; return one entry per run.
 
-    The chirps run twice: as the protocol runs them (a run of their own, which starts from the
-    autobias target restored at the end of the whole-cell run), then with the autobias target set
-    to the VM result first. The mock has no autobias, so only the second run holds the cell at the
-    target its baseline QC checks.
+    As the protocol (``_example_patch_seq_allen_stimsets``) runs them with ``run_chirps``: the VC
+    sets, the whole-cell chain with the chirps in one run (so they run at the autobias target VM
+    measured), then EXTPEXPEND as a plain VC recording.
     """
     from acq4.util.allen_stimsets.functions.plain import plainRecording
 
     plan = [('set', name) for name in VC_SETS]
-    plan += [('chain', WHOLE_CELL_CHAIN), ('chain', CHIRP_CHAIN), ('vmTarget', CHIRP_CHAIN)]
-    plan += [('plain', EXPERIMENT_END)]
+    plan += [('chains', [WHOLE_CELL_CHAIN, CHIRP_CHAIN]), ('plain', EXPERIMENT_END)]
     runs = []
     for kind, arg in plan:
-        if kind == 'vmTarget':
-            vm = runner.notebook.lastSet('VM', lambda s: s.values.get(Keys.SET_QC))
-            clamp.setAutoBiasTarget(vm.values[Keys.FULL_AVERAGE] * 1e-3)
         before = ampState(clamp)
         t0 = time.perf_counter()
-        if kind in ('chain', 'vmTarget'):
-            results = runner.runChain(*arg)
+        if kind == 'chains':
+            results = runner.runChains(arg)
         elif kind == 'plain':
             runner.functions[arg] = plainRecording('VC')
             results = [(arg, runner.runSet(arg))]
@@ -296,9 +299,11 @@ def test_mockChain(tmp_path):
     print(report(runs, notebook))
     for r in runs:
         assert r['before'] == r['after'], r['run']
-    # the ModelCell passes every whole-cell set; runPlan explains the two chirp runs
-    assert [n for n, _ in runs[4]['results']][-1] == WHOLE_CELL_CHAIN[1]
-    assert all(r.passed for _, r in runs[4]['results'])
+    # the ModelCell passes every whole-cell set; the chirps follow in the same run
+    names = [n for n, _ in runs[4]['results']]
+    wholeCell = runs[4]['results'][: names.index(WHOLE_CELL_CHAIN[1]) + 1]
+    assert wholeCell[0][0] == WHOLE_CELL_CHAIN[0] and all(r.passed for _, r in wholeCell)
+    assert names[len(wholeCell)] == CHIRP_CHAIN[0]
     assert read == len(notebook.sweeps()) > 0
     assert [s.stimset for s in notebook.sets()][:4] == VC_SETS
 

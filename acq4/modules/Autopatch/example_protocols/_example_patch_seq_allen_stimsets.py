@@ -11,9 +11,8 @@ Stages, each one stimset run by the Allen stimset runner:
   and holds it there (no automatic or spontaneous transitions) for the
   recording; `break_in` then breaks in.
 - EXTPBREAKN: access resistance right after break-in.
-- X0NRMP through X7RampN3, then optionally the chirps, as stimset chains in one
-  run (one action), so VM's autobias target still holds for the chirps; it is
-  undone when the action returns.
+- X0NRMP through X7RampN3, then optionally the chirps, as stimset chains of one
+  action (see the comment at that call).
 - EXTPEXPEND: a closing recording before the reseal.
 
 The nucleus tail (reseal, image, home, deposit) and the tube gate are those of
@@ -228,9 +227,7 @@ def run(
             mark_important(ctx)
             if not run_stimset(ctx, BREAK_IN, source=source).passed:
                 _onFail(ctx, on_break_in_fail, BREAK_IN)
-            # The chirps go in `then`, not a call of their own: amplifier settings
-            # kept for the run (VM's autobias target, which the chirps hold the cell
-            # at) are undone when each stimset action returns.
+            # chirps in `then`: they need VM's autobias target (acq4.experiment.actions.stimsets)
             run_stimset_chain(
                 ctx, *WHOLE_CELL_CHAIN, source=source, then=[CHIRP_CHAIN] if run_chirps else []
             )
