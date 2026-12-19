@@ -52,7 +52,11 @@ class DataMapping:
 
 
 def _widenForNegativeMapping(data, scale, offset):
-    """Return unsigned-integer *data* as int64 if *scale* or *offset* is negative (numpy 2 rejects the mix)."""
+    """Return unsigned-integer *data* as int64 if *scale* or *offset* is negative, else *data* unchanged.
+
+    Inverted digital channels map with scale = offset = -1, and numpy 2 (NEP 50) raises OverflowError
+    when a negative Python int meets unsigned data; int64 is also what numpy 1 returned.
+    """
     if isinstance(data, np.ndarray) and data.dtype.kind == 'u' and (scale < 0 or offset < 0):
         return data.astype(np.int64)
     return data

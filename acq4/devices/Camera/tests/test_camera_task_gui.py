@@ -1,4 +1,4 @@
-"""Live image in the camera task dock, driven by hand-built partial results."""
+"""Camera task dock: live image from hand-built partial results, image stack from the final result."""
 
 import numpy as np
 import pytest
@@ -114,13 +114,6 @@ def _recordSetImage(monkeypatch, gui):
     return calls
 
 
-def _finalResult(pulses):
-    """Return a final result of 3 frames from a task whose exposure trace has *pulses*."""
-    frames = makeFrames(3)
-    task = makeTask(PRECISE, SyntheticDaq(pulseTrace(pulses)), FakeFixedFuture(frames))
-    return task.getResult()
-
-
 def test_final_result_shows_stack_on_frame_times(dock):
     final = CameraTaskResult(makeFrames(3), None)
     dock.handleResult(final, {})
@@ -131,7 +124,8 @@ def test_final_result_shows_stack_on_frame_times(dock):
 
 
 def test_final_result_shows_stack_on_exposure_times(dock):
-    final = _finalResult([(200, 300), (700, 800), (1200, 1300)])
+    exposure = SyntheticDaq(pulseTrace([(200, 300), (700, 800), (1200, 1300)]))
+    final = makeTask(PRECISE, exposure, FakeFixedFuture(makeFrames(3))).getResult()
     dock.handleResult(final, {})
     times, precise = final.frameTimes()
     assert precise

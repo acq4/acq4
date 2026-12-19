@@ -241,11 +241,11 @@ def test_channel_subsets(rig, channels):
     assertGenResult(final, genTask, channels, dtype=dtype)
 
 
-def test_inverted_digital_input_is_one_minus_the_data_and_signed():
+def test_inverted_digital_input_reads_inverted_as_int64():
     """invert: True maps with scale = offset = -1; numpy 2 rejects that on unsigned data."""
     dm = FakeManager()
     di2 = '/Dev1/port0/line3'
-    WaveDAQ(dm, waves={DI: diWave, di2: diWave})
+    WaveDAQ(dm, waves={DI: diWave, di2: lambda n, r: diWave(n, r) // 2})
     DAQGeneric(
         dm,
         {
@@ -266,9 +266,8 @@ def test_inverted_digital_input_is_one_minus_the_data_and_signed():
     cols = {c['name']: i for i, c in enumerate(data.infoCopy(0)['cols'])}
     plain = np.asarray(data[cols['Plain']])
     inv = np.asarray(data[cols['Inv']])
-    expected = diWave(NPTS, RATE)
-    np.testing.assert_array_equal(plain, expected)
-    np.testing.assert_array_equal(inv, 1 - expected)
+    np.testing.assert_array_equal(plain, diWave(NPTS, RATE))
+    np.testing.assert_array_equal(inv, 1 - diWave(NPTS, RATE) // 2)
     assert inv.dtype == np.int64
 
 
