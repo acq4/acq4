@@ -335,6 +335,7 @@ class Chirp(PatchSeqIC):
                     return EarlyStop('DAScale out of range')
 
         if self.blPassed:
+            # also where MIES once acquired to the end: deliberate deviation D4 (``functions``)
             return EarlyStop('baseline QC passed')
         if self.blPassed is False:
             return qc.toMidSweepAction(code, 'CR', data)

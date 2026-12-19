@@ -161,7 +161,4 @@ def register(cls: type[AnalysisFunction]) -> type[AnalysisFunction]:
 
 def functionFor(miesName: str) -> type[AnalysisFunction]:
     """Return the class for MIES analysis function *miesName*; KeyError if not ported."""
-    from . import _loadAll
-
-    _loadAll()
     return _registry[miesName]

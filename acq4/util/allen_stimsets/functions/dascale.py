@@ -581,6 +581,8 @@ class DAScale(AnalysisFunction):
             pts[i + 1].negSlope = self._negSlopePass(i)
         self.pool.rsaQCDone = True
 
+        # a negative-slope fill-in _isFinished adds here is kept, where MIES drops it: deliberate
+        # deviation D1 (``functions`` DEVIATIONS)
         if self._isFinished(rsaOnly=True):
             new = self._calculateDAScale(rsaOnly=True, alreadyDone=True)
             self._endAtPreSet = True

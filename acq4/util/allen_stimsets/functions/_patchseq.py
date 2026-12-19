@@ -67,7 +67,9 @@ class PatchSeqIC(AnalysisFunction):
     def outOfRange(self, dascale: float) -> Optional[bool]:
         """Return whether *dascale* (pA) fails the limit check for the next stimset sweep.
 
-        Returns None (not checked) on the stimset's last sweep, as MIES does.
+        Returns None (not checked) on the stimset's last sweep, as MIES does. For Chirp this is a
+        deliberate deviation (``functions`` DEVIATIONS D3): MIES's last-sweep test there reads the
+        previous set's sweep count.
         """
         if self.isLastSweep():
             return None
