@@ -22,6 +22,7 @@ from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
 from .StimParamSet import STIM_TYPES, StimParamSet
+from .stimstate import _isLegacy, convertLegacyState
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
 
@@ -268,26 +269,49 @@ class StimGenerator(Qt.QWidget):
         return state
     
     def loadState(self, state):
-        """set the parameters with the new state"""
+        """Set the generator from a saveState() dict.
+
+        The whole state is converted and checked before any of it is applied, so a state that fails to
+        load leaves the generator unchanged. A legacy 'stimuli' state that convertLegacyState() can't
+        convert (such as one holding acq4 PR #651's sineWave or steps) loads in advanced mode from the
+        state's 'function' and 'params', with the stimulus tree left empty.
+        """
+        advanced = state.get('advancedMode')
+        stimuliState = state.get('stimuli')
+        clearStimuli = False
+        if stimuliState is not None:
+            if _isLegacy(stimuliState):
+                try:
+                    stimuliState = convertLegacyState(stimuliState)
+                except ValueError:
+                    stimuliState = None
+                    clearStimuli = True
+                    advanced = True
+            if stimuliState is not None:
+                self.stimParams.checkState(stimuliState)
+        ## in simple mode the function and params are compiled from the stimulus tree
+        fromTree = stimuliState is not None and advanced is False
+        params = None
+        if 'params' in state and not fromTree:
+            params = _convertLegacyParams(state['params'])
+            self.seqParams.checkState(params)
+
         try:
             block = self.signalsBlocked()
             self.blockSignals(True)  ## avoid emitting multiple signals
-            if 'function' in state:
-                #self.ui.advancedBtn.setChecked(True)
+            ## the stimulus tree goes first, as its change handler rewrites the function and params
+            if stimuliState is not None:
+                self.stimParams.setState(stimuliState)
+            elif clearStimuli:
+                self.stimParams.clearChildren()
+            if 'function' in state and not fromTree:
                 self.ui.functionText.setPlainText(state['function'])
-            if 'params' in state:
-                if isinstance(state['params'], str):  ## for backward compatibility
-                    state['params'] = seqListParse(state['params'])
-                #self.ui.advancedBtn.setChecked(True)
-                #self.ui.paramText.setPlainText(state['params'])
-                self.seqParams.setState(state['params'])
-            if 'stimuli' in state:
-                self.stimParams.setState(state['stimuli'])
+            if params is not None:
+                self.seqParams.setState(params)
             if 'autoUpdate' in state:
-                #self.ui.advancedBtn.setChecked(False)
                 self.ui.autoUpdateCheck.setChecked(state['autoUpdate'])
-            if 'advancedMode' in state:
-                self.setAdvancedMode(state['advancedMode'])
+            if advanced is not None:
+                self.setAdvancedMode(advanced)
         finally:
             self.blockSignals(block)
             self.sigDataChanged.emit()
@@ -503,6 +527,15 @@ def _stimulusWarnings(root, rate, nPts):
 
 ## Old sequence parsing functions for backward compatibility:
 ##############################################################
+
+def _convertLegacyParams(params):
+    """Return saved advanced-mode sequence params with legacy forms (a text spec, 'range' mode) converted."""
+    if isinstance(params, str):
+        params = seqListParse(params)
+    return OrderedDict(
+        (name, {**spec, 'sequence': 'range (n)'} if spec.get('sequence') == 'range' else spec)
+        for name, spec in params.items())
+
 
 def seqListParse(text):
     s = OrderedDict()

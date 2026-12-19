@@ -9,6 +9,7 @@ from acq4.util.generator.StimGenerator import StimGenerator
 from acq4.util.generator.StimParamSet import (
     STIM_TYPES, STIM_TYPES_BY_MENU, SeqParameter, StimParamSet, formatValue,
 )
+from acq4.util.generator import waveforms
 from acq4.util.generator.stimstate import stimulusFromState
 
 RATE = 10e3
@@ -55,10 +56,13 @@ def _assertStimulusReproducesWave(gen):
         np.testing.assert_allclose(stim.eval(n_pts=NPTS, sample_rate=RATE).data, wave, rtol=1e-12, atol=1e-20)
 
 
-def _stimState(item):
-    s = item.stimulusState()
-    s['schema_version'] = stimuli.STIMULUS_SCHEMA_VERSION
-    return s
+def _copyGen(gen, state):
+    """Return a new StimGenerator with *gen*'s meta, loaded from *state*."""
+    other = StimGenerator()
+    for axis in ('x', 'y', 'xy'):
+        other.setMeta(axis, **gen.meta[axis])
+    other.loadState(copy.deepcopy(state))
+    return other
 
 
 TYPE_NAMES = [cls.menuName for cls in STIM_TYPES]
@@ -85,8 +89,8 @@ def test_each_type(gen, menuName):
     assert wave.shape == (NPTS,)
     if menuName not in ('Pwm', 'Filter'):  # empty inputs give zero output
         assert np.abs(wave).max() > 0
-    # manual saved state matches neuroanalysis' own
-    assert _stimState(item) == stim.items[0].save()
+    # saved state built from the parameters matches neuroanalysis' own
+    assert item.stimulusState() == stim.items[0].save()
     assert gen.functionString().startswith('stim(')
     _assertStimulusReproducesWave(gen)
 
@@ -225,6 +229,25 @@ def test_invalid_parameters_reported(gen):
     pulse['duration'] = -1
     assert not gen.test()
     assert 'duration' in gen.ui.errorText.toPlainText()
+
+
+def test_invalid_default_reported_when_sequence_points_valid(gen):
+    # the unsequenced default is part of the stimulus, so it must be valid even if no sequence point uses it
+    train = _add(gen.stimParams, 'Pulse Train')
+    train['amplitude'] = 1e-9
+    train['n_pulses'] = 2
+    train['interval'] = 0.03
+    train['pulse_duration'] = 0.02
+    train['interval'] = 0.01
+    interval = train.param('interval')
+    interval['sequence'] = 'list'
+    interval['list'] = '30*ms, 40*ms'
+    assert not gen.test()
+    assert 'interval must be >= pulse_duration' in gen.ui.errorText.toPlainText()
+    for p, expected in zip(_seqPoints(gen), [0.03, 0.04]):
+        wave, stim = gen.getSingleAndStimulus(RATE, NPTS, p)
+        assert stim.items[0].interval == expected
+        np.testing.assert_array_equal(stim.eval(n_pts=NPTS, sample_rate=RATE).data, wave)
 
 
 def test_simple_mode_error_at_real_sample_rate(gen):
@@ -431,7 +454,34 @@ def test_sequence_over_sum(gen, menuName, durAttr):
     s['sequence'] = 'list'
     amps = [_stim(gen, {name: i}).items[0].amplitude for i in range(2)]
     np.testing.assert_allclose(amps, [0.5e-9, 1.5e-9])
-    assert gen.saveState()['stimuli']['items'][0]['ui']['affect'] == 'amplitude'
+    assert gen.saveState()['stimuli']['items'][0]['ui'] == {'sum.affect': 'amplitude'}
+
+
+@pytest.mark.parametrize('host,inputName', [('Filter', 'input'), ('Pwm', 'duty')])
+def test_nested_sum_affect_round_trip(gen, host, inputName):
+    # a nested pulse keeps its sum's target through save/load, like a top-level one
+    hostItem = _add(gen.stimParams, host)
+    hostItem['start_time'] = 0
+    pulse = _add(hostItem.param(inputName), 'Pulse')
+    pulse['amplitude'] = 0.5
+    pulse['duration'] = 0.01
+    pulse['sum', 'affect'] = 'amplitude'
+    s = pulse.param('sum')
+    s['sequence'] = 'list'
+    s['list'] = '0.001, 0.002'
+    name = f'{host}_{inputName}_Pulse_sum'
+    assert f'amplitude={name} / (10*ms)' in gen.functionString()
+    state = gen.saveState()
+    assert state['stimuli']['items'][0]['ui'] == {f'{inputName}.Pulse.sum.affect': 'amplitude'}
+
+    other = _copyGen(gen, state)
+    assert other.stimParams.child(host).param(inputName, 'Pulse')['sum', 'affect'] == 'amplitude'
+    assert other.functionString() == gen.functionString()
+    assert other.listSequences() == gen.listSequences()
+    assert other.saveState() == state
+    for p in _seqPoints(gen):
+        np.testing.assert_array_equal(other.getSingle(RATE, NPTS, p), gen.getSingle(RATE, NPTS, p))
+    other.close()
 
 
 def test_sum_and_target_both_sequenced_rejected():
@@ -575,7 +625,6 @@ def test_legacy_load(gen):
     assert _stim(gen, {'Pulse2_amplitude': 4}).items[1].amplitude == pytest.approx(1e-10)
 
     # matches the legacy waveform function for a pulse train
-    from acq4.util.generator import waveforms
     root = _stim(gen, {'PulseTrain_n_pulses': 0})  # items reference their root weakly
     w = root.items[2].eval(n_pts=NPTS, sample_rate=RATE).data
     old = waveforms.pulse({'rate': RATE, 'nPts': NPTS}, times=0.0 + np.linspace(0, 0.01 * 2, 3), widths=0.002, values=0.1)
@@ -592,7 +641,7 @@ def test_legacy_round_trip_to_new_format(gen):
     assert by_name['PulseTrain']['sequences'] == {
         'n_pulses': {'sequence': 'range (n)', 'start': 3.0, 'stop': 8.0, 'steps': 6, 'log spacing': False,
                      'randomize': False}}
-    assert by_name['Pulse']['ui'] == {'sum': pytest.approx(1e-12), 'affect': 'duration'}
+    assert by_name['Pulse']['ui'] == {'sum.affect': 'duration'}
     other = StimParamSet()
     other.setState(state)
     assert other.getState() == state
@@ -620,6 +669,122 @@ def test_stimulusFromState_new(gen):
     assert pwmStim == _stim(gen).items[0]
     assert pwmStim.duty.items[0].amplitude == 0.3  # default, not sequenced
     assert stimulusFromState(state, 'Pulse') == _stim(gen).items[1]
+
+
+# A generator state saved by acq4 PR #651's simple mode (StimGenerator.saveState), with meta x='s', y='A'.
+STATE_651 = {
+    'advancedMode': False,
+    'autoUpdate': False,
+    'function': 'sineWave(\n'
+                '  period=20*ms,\n'
+                '  amplitude=Sine_amplitude,\n'
+                '  phase=0,\n'
+                '  start=10*ms,\n'
+                '  stop=(10*ms) + (120*ms)\n'
+                ') + \n'
+                'steps(\n'
+                '  times=[10*ms, 50*ms, 150*ms],\n'
+                '  values=[0, 1*nA, -0.5*nA]\n'
+                ')',
+    'params': {'Sine_amplitude': {'default': '1*nA', 'sequence': 'list', 'list': '1*nA, 2*nA'}},
+    'stimuli': {
+        'Sine': {
+            'start': {'sequence': 'off', 'value': 0.01},
+            'duration': {'sequence': 'off', 'value': 0.12},
+            'period': {'sequence': 'off', 'value': 0.02},
+            'amplitude': {'sequence': 'list', 'list': '1*nA, 2*nA', 'value': 1e-09},
+            'phase': {'sequence': 'off', 'value': 0},
+            'type': 'sineWave',
+        },
+        'Steps': {
+            'times': {'value': '10*ms, 50*ms, 150*ms'},
+            'values': {'value': '0, 1*nA, -0.5*nA'},
+            'type': 'steps',
+        },
+    },
+}
+
+
+def _wave651(amplitude):
+    # the #651-era evaluation of STATE_651's function
+    params = {'rate': RATE, 'nPts': NPTS}
+    return (waveforms.sineWave(params, period=0.02, amplitude=amplitude, phase=0, start=0.01, stop=0.13)
+            + waveforms.steps(params, times=[0.01, 0.05, 0.15], values=[0, 1e-9, -0.5e-9]))
+
+
+def test_load_651_state_in_advanced_mode(gen):
+    _add(gen.stimParams, 'Pulse')
+    gen.loadState(copy.deepcopy(STATE_651))
+    assert gen.advancedMode
+    assert gen.stimParams.children() == []
+    assert gen.functionString() == STATE_651['function']
+    seqs = gen.listSequences()
+    assert list(seqs) == ['Sine_amplitude']  # legacy sequence name kept
+    np.testing.assert_allclose(seqs['Sine_amplitude'], [1e-9, 2e-9])
+    assert gen.test(), gen.ui.errorText.toPlainText()
+    for i, amp in enumerate([1e-9, 2e-9]):
+        wave, stim = gen.getSingleAndStimulus(RATE, NPTS, {'Sine_amplitude': i})
+        np.testing.assert_allclose(wave, _wave651(amp), rtol=0, atol=1e-21)
+        assert stim is None
+    np.testing.assert_allclose(gen.getSingle(RATE, NPTS), _wave651(1e-9), rtol=0, atol=1e-21)
+    # saving keeps it in advanced mode, without a stimulus tree
+    saved = gen.saveState()
+    assert saved['advancedMode'] and 'stimuli' not in saved
+
+
+def test_load_651_state_with_pulse_in_advanced_mode(gen):
+    # a convertible pulse doesn't pull an unconvertible item into simple mode
+    state = copy.deepcopy(STATE_651)
+    state['stimuli']['Pulse'] = copy.deepcopy(LEGACY_PULSE)
+    state['function'] += ' + pulse(10*ms, 20*ms, -50*pA)'
+    gen.loadState(state)
+    assert gen.advancedMode
+    assert gen.stimParams.children() == []
+    old = waveforms.pulse({'rate': RATE, 'nPts': NPTS}, 0.01, 0.02, -5e-11)
+    np.testing.assert_allclose(gen.getSingle(RATE, NPTS), _wave651(1e-9) + old, rtol=0, atol=1e-21)
+
+
+def _brokenStates(gen):
+    """Yield states that fail to load, each at a different stage."""
+    filt = _add(gen.stimParams, 'Filter')
+    _add(filt.param('input'), 'Pulse')
+    _add(gen.stimParams, 'Sine')
+    simple = gen.saveState()
+    gen.stimParams.clearChildren()
+
+    badNested = copy.deepcopy(simple)
+    badNested['stimuli']['items'][0]['stimulus']['inputs']['input']['items'][0]['type'] = 'Bogus'
+    yield badNested
+
+    badSequence = copy.deepcopy(simple)
+    badSequence['stimuli']['items'][1]['sequences'] = {'bogus': {'sequence': 'list', 'list': '1'}}
+    yield badSequence
+
+    yield {'advancedMode': False, 'stimuli': {'format': 3, 'items': []}}
+
+    yield {'advancedMode': True, 'function': 'stim()', 'params': {'a': {'default': '1', 'bogus': 1}}}
+
+
+def test_failed_load_leaves_state_unchanged(gen):
+    broken = list(_brokenStates(gen))
+    gen.loadState({'advancedMode': False, 'stimuli': _legacy()})
+    before = gen.saveState()
+    seqs = gen.listSequences()
+    for state in broken:
+        with pytest.raises((ValueError, KeyError)):
+            gen.loadState(state)
+        assert gen.saveState() == before
+        assert gen.listSequences().keys() == seqs.keys()
+
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, amp)')
+    gen.seqParams.addNew()
+    gen.seqParams.children()[-1].setName('amp')
+    before = gen.saveState()
+    assert before['advancedMode']
+    for state in broken:
+        with pytest.raises((ValueError, KeyError)):
+            gen.loadState(state)
+        assert gen.saveState() == before
 
 
 def test_legacy_advanced_range_sequence(gen):

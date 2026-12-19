@@ -11,7 +11,7 @@ from pyqtgraph.parametertree.parameterTypes import SimpleParameter, GroupParamet
 
 from neuroanalysis import stimuli
 
-from .stimstate import SEQ_KEYS, STATE_FORMAT, _stimState, normalizeStimuliState
+from .stimstate import SEQ_KEYS, STATE_FORMAT, normalizeStimuliState
 
 ALL_AXES = ('x', 'y', 'xy')
 
@@ -155,12 +155,14 @@ class SeqParameter(SimpleParameter):
         return state
 
     def setSeqState(self, state):
-        """Set child values (sequence spec and helpers such as 'affect') from *state*."""
+        """Set the sequence spec from a getSeqState() dict."""
         for k, v in state.items():
-            if k == 'sequence' and v == 'range':
-                v = 'range (n)'  # legacy name
             self[k] = v
             self.param(k).setDefault(v)
+
+    def uiParams(self):
+        """Return the children that are neither the value nor its sequence spec (e.g. a pulse sum's 'affect')."""
+        return [ch for ch in self if ch.name() not in SEQ_KEYS]
 
 
 class InputParameter(GroupParameter):
@@ -198,19 +200,13 @@ class InputParameter(GroupParameter):
         return f"Stimulus({desc}, items=[\n{body},\n])", seq
 
     def stimulusState(self):
-        return _stimState(stimuli.Stimulus, self.name(), {}, items=[ch.stimulusState() for ch in self])
+        return stimuli.Stimulus.state_from_args({'description': self.name()}, items=[ch.stimulusState() for ch in self])
 
     def setStimulusState(self, state):
-        """Replace this input's items from a saved Stimulus state (a plain Stimulus of items, or a single stimulus)."""
-        if state['type'] == 'Stimulus':
-            if state.get('args', {}).get('start_time', 0) != 0:
-                raise ValueError(f"Input {self.name()!r}: container start_time must be 0")
-            itemStates = state.get('items', [])
-        else:
-            itemStates = [state]
+        """Replace this input's items from a saved stimulusState()."""
         with self.treeChangeBlocker():
             self.clearChildren()
-            for itemState in itemStates:
+            for itemState in state['items']:
                 cls = stimParamClass(itemState['type'])
                 desc = itemState.get('args', {}).get('description', cls.defaultName)
                 ch = self.addChild(cls(name=_safeName(desc), autoIncrementName=True))
@@ -317,7 +313,7 @@ class StimParameter(GroupParameter):
         return f"{cls}(\n{body},\n)", seq
 
     def stimulusState(self):
-        """Return the unversioned ``save()`` state of this item's default (unsequenced) Stimulus.
+        """Return the ``save()`` state of this item's default (unsequenced) Stimulus.
 
         Built without instantiating, so it works for parameters the Stimulus would reject.
         """
@@ -329,8 +325,9 @@ class StimParameter(GroupParameter):
             elif spec['type'] != 'list':
                 v = float(v)
             args[spec['name']] = v
+        args['description'] = self.name()
         inputs = {inp.name(): inp.stimulusState() for inp in self.inputParams()}
-        return _stimState(self.stimClass, self.name(), args, inputs)
+        return self.stimClass.state_from_args(args, inputs)
 
     def setStimulusState(self, state):
         """Set parameter values and inputs from a saved Stimulus state."""
@@ -355,19 +352,25 @@ class StimParameter(GroupParameter):
 
     def setSequenceState(self, sequences):
         for path, spec in sequences.items():
-            parts = path.split('.')
-            item = self
-            while len(parts) > 1:
-                item = item.param(parts[0], parts[1])
-                parts = parts[2:]
-            item.param(parts[0]).setSeqState(spec)
+            self._paramAt(path).setSeqState(spec)
 
     def uiState(self):
-        """Return acq4-only parameter values (not part of the Stimulus)."""
-        return {}
+        """Return {dotted path: value} of the acq4-only parameters (not part of the Stimulus), including nested ones."""
+        return {'.'.join(path + (ch.name(),)): ch.value()
+                for path, p in self.iterSeqParams() for ch in p.uiParams()}
 
     def setUiState(self, state):
-        pass
+        for path, value in state.items():
+            self._paramAt(path).setValue(value)
+
+    def _paramAt(self, path):
+        """Return the parameter at a dotted path from sequenceState()/uiState()."""
+        parts = path.split('.')
+        item = self
+        while len(parts) > 2:  # <input>.<item> steps down to a nested item
+            item = item.param(parts[0], parts[1])
+            parts = parts[2:]
+        return item.param(*parts)
 
 
 class PulseParameter(StimParameter):
@@ -432,16 +435,6 @@ class PulseParameter(StimParameter):
             exprs[target] = f"{sumName} / ({exprs[other]})"
             seq[sumName] = sumSeq
         return exprs, seq
-
-    def uiState(self):
-        return {'sum': self['sum'], 'affect': self['sum', 'affect']}
-
-    def setUiState(self, state):
-        if 'affect' in state:
-            affect = self.durationAttr if state['affect'] == 'length' else state['affect']
-            self.param('sum', 'affect').setValue(affect)
-        if 'sum' in state:
-            self.param('sum').setValue(state['sum'], blockSignal=self.sumChanged)
 
 
 class PulseTrainParameter(PulseParameter):
@@ -649,21 +642,30 @@ class StimParamSet(GroupParameter):
         state = normalizeStimuliState(state)
         with self.treeChangeBlocker():
             self.clearChildren()
-            for item in state['items']:
-                stimState = item['stimulus']
-                ch = self.addChild(stimParamClass(stimState['type'])(name=item['name']))
-                ch.setStimulusState(stimState)
-                ch.setSequenceState(item.get('sequences', {}))
-                ch.setUiState(item.get('ui', {}))
+            self._addItems(state)
+
+    def checkState(self, state):
+        """Raise the error that setState(*state*) would, without changing this tree."""
+        # Loads into a scratch root with the same meta. Items built there aren't moved into this tree,
+        # because adding a parameter to a tree widget writes its value back clamped to the widget's limits.
+        scratch = StimParamSet()
+        scratch.meta = self.meta
+        scratch._addItems(normalizeStimuliState(state))
+
+    def _addItems(self, state):
+        for item in state['items']:
+            stimState = item['stimulus']
+            ch = self.addChild(stimParamClass(stimState['type'])(name=item['name']))
+            ch.setStimulusState(stimState)
+            ch.setSequenceState(item['sequences'])
+            ch.setUiState(item['ui'])
 
     def getState(self):
         items = []
         for ch in self:
-            stimState = {'schema_version': stimuli.STIMULUS_SCHEMA_VERSION}
-            stimState.update(ch.stimulusState())
             items.append({
                 'name': ch.name(),
-                'stimulus': stimState,
+                'stimulus': ch.stimulusState(),
                 'sequences': ch.sequenceState(),
                 'ui': ch.uiState(),
             })
