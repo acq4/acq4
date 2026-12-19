@@ -21,7 +21,7 @@ import h5py
 import numpy as np
 
 from ..core import ClampMode, Epoch, EpochTable, SweepData
-from ..stimset import EpochDef, StimsetDef, decodeParams, igorNum, loadStimsets
+from ..stimset import EpochDef, StimsetDef, decodeParams, decodeText, igorNum, loadStimsets
 
 NUM_HEADSTAGES = 8
 INDEP = 8  # labnotebook layer for headstage-independent entries
@@ -69,10 +69,6 @@ def userKey(miesName: str, name: str) -> str:
     return f'USER_{LBN_PREFIX[miesName]} {name}'
 
 
-def _str(x) -> str:
-    return x.decode('utf-8') if isinstance(x, bytes) else str(x)
-
-
 class Labnotebook:
     """One MIES labnotebook (numerical or textual) with MIES ``GetLastSetting`` semantics.
 
@@ -82,11 +78,11 @@ class Labnotebook:
 
     def __init__(self, keys: np.ndarray, values: np.ndarray):
         self.text = values.dtype.kind in 'OSU'
-        self.names = [_str(k) for k in keys[0]]
-        self.units = [_str(u) for u in keys[1]]
+        self.names = [decodeText(k) for k in keys[0]]
+        self.units = [decodeText(u) for u in keys[1]]
         self._index = {n.lower(): i for i, n in enumerate(self.names)}
         if self.text:
-            values = np.vectorize(_str, otypes=[object])(values) if values.size else values
+            values = np.vectorize(decodeText, otypes=[object])(values) if values.size else values
         self.values = values
         sweepCol = self._index['sweepnum']
         self._sweeps = self._num(values[:, sweepCol, 0])
@@ -521,7 +517,7 @@ class MiesRecording:
         key = (group, sweep, kind, channel)
         if key not in self._traces:
             ds = self._file[f'{group}/data_{sweep:05d}_{kind}{channel}/data']
-            unit = _str(ds.attrs['IGORWaveUnits'][0])
+            unit = decodeText(ds.attrs['IGORWaveUnits'][0])
             if unit not in ('pA', 'mV'):
                 raise ValueError(f"{ds.name}: unexpected unit {unit!r}")
             self._traces[key] = np.asarray(ds[()], dtype=float)

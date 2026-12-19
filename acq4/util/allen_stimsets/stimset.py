@@ -15,7 +15,14 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .core import MIN_SAMPLE_INTERVAL, ClampMode, Epoch, EpochTable, TestPulseSettings
+from .core import (
+    MIN_SAMPLE_INTERVAL,
+    ClampMode,
+    Epoch,
+    EpochTable,
+    TestPulseSettings,
+    igorRound,
+)
 
 ASSET_DIR = Path(__file__).parent / 'assets'
 
@@ -206,8 +213,13 @@ def linkDependencies(stimsets: dict[str, StimsetDef]) -> None:
 # NWB reading
 
 
-def _str(x) -> str:
-    return x.decode('utf-8', 'replace') if isinstance(x, bytes) else str(x)
+def decodeText(x) -> str:
+    """Return an HDF5 text value as str; bytes must be UTF-8 (UnicodeDecodeError otherwise).
+
+    Strict, not lossy: a stimset parameter or labnotebook entry that does not decode is a corrupt
+    file, and a replaced character would silently change a name or formula.
+    """
+    return x.decode('utf-8') if isinstance(x, bytes) else str(x)
 
 
 def decodeParams(encoded: str) -> dict[str, Any]:
@@ -257,7 +269,7 @@ def stimsetFromWaves(
     elif wp.shape[0] != 88:
         raise NotImplementedError(f"{name}: WP layout with {wp.shape[0]} rows")
     seg = np.asarray(segWvType).ravel()
-    wpt = np.vectorize(_str, otypes=[object])(np.asarray(wpt))
+    wpt = np.vectorize(decodeText, otypes=[object])(np.asarray(wpt))
     numEpochs = int(seg[100])
     deltas: dict[str, Any] = {}
     epochs = []
@@ -358,10 +370,7 @@ def loadProductionStimsets() -> dict[str, StimsetDef]:
 
 @lru_cache(maxsize=1)
 def _frozenNoiseIndex() -> dict[str, dict[str, Any]]:
-    path = ASSET_DIR / 'frozen_noise.json'
-    if not path.exists():
-        return {}
-    with open(path) as fh:
+    with open(ASSET_DIR / 'frozen_noise.json') as fh:
         return json.load(fh)
 
 
@@ -736,10 +745,6 @@ def insertedTestPulsePoints(
     return total, start, pulse
 
 
-def _igorRound(x: float) -> int:
-    return int(math.floor(x + 0.5)) if x >= 0 else int(math.ceil(x - 0.5))
-
-
 def buildSweep(
     stimset: StimsetDef,
     setSweepIndex: int,
@@ -772,8 +777,8 @@ def buildSweep(
             ),
             _EpochEntry('TP_B1', pulseEnd * dt, nTP * dt, 1, tags=dict(tpTags, SubType='Baseline')),
         ]
-    nUser = _igorRound(userOnsetDelay / dt)
-    nTerm = _igorRound(terminationDelay / dt)
+    nUser = igorRound(userOnsetDelay / dt)
+    nTerm = igorRound(terminationDelay / dt)
     start = nTP + nUser
     stop = start + len(stim)
     command = np.zeros(stop + nTerm)

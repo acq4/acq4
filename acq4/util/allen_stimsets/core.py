@@ -8,6 +8,7 @@ onset delays). The runner converts to and from SI.
 from __future__ import annotations
 
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Literal, Mapping, Optional, Sequence
 
@@ -17,6 +18,26 @@ ClampMode = Literal['VC', 'IC']
 
 # MIES WAVEBUILDER_MIN_SAMPINT; stimsets are defined on this grid and SamplingMultiplier divides 200 kHz.
 MIN_SAMPLE_INTERVAL = 0.005  # ms
+
+
+def igorRound(x: float) -> int:
+    """Round half away from zero (Igor ``round``)."""
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+def truncPoints(t: float, dt: float) -> int:
+    """Return ``trunc(t/dt)``, snapping to the nearest integer within 1e-6 points of it."""
+    x = t / dt
+    r = igorRound(x)
+    return r if abs(x - r) < 1e-6 else int(x)
+
+
+def isClose(a: float, b: float, tol: float = 1e-8) -> bool:
+    """MIES ``CheckIfClose`` (relative tolerance against both values; 0 only equals 0)."""
+    if a == b:
+        return True
+    diff = abs(a - b)
+    return (b != 0 and diff / abs(b) <= tol) and (a != 0 and diff / abs(a) <= tol)
 
 
 def siPerMiesUnit(mode: ClampMode, quantity: str) -> float:
@@ -127,12 +148,6 @@ class SweepData:
     @property
     def acquiredDuration(self) -> float:
         return self.numValid * self.sampleInterval
-
-    def index(self, t: float) -> int:
-        """Return the sample index for sweep time *t* (ms): ``trunc(t/dt)``, snapped within 1e-6 points."""
-        x = t / self.sampleInterval
-        r = round(x)
-        return int(r) if abs(x - r) < 1e-6 else int(x)
 
 
 @dataclass

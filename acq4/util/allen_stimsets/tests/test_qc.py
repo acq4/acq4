@@ -4,7 +4,15 @@ import numpy as np
 import pytest
 
 from acq4.util.allen_stimsets import qc
-from acq4.util.allen_stimsets.core import AbortSet, EarlyStop, Epoch, EpochTable, SweepData
+from acq4.util.allen_stimsets.core import (
+    AbortSet,
+    EarlyStop,
+    Epoch,
+    EpochTable,
+    SweepData,
+    igorRound,
+    truncPoints,
+)
 from acq4.util.allen_stimsets.functions import functionFor
 from acq4.util.allen_stimsets.tools.mies_nwb import LBN_PREFIX, MiesRecording
 
@@ -35,14 +43,14 @@ def stimsetLayout(durations, amplitudes, onset=0.0):
 
 
 def test_igorRound_halfAwayFromZero():
-    assert [qc.igorRound(x) for x in (0.5, 1.5, 2.5, -0.5, -1.5, 0.49)] == [1, 2, 3, -1, -2, 0]
+    assert [igorRound(x) for x in (0.5, 1.5, 2.5, -0.5, -1.5, 0.49)] == [1, 2, 3, -1, -2, 0]
 
 
 def test_truncPoints_snapsFloatError():
     assert 38.66 / 0.02 < 1933
-    assert qc.truncPoints(38.66, 0.02) == 1933
-    assert qc.truncPoints(38.6698, 0.02) == 1933
-    assert qc.truncPoints(0.019, 0.02) == 0
+    assert truncPoints(38.66, 0.02) == 1933
+    assert truncPoints(38.6698, 0.02) == 1933
+    assert truncPoints(0.019, 0.02) == 0
 
 
 def test_windowStat_meanAndPopulationRms():

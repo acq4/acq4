@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Literal, Optional, Sequence
 
 import numpy as np
 
@@ -27,7 +27,13 @@ from .core import (
     MidSweepAction,
     SetAction,
     SweepData,
+    igorRound,
+    isClose,
+    truncPoints,
 )
+
+if TYPE_CHECKING:
+    from .stimset import StimsetDef
 
 # MIES return codes (MIES_Constants.ipf)
 BL_PASS = 0
@@ -66,18 +72,6 @@ ChunkKind = Literal['prePulse', 'postPulse', 'generic']
 
 
 # --- low-level numerics ---------------------------------------------------------------------------
-
-
-def igorRound(x: float) -> int:
-    """Round half away from zero (Igor ``round``)."""
-    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
-
-
-def truncPoints(t: float, dt: float) -> int:
-    """Return ``trunc(t/dt)``, snapping to the nearest integer within 1e-6 points of it."""
-    x = t / dt
-    r = igorRound(x)
-    return r if abs(x - r) < 1e-6 else int(x)
 
 
 def windowStat(
@@ -931,17 +925,9 @@ def apFrequency(
 ) -> float:
     """Return rising crossings of *level* per s in ``[start, stop)`` ms of the acquired AD trace.
 
-    SweepFormula ``apfrequency(data, FULL)``: points ``round(start/dt) .. round(stop/dt)-1``, no
-    smoothing, divided by that window's length; the window is clipped to the acquired data.
+    ``apFrequencyFromCrossings(apCrossings(data, level), start, stop)``.
     """
-    dt = data.sampleInterval
-    trace = acquired(data)
-    p0 = igorRound(start / dt)
-    p1 = min(igorRound(stop / dt), len(trace))
-    if p1 - p0 < 2:
-        raise ValueError(f"AP frequency window [{start}, {stop}] ms holds no acquired data")
-    count = len(findLevels(trace[p0:p1], level, 'rising'))
-    return count / ((p1 - p0) * dt * 1e-3)
+    return apFrequencyFromCrossings(apCrossings(data, level), start, stop)
 
 
 def apCrossings(data: SweepData, level: float = AP_FREQUENCY_LEVEL) -> dict:
@@ -959,9 +945,11 @@ def apCrossings(data: SweepData, level: float = AP_FREQUENCY_LEVEL) -> dict:
 def apFrequencyFromCrossings(crossings: dict, start: float, stop: float) -> float:
     """Return AP frequency (Hz) in ``[start, stop)`` ms from `apCrossings` output.
 
-    Same window and count as `apFrequency`; a crossing landing exactly on a sample at the
-    window edge may be attributed to the neighbouring sample pair. Raises ValueError when the
-    window holds fewer than 2 acquired samples.
+    SweepFormula ``apfrequency(data, FULL)``: crossings between points ``round(start/dt)`` and
+    ``round(stop/dt)-1``, no smoothing, divided by that window's length; the window is clipped to
+    the acquired data. A crossing counts in the window when its sample pair lies in it (one landing
+    exactly on a sample is given to the pair ending there). Raises ValueError when the window holds
+    fewer than 2 acquired samples.
     """
     dt = crossings['sampleInterval']
     p0 = igorRound(start / dt)
@@ -988,12 +976,7 @@ def samplingQC(sampleInterval: float, expectedFrequency: float, tol: float = 1.0
     passes actual rates in ``[expected/2, 2·expected]`` (the factor-2 ends depend on float
     rounding). *sampleInterval* in ms. An expected rate of 0 fails.
     """
-    actual = 1.0 / (sampleInterval * 1e-3)
-    expected = expectedFrequency * 1e3
-    if expected == 0:
-        return False
-    diff = abs(expected - actual)
-    return diff / abs(expected) <= tol and diff / abs(actual) <= tol
+    return isClose(expectedFrequency * 1e3, 1.0 / (sampleInterval * 1e-3), tol)
 
 
 # --- set bookkeeping ------------------------------------------------------------------------------
