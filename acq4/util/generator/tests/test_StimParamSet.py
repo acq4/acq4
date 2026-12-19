@@ -55,10 +55,13 @@ def _assertStimulusReproducesWave(gen):
         np.testing.assert_allclose(stim.eval(n_pts=NPTS, sample_rate=RATE).data, wave, rtol=1e-12, atol=1e-20)
 
 
-def _stimState(item):
-    s = item.stimulusState()
-    s['schema_version'] = stimuli.STIMULUS_SCHEMA_VERSION
-    return s
+def _copyGen(gen, state):
+    """Return a new StimGenerator with *gen*'s meta, loaded from *state*."""
+    other = StimGenerator()
+    for axis in ('x', 'y', 'xy'):
+        other.setMeta(axis, **gen.meta[axis])
+    other.loadState(copy.deepcopy(state))
+    return other
 
 
 TYPE_NAMES = [cls.menuName for cls in STIM_TYPES]
@@ -85,8 +88,8 @@ def test_each_type(gen, menuName):
     assert wave.shape == (NPTS,)
     if menuName not in ('Pwm', 'Filter'):  # empty inputs give zero output
         assert np.abs(wave).max() > 0
-    # manual saved state matches neuroanalysis' own
-    assert _stimState(item) == stim.items[0].save()
+    # saved state built from the parameters matches neuroanalysis' own
+    assert item.stimulusState() == stim.items[0].save()
     assert gen.functionString().startswith('stim(')
     _assertStimulusReproducesWave(gen)
 
@@ -431,7 +434,34 @@ def test_sequence_over_sum(gen, menuName, durAttr):
     s['sequence'] = 'list'
     amps = [_stim(gen, {name: i}).items[0].amplitude for i in range(2)]
     np.testing.assert_allclose(amps, [0.5e-9, 1.5e-9])
-    assert gen.saveState()['stimuli']['items'][0]['ui']['affect'] == 'amplitude'
+    assert gen.saveState()['stimuli']['items'][0]['ui'] == {'sum.affect': 'amplitude'}
+
+
+@pytest.mark.parametrize('host,inputName', [('Filter', 'input'), ('Pwm', 'duty')])
+def test_nested_sum_affect_round_trip(gen, host, inputName):
+    # a nested pulse keeps its sum's target through save/load, like a top-level one
+    hostItem = _add(gen.stimParams, host)
+    hostItem['start_time'] = 0
+    pulse = _add(hostItem.param(inputName), 'Pulse')
+    pulse['amplitude'] = 0.5
+    pulse['duration'] = 0.01
+    pulse['sum', 'affect'] = 'amplitude'
+    s = pulse.param('sum')
+    s['sequence'] = 'list'
+    s['list'] = '0.001, 0.002'
+    name = f'{host}_{inputName}_Pulse_sum'
+    assert f'amplitude={name} / (10*ms)' in gen.functionString()
+    state = gen.saveState()
+    assert state['stimuli']['items'][0]['ui'] == {f'{inputName}.Pulse.sum.affect': 'amplitude'}
+
+    other = _copyGen(gen, state)
+    assert other.stimParams.child(host).param(inputName, 'Pulse')['sum', 'affect'] == 'amplitude'
+    assert other.functionString() == gen.functionString()
+    assert other.listSequences() == gen.listSequences()
+    assert other.saveState() == state
+    for p in _seqPoints(gen):
+        np.testing.assert_array_equal(other.getSingle(RATE, NPTS, p), gen.getSingle(RATE, NPTS, p))
+    other.close()
 
 
 def test_sum_and_target_both_sequenced_rejected():
@@ -592,7 +622,7 @@ def test_legacy_round_trip_to_new_format(gen):
     assert by_name['PulseTrain']['sequences'] == {
         'n_pulses': {'sequence': 'range (n)', 'start': 3.0, 'stop': 8.0, 'steps': 6, 'log spacing': False,
                      'randomize': False}}
-    assert by_name['Pulse']['ui'] == {'sum': pytest.approx(1e-12), 'affect': 'duration'}
+    assert by_name['Pulse']['ui'] == {'sum.affect': 'duration'}
     other = StimParamSet()
     other.setState(state)
     assert other.getState() == state

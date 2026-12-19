@@ -7,27 +7,13 @@ import numbers
 
 from neuroanalysis import stimuli
 
-# version of the saved simple-mode 'stimuli' state; unversioned states are legacy pulse/pulseTrain dicts
+# version of the saved simple-mode 'stimuli' state. Unversioned states are legacy {name: {'type': ...}}
+# dicts: pulse/pulseTrain from the original generator, which convert to this format, and the types added by
+# acq4 PR #651 (sineWave, squareWave, sawWave, listWave, steps, noise), which don't.
 STATE_FORMAT = 2
 
 # SeqParameter children that describe a sequence
 SEQ_KEYS = ('sequence', 'start', 'stop', 'steps', 'step size', 'log spacing', 'list', 'randomize')
-
-
-def _stimState(cls, description, args, inputs=None, items=()):
-    """Return the unversioned ``Stimulus.save()`` state of ``cls(description=description, **args)``."""
-    state = {'type': cls.__name__, 'args': {'start_time': args.get('start_time', 0)}}
-    for name in cls._attributes:
-        if name == 'description':
-            state['args'][name] = description
-        elif name == 'units':
-            state['args'][name] = None
-        else:
-            state['args'][name] = args.get(name, 0) if name == 'start_time' else args[name]
-    state['items'] = list(items)
-    if cls._inputs:
-        state['inputs'] = dict(inputs or {})
-    return state
 
 
 # legacy type -> (stimulus class, {legacy param name: attr}, {attr: (cast, default for a missing param)});
@@ -62,12 +48,15 @@ def _legacySeqSpec(paramState):
 
 
 def convertLegacyState(state):
-    """Convert a legacy {name: {'type': 'pulse'|'pulseTrain', <param>: {...}}} 'stimuli' state to the current format."""
+    """Convert a legacy {name: {'type': 'pulse'|'pulseTrain', <param>: {...}}} 'stimuli' state to the current format.
+
+    Raises ValueError for a state that has no current form, such as one holding PR #651's types.
+    """
     items = []
     for name, itemState in state.items():
         typ = itemState.get('type')
         if typ not in _LEGACY_TYPES:
-            raise ValueError(f"Unknown stimulus type {typ!r} for {name!r}")
+            raise ValueError(f"Legacy stimulus type {typ!r} of {name!r} has no neuroanalysis form")
         stimClass, renames, params = _LEGACY_TYPES[typ]
         args = {attr: default for attr, (cast, default) in params.items()}
         sequences, ui = {}, {}
@@ -76,8 +65,7 @@ def convertLegacyState(state):
                 continue
             attr = renames.get(key, key)
             if attr == 'sum':
-                ui['sum'] = paramState['value']
-                ui['affect'] = renames['length'] if paramState.get('affect', 'length') == 'length' else 'amplitude'
+                ui['sum.affect'] = renames['length'] if paramState.get('affect', 'length') == 'length' else 'amplitude'
             elif attr in params:
                 args[attr] = params[attr][0](paramState['value'])
             else:
@@ -88,8 +76,7 @@ def convertLegacyState(state):
         if args.get('n_pulses') == 1:
             # the legacy generator allowed a single pulse longer than its period; the period doesn't affect its waveform
             args['interval'] = max(args['interval'], args['pulse_duration'])
-        stimState = {'schema_version': stimuli.STIMULUS_SCHEMA_VERSION}
-        stimState.update(_stimState(stimClass, name, args))
+        stimState = stimClass.state_from_args({**args, 'description': name})
         items.append({'name': name, 'stimulus': stimState, 'sequences': sequences, 'ui': ui})
     return {'format': STATE_FORMAT, 'items': items}
 
@@ -111,7 +98,8 @@ def stimulusFromState(stimuliState, name):
     """Return item *name*'s default (unsequenced) Stimulus from a saved simple-mode 'stimuli' state.
 
     Accepts the current and legacy formats. Only that item is converted and loaded, so other items
-    that can't be do not matter. Raises KeyError if there is no such item.
+    that can't be do not matter. Raises KeyError if there is no such item, and ValueError if it is a
+    legacy item with no neuroanalysis form (one of PR #651's types).
     """
     if _isLegacy(stimuliState):
         stimuliState = {name: stimuliState[name]}
