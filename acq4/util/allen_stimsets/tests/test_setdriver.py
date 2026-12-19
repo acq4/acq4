@@ -86,8 +86,7 @@ class ScriptedSource:
 def runSweep(polls, actions, stop=lambda: False):
     """Run a one-sweep set whose midSweep returns *actions* in turn (None once they run out).
 
-    Return (the SweepRun, the acquisition, the settled counts midSweep saw); the SetRun is
-    ``runSweep.outcome``.
+    Return (the SweepRun, the acquisition, the settled counts midSweep saw, the SetRun).
     """
     script = iter(actions)
     seen = []
@@ -118,22 +117,20 @@ def runSweep(polls, actions, stop=lambda: False):
     fn = bindFunction(Scripted, stimset, {}, Notebook(), context)
     source = ScriptedSource(polls)
     out = SetDriver(fn, stop=stop).run(source)
-    runSweep.outcome = out
-    return out.sweeps[0], source.acq, seen
+    return out.sweeps[0], source.acq, seen, out
 
 
 def test_stop_arriving_on_the_poll_that_ends_the_sweep_leaves_the_set_passed():
     polls = [(50, False), (N, True)]
     # checks before the sweep, after plan, on the first poll; requested from the done poll on
     checks = iter([False, False, False])
-    sweep, acq, seen = runSweep(polls, [], stop=lambda: next(checks, True))
+    sweep, acq, seen, out = runSweep(polls, [], stop=lambda: next(checks, True))
     assert not sweep.stoppedByUser and acq.stopped == []
-    out = runSweep.outcome
     assert not out.stopped and out.result.passed
 
 
 def test_no_midSweep_after_a_carried_out_early_stop_that_did_not_truncate():
-    sweep, acq, seen = runSweep([(20, False), (40, False)], [EarlyStop('done')])
+    sweep, acq, seen, _ = runSweep([(20, False), (40, False)], [EarlyStop('done')])
     assert len(acq.stopped) == 1
     assert sweep.numValid == N and not sweep.stoppedEarly  # the task finished first
     assert seen == [20]  # no midSweep on the full data after the EarlyStop
@@ -141,7 +138,7 @@ def test_no_midSweep_after_a_carried_out_early_stop_that_did_not_truncate():
 
 
 def test_action_on_the_full_data_is_recorded_not_carried_out():
-    sweep, acq, seen = runSweep([(50, False), (N, True)], [None, ZeroCommand('late')])
+    sweep, acq, seen, _ = runSweep([(50, False), (N, True)], [None, ZeroCommand('late')])
     assert seen == [50, N]
     assert acq.zeroed == [] and sweep.zeroCommand is None and sweep.commandZeroedAt is None
     (result,) = sweep.actions
@@ -150,7 +147,7 @@ def test_action_on_the_full_data_is_recorded_not_carried_out():
 
 def test_second_zero_command_is_recorded_as_already_zeroed():
     zero = ZeroCommand('spikes')
-    sweep, acq, seen = runSweep([(20, False), (40, False), (N, True)], [zero, zero, zero])
+    sweep, acq, seen, _ = runSweep([(20, False), (40, False), (N, True)], [zero, zero, zero])
     assert seen == [20, 40, N]
     assert acq.zeroed == [zero]
     assert [(a.taken, a.note) for a in sweep.actions] == [
@@ -164,7 +161,7 @@ def test_second_zero_command_is_recorded_as_already_zeroed():
 @pytest.mark.parametrize('action', [EarlyStop('late'), ZeroCommand('late')])
 def test_action_on_partial_data_after_acquisition_ended_is_recorded_not_carried_out(action):
     # the source reports the sweep done while its last partial data is still arriving
-    sweep, acq, seen = runSweep([(30, False), (60, True)], [None, action])
+    sweep, acq, seen, _ = runSweep([(30, False), (60, True)], [None, action])
     assert acq.stopped == [] and acq.zeroed == []
     assert [(a.action, a.taken, a.note) for a in sweep.actions] == [
         (action, False, 'sweep complete')
