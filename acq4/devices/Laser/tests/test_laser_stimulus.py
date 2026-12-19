@@ -54,6 +54,15 @@ def test_getResult_without_stimulus():
     assert 'power' not in prot
 
 
+def test_stimulus_without_power_waveform_not_recorded():
+    # the stimulus describes 'powerWaveform'; a switch waveform has no power column it could match
+    stim = _stimulus()
+    wave = (stim.eval(n_pts=NPTS, sample_rate=RATE).data > 0).astype(float)
+    result = _run({'switchWaveform': wave, 'stimulus': stim})
+    assert 'power' not in result._info[-1]['Protocol']
+    assert [c['name'] for c in result._info[0]['cols']][-1] == 'switch'
+
+
 @pytest.fixture
 def taskGui(qtbot):
     gen = StimGenerator()
