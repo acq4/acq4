@@ -250,10 +250,11 @@ class PatchClamp(Device):
 
     @contextmanager
     def testPulsePaused(self):
-        """Keep the test pulse idle between pulses for the duration of the block; nests.
+        """Keep the test pulse idle for the duration of the block; nests.
 
-        A pulse already running finishes; reserve this device inside the block to wait for it.
-        The test pulse stays enabled, and resumes when the block exits.
+        Entering blocks until a pulse already running has finished with the devices, so no test
+        pulse uses them inside the block (TestPulseThread.pause()). The test pulse stays enabled,
+        and resumes when the block exits.
         """
         self._testPulseThread.pause()
         try:

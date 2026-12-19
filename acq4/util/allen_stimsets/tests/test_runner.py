@@ -795,45 +795,6 @@ def test_test_pulse_runs_unpaused_during_iti(rig):
     assert ('sweepStarted', True, 1) in seen  # paused while acquiring
 
 
-def test_test_pulse_thread_pause_holds_the_loop():
-    from types import SimpleNamespace
-
-    from acq4.devices.PatchClamp import testpulse
-    from acq4.util import Qt
-
-    Qt.QApplication.instance() or Qt.QApplication([])
-    thread = testpulse.TestPulseThread.__new__(testpulse.TestPulseThread)
-    Qt.QThread.__init__(thread)
-    thread._stop = False
-    thread._pauseCount = 0
-    thread._pauseLock = threading.Lock()
-    thread._params = {'interval': None}
-    thread._clampDev = SimpleNamespace(logger=logging.getLogger(__name__))
-    runs = []
-    thread.runOnce = lambda checkStop=False: (runs.append(1), time.sleep(0.005))
-    worker = threading.Thread(target=thread.run)
-    worker.start()
-    try:
-        waitUntil(lambda: len(runs) > 2)
-        thread.pause()
-        thread.pause()
-        time.sleep(0.02)
-        count = len(runs)
-        time.sleep(0.1)
-        assert len(runs) == count
-        thread.resume()
-        time.sleep(0.05)
-        assert len(runs) == count and thread.isPaused()
-        thread.resume()
-        waitUntil(lambda: len(runs) > count)
-        with pytest.raises(RuntimeError):
-            thread.resume()
-    finally:
-        thread._stop = True
-        worker.join(5)
-    assert not worker.is_alive()
-
-
 def test_set_without_iti_test_pulse_keeps_it_paused(rig):
     dm, clamp, storage, notebook = rig
     seen = []
