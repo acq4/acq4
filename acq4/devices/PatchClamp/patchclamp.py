@@ -6,10 +6,10 @@ from typing import Literal
 from acq4.Manager import getManager
 from acq4.devices.Device import Device
 from acq4.devices.PatchClamp.gui import PatchClampDeviceGui
-from acq4.devices.PatchClamp.testpulse import TestPulseThread
+from acq4.devices.PatchClamp.testpulse import TestPulseThread, clampCommand
 from acq4.filetypes.MultiPatchLog import TEST_PULSE_NUMPY_DTYPE
 from acq4.util import Qt
-from neuroanalysis.stimuli import Offset, SquarePulse, Stimulus
+from neuroanalysis.stimuli import SquarePulse
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
 
@@ -159,10 +159,7 @@ class PatchClamp(Device):
         total = pad + duration + pad
         numPts = int(total * sampleRate)
         square = SquarePulse(start_time=pad, duration=duration, amplitude=amplitude)
-        holding = self.getHolding(mode)
-        cmdData = square.eval(n_pts=numPts, t0=0, sample_rate=sampleRate).data + holding
-        items = ([Offset(float(holding))] if holding != 0 else []) + [square]
-        stimulus = Stimulus(description='zap', units='V' if mode == 'VC' else 'A', items=items)
+        stimulus, cmdData = clampCommand('zap', mode, self.getHolding(mode), [square], numPts, sampleRate)
         daqName = self.getDAQName("primary")
         cmd = {
             'protocol': {'duration': total},

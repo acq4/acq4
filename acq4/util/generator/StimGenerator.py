@@ -24,7 +24,7 @@ from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
 from .StimParamSet import STIM_TYPES, StimParamSet
-from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode
+from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode, prependHolding
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
 logger = get_logger(__name__)
@@ -52,6 +52,8 @@ class StimGenerator(Qt.QWidget):
         self.advancedMode = None  ## if True, then the current state was generated in advanced
                                   ## mode. Otherwise, it was generated from the simple stim tree.
         self.lockMode = False     ## used to temporarily block changes to self.advancedMode
+        self._deferTest = False   ## while True, edits skip test() and the signals it gates; the editor
+                                  ## making them (stimParamsChanged, loadState) tests once when done
         
         self.pSpace = None    ## cached sequence parameter space
 
@@ -59,8 +61,10 @@ class StimGenerator(Qt.QWidget):
         self._loadNote = None       ## why the last loadState() opened a simple-mode state in advanced mode
         
         self.cache = {}       ## {_cacheKey(params): (waveform, saved stimulus state or None, warnings or None)}
-        self.cacheRate = None ## sample rate and length of the cached waveforms; None until a waveform is requested
-        self.cacheNPts = None
+        ## sample rate and length a device last requested a waveform at; None until one is requested.
+        ## The cache only holds waveforms at these, but they outlive clearCache(): test() evaluates there.
+        self.requestedRate = None
+        self.requestedNPts = None
         
         self.meta = {  ## holds some extra information about signals (units, expected scale and range, etc)
                        ## mostly information useful in configuring SpinBoxes
@@ -196,11 +200,13 @@ class StimGenerator(Qt.QWidget):
     def funcChanged(self):
         ## called when the function text is edited
         self.setAdvancedMode(True)
-        self._functionChanged()
+        self._retestAndNotify()
 
-    def _functionChanged(self):
+    def _retestAndNotify(self):
         ## test the new function once; if ok, let others know
         self.clearCache()
+        if self._deferTest:
+            return
         if self.test():
             if self.ui.autoUpdateCheck.isChecked():
                 self.sigDataChanged.emit()
@@ -216,8 +222,7 @@ class StimGenerator(Qt.QWidget):
         self.setAdvancedMode(True)
         self.clearCache()
         self.pSpace = None
-        ## while stimParamsChanged drives (lockMode), it tests and updates once it has rewritten the function
-        if not self.lockMode and self.test() and self.ui.autoUpdateCheck.isChecked():
+        if not self._deferTest and self.test() and self.ui.autoUpdateCheck.isChecked():
             self.sigDataChanged.emit()
         self.sigParametersChanged.emit()
         self.sigStateChanged.emit()
@@ -233,8 +238,10 @@ class StimGenerator(Qt.QWidget):
         
         #print "stimParamsChanged:", changes, "\n"
         ## Update advanced-mode widgets to reflect (and ultimately enact) changes
+        deferTest = self._deferTest
         try:
             self.lockMode = True    ## don't let anyone change the mode until we're done
+            self._deferTest = True  ## test and update once, below, after the function is rewritten
             block = self.signalsBlocked()
             self.blockSignals(True) ## avoid emitting dataChanged signals twice
             try:
@@ -243,14 +250,11 @@ class StimGenerator(Qt.QWidget):
                 self.blockSignals(block)
             self.sigParametersChanged.emit()
 
-            block = self.ui.functionText.blockSignals(True)  ## _functionChanged below tests the new text once
-            try:
-                self.ui.functionText.setPlainText(funcStr)
-            finally:
-                self.ui.functionText.blockSignals(block)
+            self.ui.functionText.setPlainText(funcStr)
         finally:
             self.lockMode = False
-        self._functionChanged()  ## also when only the sequences changed, which leaves the text as it was
+            self._deferTest = deferTest
+        self._retestAndNotify()  ## also when only the sequences changed, which leaves the text as it was
 
     def test(self):
         """Check the sequence parameters and the function at its default point; return whether both are valid.
@@ -267,11 +271,11 @@ class StimGenerator(Qt.QWidget):
             self.setError("Error in parameter list:\n" + str(sys.exc_info()[1]))
             return False
         try:
-            if self.cacheRate is None:
+            if self.requestedRate is None:
                 self._evalFunction(1, 1, {}, evalStimuli=False)
                 message = None
             else:
-                message = self._cached(self.cacheRate, self.cacheNPts, {})[2]
+                message = self._cached(self.requestedRate, self.requestedNPts, {})[2]
         except Exception:
             self.setError("Error in function:\n" + str(sys.exc_info()[1]))
             return False
@@ -326,7 +330,8 @@ class StimGenerator(Qt.QWidget):
         try:
             block = self.signalsBlocked()
             self.blockSignals(True)  ## avoid emitting multiple signals
-            ## shown in the error box while there is no error, from the test() of each function change below
+            self._deferTest = True   ## test once, below, after the whole state is applied
+            ## shown in the error box while there is no error, from the test() below
             self._loadNote = loadNote
             ## the stimulus tree goes first, as its change handler rewrites the function and params
             if stimuliState is not None:
@@ -343,7 +348,9 @@ class StimGenerator(Qt.QWidget):
             if advanced is not None:
                 self.setAdvancedMode(advanced)
         finally:
+            self._deferTest = False
             self.blockSignals(block)
+            self.test()
             self.sigDataChanged.emit()
             self.sigStateChanged.emit()
             self.sigParametersChanged.emit()
@@ -441,10 +448,10 @@ class StimGenerator(Qt.QWidget):
 
         A miss also shows the point's warnings in the error box.
         """
-        if self.cacheRate != rate or self.cacheNPts != nPts:
+        if self.requestedRate != rate or self.requestedNPts != nPts:
             self.clearCache()
-            self.cacheRate = rate
-            self.cacheNPts = nPts
+            self.requestedRate = rate
+            self.requestedNPts = nPts
 
         key = self._cacheKey(params)
         entry = self.cache.get(key)
@@ -540,8 +547,8 @@ class StimGenerator(Qt.QWidget):
             out.setflags(write=True)
             if out is ret:
                 stimulus = root
-        if stimulus is not None and self.offset != 0:
-            stimulus.insert_item(0, stimuli.Offset(float(self.offset)))
+        if stimulus is not None:
+            prependHolding(stimulus, self.offset)
 
         if isinstance(ret, np.ndarray):
             if ret.flags.writeable:
