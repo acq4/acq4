@@ -61,7 +61,7 @@ class ScriptedSource:
     def layout(self, setSweepIndex):
         return EpochTable([])
 
-    def plan(self, setSweepIndex, config):
+    def plan(self, setSweepIndex, config, stop):
         return PlannedSweep(
             setSweepIndex=setSweepIndex,
             config=config,
@@ -83,10 +83,11 @@ class ScriptedSource:
         pass
 
 
-def runSweep(polls, actions):
+def runSweep(polls, actions, stop=lambda: False):
     """Run a one-sweep set whose midSweep returns *actions* in turn (None once they run out).
 
-    Return (the SweepRun, the acquisition, the settled counts midSweep saw).
+    Return (the SweepRun, the acquisition, the settled counts midSweep saw); the SetRun is
+    ``runSweep.outcome``.
     """
     script = iter(actions)
     seen = []
@@ -116,8 +117,19 @@ def runSweep(polls, actions):
     context = RunContext(autobiasTarget=lambda: None, holding=lambda: 0.0, commandLimit=1e3)
     fn = bindFunction(Scripted, stimset, {}, Notebook(), context)
     source = ScriptedSource(polls)
-    out = SetDriver(fn).run(source)
+    out = SetDriver(fn, stop=stop).run(source)
+    runSweep.outcome = out
     return out.sweeps[0], source.acq, seen
+
+
+def test_stop_arriving_on_the_poll_that_ends_the_sweep_leaves_the_set_passed():
+    polls = [(50, False), (N, True)]
+    # checks before the sweep, after plan, on the first poll; requested from the done poll on
+    checks = iter([False, False, False])
+    sweep, acq, seen = runSweep(polls, [], stop=lambda: next(checks, True))
+    assert not sweep.stoppedByUser and acq.stopped == []
+    out = runSweep.outcome
+    assert not out.stopped and out.result.passed
 
 
 def test_no_midSweep_after_a_carried_out_early_stop_that_did_not_truncate():

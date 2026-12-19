@@ -432,11 +432,13 @@ class _DaqSource:
     def layout(self, setSweepIndex: int) -> EpochTable:
         return self._build(setSweepIndex, 1.0).epochs
 
-    def plan(self, setSweepIndex: int, config: SweepConfig) -> _DaqSweep:
-        """Build the sweep, then wait for its ITI."""
+    def plan(
+        self, setSweepIndex: int, config: SweepConfig, stop: Callable[[], bool]
+    ) -> _DaqSweep:
+        """Build the sweep, then wait for its ITI (or until *stop* returns True)."""
         built = self._build(setSweepIndex, config.dascale)
         command = built.command  # a new float array, zeroed in place by a ZeroCommand
-        iti = self._waitIti()
+        iti = self._waitIti(stop)
         return _DaqSweep(
             setSweepIndex=setSweepIndex,
             config=config,
@@ -451,8 +453,8 @@ class _DaqSource:
             iti=iti,
         )
 
-    def _waitIti(self) -> dict:
-        """Wait ITI + extra from the end of the last sweep's acquired data, or until a stop request.
+    def _waitIti(self, stop: Callable[[], bool]) -> dict:
+        """Wait ITI + extra from the end of the last sweep's acquired data, or until *stop* is True.
 
         `sweepFinished` sets both: the ITI is the last SweepDecision.iti, else the stimset ITI; the
         extra is the extraIti of the last sweep's carried-out EarlyStop. Return
@@ -460,12 +462,10 @@ class _DaqSource:
         """
         run = self.run
         iti, extra = run.pendingIti, run.pendingExtra
-        run.pendingExtra = 0.0
         if run.lastSweepEnd is None:
             return {'iti': iti, 'extra': extra, 'waited': 0.0}
         start = ptime.time()
         deadline = run.lastSweepEnd + iti + extra
-        stop = self.runner.stopCheck
         while not stop():
             remaining = deadline - ptime.time()
             if remaining <= 0:

@@ -60,7 +60,7 @@ class SyntheticSource:
     def layout(self, setSweepIndex: int) -> EpochTable:
         return self.build(setSweepIndex, 1.0)[1]
 
-    def plan(self, setSweepIndex: int, config: SweepConfig) -> PlannedSweep:
+    def plan(self, setSweepIndex: int, config: SweepConfig, stop) -> PlannedSweep:
         command, epochs = self.build(setSweepIndex, config.dascale)
         sweep = self.notebook.nextSweepNumber() if self.nextSweep is None else self.nextSweep
         if self.nextSweep is not None:

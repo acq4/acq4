@@ -12,13 +12,13 @@ The sequence for one set:
 2. For each sweep of the source, while no stop is requested:
 
    - ``preSweep`` on the source's DAScale-1 layout (AbortSet ends the set as above);
-   - ``source.plan`` builds the sweep (and may block, e.g. for the ITI); the driver adds the
-     function's user epochs;
+   - ``source.plan`` builds the sweep (and may block, e.g. for the ITI, returning promptly on a stop
+     request); the driver adds the function's user epochs;
    - acquisition: ``midSweep`` each time more data has settled, on growing partial data. EarlyStop
      stops acquiring and keeps what was acquired; ZeroCommand (IC only) zeroes the command while
-     recording continues; a stop request stops the sweep early. Only the first ZeroCommand of a sweep
-     is carried out. Once the source reports that acquisition ended, an action returned on data
-     still arriving is recorded but not carried out (the sweep is over);
+     recording continues; a stop request while the sweep is still recording stops it early. Only the
+     first ZeroCommand of a sweep is carried out. Once the source reports that acquisition ended, an
+     action returned on data still arriving is recorded but not carried out (the sweep is over);
    - ``midSweep`` once more on the complete data, unless an EarlyStop was taken or the sweep was cut
      short; an action returned then is likewise recorded only;
    - the notebook sweep record (with the function's DAScale), ``postSweep``, then ``SweepQC`` filled
@@ -97,9 +97,12 @@ class SweepSource(Protocol):
     def layout(self, setSweepIndex: int) -> EpochTable:
         """Return the stimset and test-pulse epochs of set sweep *setSweepIndex* at DAScale 1."""
 
-    def plan(self, setSweepIndex: int, config: SweepConfig) -> PlannedSweep:
+    def plan(
+        self, setSweepIndex: int, config: SweepConfig, stop: Callable[[], bool]
+    ) -> PlannedSweep:
         """Return set sweep *setSweepIndex* to acquire with *config*; may block until it can start
-        (e.g. the ITI)."""
+        (e.g. the ITI), but must return promptly once *stop* (the driver's stop check) returns True
+        (the driver then ends the set without acquiring the sweep)."""
 
     def acquire(self, sweep: PlannedSweep) -> ContextManager[Acquisition]:
         """Start acquiring *sweep*; leaving the context on an exception abandons the acquisition."""
@@ -238,7 +241,8 @@ class SetDriver:
         Bound with `bindFunction`; its ``clampMode`` must be 'VC' or 'IC'.
     stop : callable, optional
         Returns True once the set should stop: the current sweep then stops early and the set ends
-        with a failed result. Polled between sweeps and on every ``Acquisition.poll``.
+        with a failed result. Polled between sweeps, by ``SweepSource.plan`` while it blocks, and on
+        every ``Acquisition.poll`` that does not report the end of acquisition.
     """
 
     def __init__(self, function: AnalysisFunction, stop: Callable[[], bool] = lambda: False):
@@ -274,7 +278,7 @@ class SetDriver:
             except AbortSet as exc:
                 self._abort('preSweep', i, exc)
                 return out
-            planned = source.plan(i, config)
+            planned = source.plan(i, config, self.stop)
             if self.stop():
                 out.stopped = True
                 break
@@ -298,7 +302,7 @@ class SetDriver:
         with source.acquire(planned) as acq:
             while True:
                 sweep.numValid, done = acq.poll()
-                if self.stop():
+                if not done and self.stop():
                     sweep.stoppedByUser = True
                     acq.stopEarly(EarlyStop('stopped by user'))
                     break
