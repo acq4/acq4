@@ -311,7 +311,8 @@ def test_a_retried_cell_reloads_the_saved_notebook(ctx):
 # -- runner construction -----------------------------------------------------------------
 
 
-def test_new_runner_wires_clamp_notebook_and_storage(ctx, monkeypatch):
+def _fakeRunnerClass(monkeypatch):
+    """Replace StimsetRunner with a class recording its arguments; return them (a dict)."""
     built = {}
 
     class StimsetRunner:
@@ -325,6 +326,51 @@ def test_new_runner_wires_clamp_notebook_and_storage(ctx, monkeypatch):
     monkeypatch.setitem(sys.modules, "acq4.util.allen_stimsets.runner", fakeModule)
     monkeypatch.setattr(stimset_mod, "loadProductionStimsets", lambda: {"prod": 1}, raising=False)
     monkeypatch.setattr(stimset_mod, "loadStimsets", lambda path: {"file": path})
+    return built
+
+
+def test_new_runner_stop_check_sees_a_stopped_task(ctx, monkeypatch):
+    built = _fakeRunnerClass(monkeypatch)
+    seen = []
+
+    def action():
+        stimsets_mod._newRunner(ctx, None, None, None)
+        seen.append(built["stopCheck"]())
+        deadline = time.monotonic() + 5
+        while not built["stopCheck"]():
+            if time.monotonic() > deadline:
+                raise AssertionError("stop check never saw the stop")
+            time.sleep(0.01)
+        seen.append(True)
+
+    task = ThreadTask(action, ())
+    deadline = time.monotonic() + 5
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.01)
+    task.stop()
+    try:
+        task.wait(5)
+    except Stopped:
+        pass
+    assert seen == [False, True]
+
+
+def test_new_runner_stop_check_sees_a_next_cell_request(tmp_path, monkeypatch):
+    built = _fakeRunnerClass(monkeypatch)
+    requested = []
+    ctx = ExecutionContext(
+        pipette=_Pipette(),
+        manager=_Manager(tmp_path),
+        next_cell_requested=lambda: bool(requested),
+    )
+    stimsets_mod._newRunner(ctx, None, None, None)
+    assert built["stopCheck"]() is False
+    requested.append(True)
+    assert built["stopCheck"]() is True
+
+
+def test_new_runner_wires_clamp_notebook_and_storage(ctx, monkeypatch):
+    built = _fakeRunnerClass(monkeypatch)
 
     stimsets_mod._newRunner(ctx, None, "tp", {"A": {}})
     assert built["clamp"] is ctx.pipette.clampDevice

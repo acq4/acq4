@@ -410,6 +410,9 @@ def test_vc_set_events_data_storage_and_notebook(rig):
     assert info['holding'] == pytest.approx(-70.0)
     assert info['iti'] == {'iti': 0.0, 'extra': 0.0, 'waited': 0.0}  # first sweep: no wait
     assert info['midSweep'] == [] and info['earlyStop'] is None and info['numValid'] == n
+    # the sweep's notebook values after postSweep and the SweepQC fill-in
+    assert info['notebook'] == runnerModule._plain(notebook.sweep(0).values)
+    assert info['notebook'][Keys.SPIKE_COUNT] == 0 and info['notebook'][Keys.SWEEP_QC] is True
     assert sweepDir.exists('Clamp1.ma')
     stored = sweepDir['Clamp1.ma'].read()
     np.testing.assert_allclose(stored['primary'].asarray(), expected * 1e-12, rtol=1e-6, atol=1e-18)
@@ -534,6 +537,21 @@ def test_zero_command_switches_to_i0_and_restores_ic(rig):
     info = storage['AllenStimsets_000']['R_000']['sweep_000'].info()
     assert info['commandZero']['commandZeroedAt'] == pytest.approx(z)
     assert info['commandZero']['mccLatency'] >= 0
+
+
+def test_failed_switch_to_i0_still_restores_ic(rig, monkeypatch):
+    dm, clamp, storage, notebook = rig
+
+    def failingSwitch():
+        clamp.setMode('I=0')  # the MCC switched, then the call failed
+        raise RuntimeError('MCC error')
+
+    monkeypatch.setattr(clamp, 'switchToZeroCurrent', failingSwitch)
+    fn = scripted('IC', mid=lambda self, data: ZeroCommand('spikes'))
+    runner = makeRunner(rig, {'R': makeStimset('R', numSweeps=1)}, {'R': fn})
+    with pytest.raises(RuntimeError, match='MCC error'):
+        runner.runSet('R')
+    assert clamp.mode == 'IC' and clamp.tpPauses == 0
 
 
 def test_zero_command_in_vc_raises_and_releases(rig):
@@ -697,6 +715,32 @@ def test_stop_ends_sweep_early_and_run(rig):
     assert info['stoppedByUser'] is True and info['earlyStop']['reason'] == 'stopped by user'
     assert storage['AllenStimsets_000']['S_000'].info()['stopped'] is True
     assert storage['AllenStimsets_000'].info()['stopped'] is True
+
+
+def test_stop_during_last_post_set_keeps_the_set_and_ends_the_chain(rig):
+    dm, clamp, storage, notebook = rig
+    stopped = []
+
+    def postSetA(self):
+        stopped.append(True)  # Stop lands after A's last sweep
+        return SetResult(True, nextStimset='B')
+
+    post = lambda self, data: SweepDecision(sweepPassed=True, action='endSetPassed')
+    logB = []
+    fns = {
+        'A': scripted('VC', post=post, postSet=postSetA),
+        'B': scripted('VC', post=post, log=logB),
+    }
+    stimsets = {k: makeStimset(k, numSweeps=1, duration=60.0) for k in 'AB'}
+    runner = makeRunner(rig, stimsets, fns, stopCheck=lambda: bool(stopped))
+    results = runner.runChain('A')
+    assert [(name, r.passed) for name, r in results] == [('A', True)]
+    assert [s.stimset for s in notebook.sets()] == ['A']
+    assert notebook.set(0).values[Keys.SET_QC] is True
+    runDir = storage['AllenStimsets_000']
+    assert runDir['A_000'].info()['stopped'] is False
+    assert not runDir.exists('B_000') and logB == []
+    assert runDir.info()['stopped'] is True  # D33: the check between sets saw it
 
 
 def test_stop_during_iti_ends_the_wait(rig):
