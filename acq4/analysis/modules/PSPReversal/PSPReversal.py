@@ -26,7 +26,6 @@ import scipy
 
 from acq4.analysis.AnalysisModule import AnalysisModule
 from acq4.analysis.dataModels.PatchEPhys import getPulseTiming
-from acq4.util.generator.stimstate import stimulusFromState
 import pyqtgraph as pg
 from pyqtgraph import configfile
 from MetaArray import MetaArray
@@ -658,8 +657,8 @@ class PSPReversal(AnalysisModule):
 
             if 'LED-Blue' in self.devicesUsed.keys():
                 led_pulse_train_command = data_dir_handle.parent().info()['devices']['LED-Blue']['channels']['Command']
-                # SquarePulseTrain
-                self.led_info = stimulusFromState(led_pulse_train_command['waveGeneratorWidget']['stimuli'], 'PulseTrain')
+                self.led_start, self.led_pulse_dur = getPulseTiming(
+                    led_pulse_train_command['waveGeneratorWidget']['stimuli'], 'PulseTrain')
 
             # only accept data in a particular range
             if self.ctrl.PSPReversal_IVLimits.isChecked():
@@ -863,15 +862,15 @@ class PSPReversal(AnalysisModule):
         if self.ctrl.PSPReversal_KeepT.isChecked() is False:  # change regions; otherwise keep...
             if 'LED-Blue' in self.devicesUsed:
                 tdur1 = 0.2
-                tstart1 = self.led_info.start_time - 0.2
+                tstart1 = self.led_start - 0.2
                 tdur1 = self.tend-tstart1-(2e-3)
-                tdur2 = self.led_info.pulse_duration  # go 5 times the duration.
+                tdur2 = self.led_pulse_dur  # go 5 times the duration.
                 if tdur2 > 16e-3:
                     tdur2 = 16e-3
-                tstart2 = self.led_info.start_time+4*1e-3  # 4 msec auto delay
+                tstart2 = self.led_start+4*1e-3  # 4 msec auto delay
                 if tstart2 + tdur2 > self.tend:
                     tdur2 = self.tend - tstart2  # restrict duration to end of the trace
-                tstart0 = self.led_info.start_time
+                tstart0 = self.led_start
                 tdur0 = self.tend-tstart0-60.0e-3 # at least 50 msec before the end
             else:
                 tstart1 = self.tstart+0.4
