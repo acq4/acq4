@@ -64,13 +64,13 @@ def taskGui(qtbot):
     qtbot.addWidget(gen)
     gen.setMeta('y', units='W')
 
-    def getSingleWave(params=None):
+    def getSingleWaveAndStimulus(params=None):
         gen.setOffset(0)
-        return gen.getSingle(RATE, NPTS, params)
+        return gen.getSingleAndStimulus(RATE, NPTS, params)
 
     return SimpleNamespace(
         powerFnGenerator=gen,
-        powerWidget=SimpleNamespace(rate=RATE, getSingleWave=getSingleWave),
+        powerWidget=SimpleNamespace(rate=RATE, getSingleWaveAndStimulus=getSingleWaveAndStimulus),
         getChannelCmds=lambda wave, rate: {'shutter': (wave != 0).astype(np.byte)},
     )
 
@@ -99,7 +99,8 @@ def test_generateTask_simple_mode(taskGui):
 def test_generateTask_advanced_mode(taskGui):
     gen = taskGui.powerFnGenerator
     _addPulse(gen)
-    gen.forceAdvancedClicked()
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, 5*mW)')  # advanced mode, no stim(...)
+    assert gen.advancedMode
     cmd = LaserTaskGui.generateTask(taskGui, {})
     assert 'powerWaveform' in cmd
     assert 'stimulus' not in cmd

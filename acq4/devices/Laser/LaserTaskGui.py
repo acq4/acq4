@@ -153,8 +153,7 @@ class LaserTaskGui(DAQGenericTaskGui):
         ## Params looks like: {'amp': 7} where 'amp' is the name of a sequence parameter, and 7 is the 7th value in the list of 'amp'
         params = {(k[6:] if k.startswith('power.') else k): v for k, v in (params or {}).items()}
         rate = self.powerWidget.rate
-        wave = self.powerWidget.getSingleWave(params)
-        stim = self.powerFnGenerator.getStimulus(params)  # after getSingleWave, which sets the offset
+        wave, stim = self.powerWidget.getSingleWaveAndStimulus(params)
         rawCmds = self.getChannelCmds(wave, rate)
         
         ### structure task in DAQGeneric-compatible way

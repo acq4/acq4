@@ -182,7 +182,6 @@ def test_generateTask_simple_mode(clampGui):
     for params, amp in [({}, -10e-3), ({'Pulse_amplitude': 1}, -20e-3)]:
         task = clampGui.generateTask(params)
         stim = task['stimulus']
-        assert stim is gen.getStimulus(params)
         assert stim.units == 'V'
         assert [type(i) for i in stim.items] == [stimuli.Offset, stimuli.SquarePulse]
         assert stim.items[0].amplitude == -65e-3
@@ -193,7 +192,8 @@ def test_generateTask_simple_mode(clampGui):
 def test_generateTask_advanced_mode(clampGui):
     gen = clampGui.ui.waveGeneratorWidget
     _addPulse(gen)
-    gen.forceAdvancedClicked()
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, -10*mV)')  # advanced mode, no stim(...)
+    assert gen.advancedMode
     task = clampGui.generateTask()
     assert 'command' in task
     assert 'stimulus' not in task

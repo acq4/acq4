@@ -44,29 +44,15 @@ def _seqPoints(gen):
         yield dict(zip(names, idx))
 
 
-def _advancedWaves(gen, points):
-    """Evaluate the compiled function string in advanced mode at each point."""
-    gen.forceAdvancedClicked()
-    assert gen.advancedMode
-    waves = [gen.getSingle(RATE, NPTS, p) for p in points]
-    gen.forceSimpleClicked()
-    assert not gen.advancedMode
-    return waves
+def _stim(gen, params=None):
+    return gen.getSingleAndStimulus(RATE, NPTS, params)[1]
 
 
-def _assertParity(gen, exact=True):
-    points = list(_seqPoints(gen))
-    simple = [gen.getSingle(RATE, NPTS, p) for p in points]
-    for p, w in zip(points, simple):
-        expected = gen.getStimulus(p).eval(n_pts=NPTS, sample_rate=RATE).data
-        np.testing.assert_array_equal(w, expected)
-    advanced = _advancedWaves(gen, points)
-    for s, a in zip(simple, advanced):
-        if exact:
-            np.testing.assert_array_equal(s, a)
-        else:
-            np.testing.assert_allclose(s, a, rtol=1e-12, atol=1e-20)
-    return points, simple
+def _assertStimulusReproducesWave(gen):
+    """At every sequence point, the recorded stimulus evaluates to the generated waveform."""
+    for p in _seqPoints(gen):
+        wave, stim = gen.getSingleAndStimulus(RATE, NPTS, p)
+        np.testing.assert_allclose(stim.eval(n_pts=NPTS, sample_rate=RATE).data, wave, rtol=1e-12, atol=1e-20)
 
 
 def _stimState(item):
@@ -79,7 +65,8 @@ TYPE_NAMES = [cls.menuName for cls in STIM_TYPES]
 
 
 def test_removed_types():
-    assert TYPE_NAMES == ['Pulse', 'Pulse Train', 'Sine', 'Chirp', 'Ramp', 'Psp', 'Offset', 'Noise', 'Pwm', 'Filter']
+    # the pre-neuroanalysis waveform types are no longer offered
+    assert not {'Sine Wave', 'Square Wave', 'Saw Wave', 'List Wave', 'Steps'} & set(TYPE_NAMES)
 
 
 @pytest.mark.parametrize('menuName', TYPE_NAMES)
@@ -88,7 +75,7 @@ def test_each_type(gen, menuName):
     _setAmplitudes(item)
     assert not gen.advancedMode
     assert gen.test(), gen.ui.errorText.toPlainText()
-    stim = gen.getStimulus()
+    stim = _stim(gen)
     assert isinstance(stim, stimuli.Stimulus)
     assert stim.units == 'A'
     assert len(stim.items) == 1
@@ -99,9 +86,9 @@ def test_each_type(gen, menuName):
     if menuName not in ('Pwm', 'Filter'):  # empty inputs give zero output
         assert np.abs(wave).max() > 0
     # manual saved state matches neuroanalysis' own
-    assert _stimState(item) == item.buildStimulus({}).save()
+    assert _stimState(item) == stim.items[0].save()
     assert gen.functionString().startswith('stim(')
-    _assertParity(gen)
+    _assertStimulusReproducesWave(gen)
 
 
 @pytest.mark.parametrize('menuName', TYPE_NAMES)
@@ -137,7 +124,7 @@ def test_axis_meta_and_units(gen):
     assert sine.param('phase').opts.get('axis') is None
     gen.setMeta('y', units='V')
     assert sine.param('amplitude').opts['units'] == 'V'
-    assert gen.getStimulus().units == 'V'
+    assert _stim(gen).units == 'V'
 
 
 def test_root_units_from_suffix(gen):
@@ -145,50 +132,84 @@ def test_root_units_from_suffix(gen):
     gen.meta['y'] = {}
     gen.setMeta('y', suffix='V', siPrefix=True)
     _add(gen.stimParams, 'Pulse')
-    assert gen.getStimulus().units == 'V'
+    assert _stim(gen).units == 'V'
 
 
 def test_offset(gen):
     pulse = _add(gen.stimParams, 'Pulse')
     pulse['amplitude'] = 1e-9
     gen.setOffset(-60e-3)
-    stim = gen.getStimulus()
+    stim = _stim(gen)
     assert isinstance(stim.items[0], stimuli.Offset)
     assert stim.items[0].amplitude == -60e-3
     assert isinstance(stim.items[1], stimuli.SquarePulse)
     wave = gen.getSingle(RATE, NPTS)
     assert wave[0] == -60e-3
-    _assertParity(gen, exact=False)
+    _assertStimulusReproducesWave(gen)
 
 
 def test_no_offset_item_when_zero(gen):
     _add(gen.stimParams, 'Pulse')
-    assert [type(i) for i in gen.getStimulus().items] == [stimuli.SquarePulse]
+    assert [type(i) for i in _stim(gen).items] == [stimuli.SquarePulse]
 
 
 def test_empty_tree(gen):
-    assert gen.functionString() == ''
+    assert gen.functionString() == 'stim()'
     gen.setOffset(1.0)
-    np.testing.assert_array_equal(gen.getSingle(RATE, 10), np.ones(10))
+    wave, stim = gen.getSingleAndStimulus(RATE, 10)
+    np.testing.assert_array_equal(wave, np.ones(10))
+    assert stim.items == (stimuli.Offset(1.0),)
 
 
-def test_getStimulus_none_in_advanced_mode(gen):
-    _add(gen.stimParams, 'Pulse')
-    gen.forceAdvancedClicked()
-    assert gen.getStimulus() is None
-    assert gen.getStimulus({'Pulse_amplitude': 0}) is None
-
-
-def test_getStimulus_cached(gen):
+def test_advanced_mode_records_single_stim_call(gen):
     pulse = _add(gen.stimParams, 'Pulse')
-    s1 = gen.getStimulus()
-    assert gen.getStimulus() is s1
-    pulse['amplitude'] = 2e-9
-    s2 = gen.getStimulus()
+    pulse['amplitude'] = 1e-9
+    seq = pulse.param('amplitude')
+    seq['sequence'] = 'list'
+    seq['list'] = '1e-9, 2e-9'
+    gen.setOffset(-1e-9)
+    simple = [gen.getSingleAndStimulus(RATE, NPTS, p) for p in _seqPoints(gen)]
+    gen.forceAdvancedClicked()
+    assert gen.advancedMode
+    for p, (wave, stim) in zip(_seqPoints(gen), simple):
+        advWave, advStim = gen.getSingleAndStimulus(RATE, NPTS, p)
+        np.testing.assert_array_equal(advWave, wave)
+        assert advStim == stim
+        assert advStim.items[0] == stimuli.Offset(-1e-9)
+
+
+@pytest.mark.parametrize('func', [
+    'stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=1*nA)) + pulse(30*ms, 10*ms, 1*nA)',
+    'stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=1*nA)) * 2',
+    'pulse(30*ms, 10*ms, 1*nA)',
+    'a = stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=1*nA))\nb = stim()\nreturn b + a',
+])
+def test_advanced_mode_no_stimulus_unless_result_is_one_stim_call(gen, func):
+    gen.ui.functionText.setPlainText(func)
+    assert gen.advancedMode
+    wave, stim = gen.getSingleAndStimulus(RATE, NPTS)
+    assert np.abs(wave).max() > 0
+    assert stim is None
+
+
+def test_advanced_mode_stim_output_read_only(gen):
+    # changing stim()'s output in place would make the recorded stimulus wrong
+    gen.ui.functionText.setPlainText(
+        'a = stim(SquarePulse(start_time=10*ms, duration=10*ms, amplitude=1*nA))\na[0] = 1\nreturn a')
+    assert gen.advancedMode
+    with pytest.raises(ValueError, match='read-only'):
+        gen.getSingle(RATE, NPTS)
+
+
+def test_stimulus_new_per_call(gen):
+    # each call returns its own Stimulus, built with the current units
+    _add(gen.stimParams, 'Pulse')
+    s1 = _stim(gen)
+    gen.setMeta('y', units='V')
+    s2 = _stim(gen)  # waveform from the cache
     assert s2 is not s1
-    assert s2.items[0].amplitude == 2e-9
-    gen.setOffset(1e-3)
-    assert gen.getStimulus() is not s2
+    assert s2.items[0] is not s1.items[0]
+    assert (s1.units, s2.units) == ('A', 'V')
 
 
 def test_advanced_test_tolerates_low_rate(gen):
@@ -206,6 +227,41 @@ def test_invalid_parameters_reported(gen):
     assert 'duration' in gen.ui.errorText.toPlainText()
 
 
+def test_simple_mode_error_at_real_sample_rate(gen):
+    sine = _add(gen.stimParams, 'Sine')
+    sine['amplitude'] = 1e-9
+    gen.getSingle(RATE, NPTS)
+    assert gen.test()
+    sine['frequency'] = RATE  # above Nyquist only at the real rate
+    assert not gen.test()
+    assert 'twice the frequency' in gen.ui.errorText.toPlainText()
+
+
+def test_warning_pulse_shorter_than_sample(gen):
+    train = _add(gen.stimParams, 'Pulse Train')
+    train['amplitude'] = 1e-9
+    gen.getSingle(RATE, NPTS)
+    assert gen.ui.errorText.toPlainText() == ''
+    train['pulse_duration'] = 0.5 / RATE
+    assert gen.ui.errorText.toPlainText() == 'WARNING: Pulse width 5e-05 s is too short for rate 10000 Hz'
+    train['pulse_duration'] = 1 / RATE
+    assert gen.ui.errorText.toPlainText() == ''
+
+
+def test_warning_stimulus_past_waveform_end(gen):
+    pwm = _add(gen.stimParams, 'Pwm')
+    pwm['start_time'] = 0
+    pwm['amplitude'] = 1e-9
+    sine = _add(pwm.param('duty'), 'Sine')  # nested inputs count too
+    sine['duration'] = NPTS / RATE
+    gen.getSingle(RATE, NPTS)
+    assert gen.ui.errorText.toPlainText() == ''
+    sine['start_time'] = 0.01
+    assert 'longer than generated waveform' in gen.ui.errorText.toPlainText()
+    sine['start_time'] = 0
+    assert gen.ui.errorText.toPlainText() == ''
+
+
 def test_sequences(gen):
     pulse = _add(gen.stimParams, 'Pulse')
     pulse['amplitude'] = 1e-9
@@ -221,14 +277,14 @@ def test_sequences(gen):
     seqs = gen.listSequences()
     assert list(seqs) == ['Pulse_amplitude', 'PulseTrain_n_pulses']
     np.testing.assert_allclose(seqs['Pulse_amplitude'], [1e-9, 2e-9, 3e-9])
-    stim = gen.getStimulus({'Pulse_amplitude': 2, 'PulseTrain_n_pulses': 1})
+    stim = _stim(gen, {'Pulse_amplitude': 2, 'PulseTrain_n_pulses': 1})
     assert stim.items[0].amplitude == 3e-9
     assert stim.items[1].n_pulses == 3
     assert isinstance(stim.items[1].n_pulses, int)
     w = gen.getSingle(RATE, NPTS, params={'Pulse_amplitude': 1})
     assert np.isclose(w[150], 2e-9)
     assert 'n_pulses=round(PulseTrain_n_pulses)' in gen.functionString()
-    _assertParity(gen)
+    _assertStimulusReproducesWave(gen)
 
 
 def test_pwm_with_sequenced_sine_duty(gen):
@@ -252,9 +308,9 @@ def test_pwm_with_sequenced_sine_duty(gen):
     assert sine.param('duration').opts['units'] == 's'
 
     assert list(gen.listSequences()) == ['Pwm_duty_Sine_amplitude']
-    stim = gen.getStimulus({'Pwm_duty_Sine_amplitude': 1})
+    stim = _stim(gen, {'Pwm_duty_Sine_amplitude': 1})
     assert stim.items[0].duty.items[0].amplitude == 0.4
-    assert gen.getStimulus().items[0].duty.items[0].amplitude == 0.25
+    assert _stim(gen).items[0].duty.items[0].amplitude == 0.25
 
     # zero sine amplitude -> constant 50% duty
     w0 = gen.getSingle(RATE, NPTS, {'Pwm_duty_Sine_amplitude': 0})
@@ -265,7 +321,7 @@ def test_pwm_with_sequenced_sine_duty(gen):
     state = gen.saveState()['stimuli']
     assert state['items'][0]['sequences'] == {
         'duty.Sine.amplitude': {'sequence': 'list', 'list': '0, 0.4', 'randomize': False}}
-    _assertParity(gen)
+    _assertStimulusReproducesWave(gen)
 
 
 def test_filter_with_noise_input(gen):
@@ -282,10 +338,11 @@ def test_filter_with_noise_input(gen):
 
     assert list(gen.listSequences()) == ['Filter_input_Noise_seed']
     filtered = gen.getSingle(RATE, NPTS, {'Filter_input_Noise_seed': 0})
-    raw = gen.getStimulus({'Filter_input_Noise_seed': 0}).items[0].input.eval(n_pts=NPTS, sample_rate=RATE).data
+    root = _stim(gen, {'Filter_input_Noise_seed': 0})  # items reference their root weakly
+    raw = root.items[0].input.eval(n_pts=NPTS, sample_rate=RATE).data
     assert filtered.std() < 0.5 * raw.std()
-    assert gen.getStimulus({'Filter_input_Noise_seed': 1}).items[0].input.items[0].seed == 2
-    _assertParity(gen)
+    assert _stim(gen, {'Filter_input_Noise_seed': 1}).items[0].input.items[0].seed == 2
+    _assertStimulusReproducesWave(gen)
 
 
 def test_two_level_nesting(gen):
@@ -308,12 +365,12 @@ def test_two_level_nesting(gen):
 
     name = 'Filter_input_Pwm_duty_Sine_amplitude'
     assert list(gen.listSequences()) == [name]
-    stim = gen.getStimulus({name: 1})
+    stim = _stim(gen, {name: 1})
     assert stim.items[0].input.items[0].duty.items[0].amplitude == 0.4
 
     state = gen.saveState()
     assert list(state['stimuli']['items'][0]['sequences']) == ['input.Pwm.duty.Sine.amplitude']
-    _assertParity(gen)
+    _assertStimulusReproducesWave(gen)
 
     other = StimGenerator()
     for axis in ('x', 'y', 'xy'):
@@ -365,14 +422,14 @@ def test_sequence_over_sum(gen, menuName, durAttr):
     name = f'{pulse.name()}_sum'
     assert list(gen.listSequences()) == [name]
     assert f'{durAttr}={name} / (1*nA)' in gen.functionString()
-    durs = [getattr(gen.getStimulus({name: i}).items[0], durAttr) for i in range(2)]
+    durs = [getattr(_stim(gen, {name: i}).items[0], durAttr) for i in range(2)]
     np.testing.assert_allclose(durs, [1e-3, 3e-3])
-    _assertParity(gen)
+    _assertStimulusReproducesWave(gen)
 
     s['sequence'] = 'off'
     pulse['sum', 'affect'] = 'amplitude'
     s['sequence'] = 'list'
-    amps = [gen.getStimulus({name: i}).items[0].amplitude for i in range(2)]
+    amps = [_stim(gen, {name: i}).items[0].amplitude for i in range(2)]
     np.testing.assert_allclose(amps, [0.5e-9, 1.5e-9])
     assert gen.saveState()['stimuli']['items'][0]['ui']['affect'] == 'amplitude'
 
@@ -501,7 +558,7 @@ def test_legacy_load(gen):
     assert list(seqs['PulseTrain_n_pulses']) == [3, 4, 5, 6, 7, 8]
     np.testing.assert_allclose(seqs['PulseTrain2_interval'], [0.01, 0.02])
 
-    items = gen.getStimulus().items
+    items = _stim(gen).items
     p, p2, t, t2 = items
     assert (type(p), p.start_time, p.duration, p.amplitude) == (stimuli.SquarePulse, 0.01, 0.02, -5e-11)
     assert (p2.start_time, p2.duration) == (0.005, 0.01)
@@ -514,16 +571,17 @@ def test_legacy_load(gen):
     assert train.param('pulse_duration')['randomize'] is True
     assert gen.stimParams.child('Pulse')['sum', 'affect'] == 'duration'
 
-    assert gen.getStimulus({'PulseTrain_n_pulses': 5}).items[2].n_pulses == 8
-    assert gen.getStimulus({'Pulse2_amplitude': 4}).items[1].amplitude == pytest.approx(1e-10)
+    assert _stim(gen, {'PulseTrain_n_pulses': 5}).items[2].n_pulses == 8
+    assert _stim(gen, {'Pulse2_amplitude': 4}).items[1].amplitude == pytest.approx(1e-10)
 
     # matches the legacy waveform function for a pulse train
     from acq4.util.generator import waveforms
-    w = gen.getStimulus({'PulseTrain_n_pulses': 0}).items[2].eval(n_pts=NPTS, sample_rate=RATE).data
+    root = _stim(gen, {'PulseTrain_n_pulses': 0})  # items reference their root weakly
+    w = root.items[2].eval(n_pts=NPTS, sample_rate=RATE).data
     old = waveforms.pulse({'rate': RATE, 'nPts': NPTS}, times=0.0 + np.linspace(0, 0.01 * 2, 3), widths=0.002, values=0.1)
     np.testing.assert_array_equal(w, old)
 
-    _assertParity(gen)
+    _assertStimulusReproducesWave(gen)
 
 
 def test_legacy_round_trip_to_new_format(gen):
@@ -559,9 +617,9 @@ def test_stimulusFromState_new(gen):
     _add(gen.stimParams, 'Pulse')
     state = gen.saveState()['stimuli']
     pwmStim = stimulusFromState(state, 'Pwm')
-    assert pwmStim == gen.getStimulus().items[0].__class__.load(gen.getStimulus().items[0].save())
+    assert pwmStim == _stim(gen).items[0]
     assert pwmStim.duty.items[0].amplitude == 0.3  # default, not sequenced
-    assert stimulusFromState(state, 'Pulse') == gen.stimParams.child('Pulse').buildStimulus({})
+    assert stimulusFromState(state, 'Pulse') == _stim(gen).items[1]
 
 
 def test_legacy_advanced_range_sequence(gen):
@@ -571,7 +629,7 @@ def test_legacy_advanced_range_sequence(gen):
         'params': {'amp': {'default': '10*mV', 'sequence': 'range', 'start': '20*mV', 'stop': '30*mV', 'steps': 5}},
     })
     np.testing.assert_allclose(gen.listSequences()['amp'], np.linspace(20e-3, 30e-3, 5))
-    assert gen.getStimulus() is None
+    assert gen.getSingleAndStimulus(RATE, NPTS)[1] is None  # pulse(), not stim()
 
 
 def test_seqparameter_standalone_compile():

@@ -21,15 +21,13 @@ from neuroanalysis import stimuli
 from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
-from .StimParamSet import StimParamSet
+from .StimParamSet import STIM_TYPES, StimParamSet
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
 
-## neuroanalysis classes available to advanced-mode functions
-STIMULUS_CLASSES = {cls.__name__: cls for cls in [
-    stimuli.Stimulus, stimuli.SquarePulse, stimuli.SquarePulseTrain, stimuli.Sine, stimuli.Chirp,
-    stimuli.Ramp, stimuli.Psp, stimuli.Offset, stimuli.Noise, stimuli.Pwm, stimuli.Filter,
-]}
+## neuroanalysis classes available to evaluated functions: those of the simple stim tree, plus the
+## Stimulus container its compiled text uses for inputs
+STIMULUS_CLASSES = {cls.__name__: cls for cls in [stimuli.Stimulus] + [t.stimClass for t in STIM_TYPES]}
 
 
 class StimGenerator(Qt.QWidget):
@@ -54,7 +52,6 @@ class StimGenerator(Qt.QWidget):
         self.pSpace = None    ## cached sequence parameter space
         
         self.cache = {}       ## cached waveforms
-        self.stimCache = {}   ## cached simple-mode Stimulus objects, keyed like self.cache
         self.cacheRate = None
         self.cacheNPts = None
         
@@ -131,7 +128,6 @@ class StimGenerator(Qt.QWidget):
 
     def clearCache(self):
         self.cache = {}
-        self.stimCache = {}
     
     def functionString(self):
         return str(self.ui.functionText.toPlainText())
@@ -208,7 +204,8 @@ class StimGenerator(Qt.QWidget):
         self.setAdvancedMode(True)
         self.clearCache()
         self.pSpace = None
-        if self.test():
+        ## while stimParamsChanged drives (lockMode), funcChanged follows and does the test and update
+        if not self.lockMode and self.test():
             self.autoUpdate()
         self.sigParametersChanged.emit()
         self.sigStateChanged.emit()
@@ -246,13 +243,12 @@ class StimGenerator(Qt.QWidget):
             self.setError("Error in parameter list:\n" + str(sys.exc_info()[1]))
             return False
         try:
-            if self.advancedMode:
-                self._evalFunction(1, 1, {}, evalStimuli=False)
-            else:
-                self.getStimulus({})
-                if self.cacheRate is not None:
-                    self.getSingle(self.cacheRate, self.cacheNPts)
+            self._evalFunction(1, 1, {}, evalStimuli=False)
             self.setError()
+            if not self.advancedMode and self.cacheRate is not None:
+                ## evaluate at the real sample rate (not cached, so its warnings are shown)
+                self.cache.pop((), None)
+                self.getSingle(self.cacheRate, self.cacheNPts)
             return True
         except:
             self.setError("Error in function:\n" + str(sys.exc_info()[1]))
@@ -347,54 +343,38 @@ class StimGenerator(Qt.QWidget):
         
     def getSingle(self, rate, nPts, params=None):
         """
-        Return a single generated waveform (possibly cached) with the given sample rate
-        number of samples, and sequence parameters.
-
-        In simple mode this is ``getStimulus(params).eval(...).data``; in advanced mode the
-        function string is evaluated and ``self.offset`` added.
+        Return a single generated waveform (possibly cached) with the given sample rate,
+        number of samples, and sequence parameters: the function string's result plus ``self.offset``.
         """
+        return self._getSingle(rate, nPts, params, withStimulus=False)[0]
+
+    def getSingleAndStimulus(self, rate, nPts, params=None):
+        """Return ``(waveform, stimulus)`` for one sequence point, both from the current function and offset.
+
+        *waveform* is as for getSingle(). *stimulus* is a new root Stimulus that the waveform was generated
+        from, or None unless the function's result is exactly the output of one ``stim(...)`` call. The root
+        holds ``Offset(self.offset)`` (if nonzero) followed by the ``stim(...)`` items, with units from the
+        'y' meta.
+        """
+        return self._getSingle(rate, nPts, params, withStimulus=True)
+
+    def _getSingle(self, rate, nPts, params, withStimulus):
         if params is None:
             params = {}
 
         if self.cacheRate != rate or self.cacheNPts != nPts:
             self.clearCache()
+            self.cacheRate = rate
+            self.cacheNPts = nPts
 
         paramKey = tuple(params.items())
         if paramKey in self.cache:
-            return self.cache[paramKey]
+            stim = self._evalFunction(rate, nPts, params, evalStimuli=False)[1] if withStimulus else None
+            return self.cache[paramKey], stim
 
-        self.cacheRate = rate
-        self.cacheNPts = nPts
-
-        if self.advancedMode:
-            ret = self._evalFunction(rate, nPts, params)
-        else:
-            ret = self.getStimulus(params).eval(n_pts=nPts, sample_rate=rate).data
-            self.setError()
-
-        self.cache[paramKey] = ret
-        return ret
-
-    def getStimulus(self, params=None):
-        """Return the root Stimulus for sequence point *params* (as for getSingle), or None in advanced mode.
-
-        The root holds ``Offset(self.offset)`` (if nonzero) followed by the tree's items, with units from
-        the 'y' meta. Cached until the stimulus or offset changes; callers must not modify it.
-        """
-        if self.advancedMode:
-            return None
-        if params is None:
-            params = {}
-        paramKey = tuple(params.items())
-        if paramKey in self.stimCache:
-            return self.stimCache[paramKey]
-        items = self.stimParams.buildStimuli(self._seqNamespace(params))
-        if self.offset != 0:
-            items.insert(0, stimuli.Offset(float(self.offset)))
-        units = self.meta['y'].get('units') or self.meta['y'].get('suffix') or None
-        stim = stimuli.Stimulus(description='StimGenerator', units=units, items=items)
-        self.stimCache[paramKey] = stim
-        return stim
+        wave, stim = self._evalFunction(rate, nPts, params)
+        self.cache[paramKey] = wave
+        return wave, stim
 
     def _seqNamespace(self, params):
         """Return {seqName: value} for every sequence parameter at point *params* (defaults where absent)."""
@@ -412,10 +392,12 @@ class StimGenerator(Qt.QWidget):
         return ns
 
     def _evalFunction(self, rate, nPts, params, evalStimuli=True):
-        """Evaluate the advanced-mode function string and add self.offset.
+        """Evaluate the function string at sequence point *params*; return ``(waveform, stimulus)``.
 
-        With *evalStimuli* False, ``stim(...)`` builds its Stimulus but returns zeros (for validating
-        at sample rates the stimuli may reject).
+        *waveform* has self.offset added; *stimulus* is as for getSingleAndStimulus().
+        With *evalStimuli* False, ``stim(...)`` builds its Stimulus but returns zeros, and the error box is
+        left alone (for validating at sample rates the stimuli may reject, or for rebuilding the stimulus
+        of a cached waveform).
         """
         ## create namespace with generator functions.
         ##   - iterates over all functions provided in waveforms module
@@ -434,14 +416,23 @@ class StimGenerator(Qt.QWidget):
         ## add units into namespace
         ns.update(units.allUnits)
 
-        ## neuroanalysis stimulus classes, and stim(*items) -> ndarray of their sum
+        ## neuroanalysis stimulus classes, and stim(*items) -> read-only ndarray of their sum
         ns.update(STIMULUS_CLASSES)
+        stimUnits = self.meta['y'].get('units') or self.meta['y'].get('suffix') or None
+        built = []  ## (output, root Stimulus) of each stim() call
 
         def stim(*items):
-            root = stimuli.Stimulus(items=items)
-            if not evalStimuli:
-                return np.zeros(nPts)
-            return root.eval(n_pts=nPts, sample_rate=rate).data
+            root = stimuli.Stimulus(description='StimGenerator', units=stimUnits, items=items)
+            if evalStimuli:
+                warnings = _stimulusWarnings(root, rate, nPts)
+                if warnings:
+                    arg['message'] = '\n'.join(warnings)
+                out = root.eval(n_pts=nPts, sample_rate=rate).data
+            else:
+                out = np.zeros(nPts)
+            out.setflags(write=False)  ## so the output can't be changed away from its recorded stimulus
+            built.append((out, root))
+            return out
         ns['stim'] = stim
 
         ## add extra parameters to namespace
@@ -467,16 +458,22 @@ class StimGenerator(Qt.QWidget):
                     err.lineno -= 1
                     raise err
 
+        stimulus = None
+        for out, root in built:
+            out.setflags(write=True)
+            if out is ret:
+                stimulus = root
+        if stimulus is not None and self.offset != 0:
+            stimulus.insert_item(0, stimuli.Offset(float(self.offset)))
+
         if isinstance(ret, np.ndarray):
             ret += self.offset
         elif ret is not None:
             raise TypeError("Function must return ndarray or None.")
 
-        if 'message' in arg:
-            self.setError(arg['message'])
-        else:
-            self.setError()
-        return ret
+        if evalStimuli:
+            self.setError(arg.get('message'))
+        return ret, stimulus
 
     def makeWaveFunction(self, name, arg):
         ## Creates a copy of a wave function (such as steps or pulses) with the first parameter filled in
@@ -485,6 +482,23 @@ class StimGenerator(Qt.QWidget):
         return lambda *args, **kwargs: obj(arg, *args, **kwargs)
         
 
+
+
+def _stimulusWarnings(root, rate, nPts):
+    """Return warnings for square pulses shorter than one sample and for stimuli ending after the waveform."""
+    warnings = {}
+    end = 0
+    todo = [root]
+    while todo:
+        s = todo.pop()
+        todo.extend(s.items)
+        todo.extend(s.inputs.values())
+        end = max(end, s.global_end_time)
+        if isinstance(s, stimuli.SquarePulse) and s.duration * rate < 1:
+            warnings[f"WARNING: Pulse width {s.duration:g} s is too short for rate {rate:g} Hz"] = None
+    if end > nPts / rate:
+        warnings["WARNING: Function is longer than generated waveform."] = None
+    return list(warnings)
 
 
 ## Old sequence parsing functions for backward compatibility:
