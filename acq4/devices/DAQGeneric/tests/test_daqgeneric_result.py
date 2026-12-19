@@ -241,6 +241,36 @@ def test_channel_subsets(rig, channels):
     assertGenResult(final, genTask, channels, dtype=dtype)
 
 
+def test_inverted_digital_input_reads_inverted_as_int64():
+    """invert: True maps with scale = offset = -1; numpy 2 rejects that on unsigned data."""
+    dm = FakeManager()
+    di2 = '/Dev1/port0/line3'
+    WaveDAQ(dm, waves={DI: diWave, di2: lambda n, r: diWave(n, r) // 2})
+    DAQGeneric(
+        dm,
+        {
+            'channels': {
+                'Plain': {'device': 'DAQ', 'channel': DI, 'type': 'di'},
+                'Inv': {'device': 'DAQ', 'channel': di2, 'type': 'di', 'invert': True},
+            }
+        },
+        'Digs',
+    )
+    command = {
+        'protocol': {'duration': NPTS / RATE},
+        'DAQ': {'rate': RATE, 'numPts': NPTS},
+        'Digs': {'Plain': {'record': True}, 'Inv': {'record': True}},
+    }
+    task, result = runTask(dm, command)
+    data = result['Digs']
+    cols = {c['name']: i for i, c in enumerate(data.infoCopy(0)['cols'])}
+    plain = np.asarray(data[cols['Plain']])
+    inv = np.asarray(data[cols['Inv']])
+    np.testing.assert_array_equal(plain, diWave(NPTS, RATE))
+    np.testing.assert_array_equal(inv, 1 - diWave(NPTS, RATE) // 2)
+    assert inv.dtype == np.int64
+
+
 def test_no_buffered_channels_returns_none(rig):
     dm, gen = rig
     DAQGeneric(dm, {'channels': {'P': dict(CHANNELS['In1'])}}, 'Probe')
