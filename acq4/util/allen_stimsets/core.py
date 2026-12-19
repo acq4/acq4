@@ -140,16 +140,15 @@ class AmplifierSettings:
     """Amplifier and clamp-device changes requested by an analysis function; None leaves a setting alone.
 
     The runner snapshots every setting it changes and restores it at the end of the requested scope,
-    except the results of auto calibrations (``bridgeBalance='auto'``, ``pipetteOffset='auto'``), which
-    are kept.
+    except the result of the auto pipette offset calibration (``pipetteOffset='auto'``), which is
+    kept. ``holdingEnabled`` supports only False (MCC holding off and ACQ4 holding 0); True raises
+    ValueError when applied.
     """
 
     holdingEnabled: Optional[bool] = None
     holding: Optional[float] = None  # pA (IC) or mV (VC)
-    bridgeBalanceEnabled: Optional[bool] = None
-    bridgeBalance: Optional[float | Literal['auto']] = None  # MOhm
-    capNeutralizationEnabled: Optional[bool] = None
-    capNeutralization: Optional[float] = None  # pF
+    bridgeBalanceEnabled: Optional[bool] = None  # IC only
+    capNeutralizationEnabled: Optional[bool] = None  # IC only
     pipetteOffset: Optional[Literal['auto']] = None
     besselFilter: Optional[float] = None  # Hz; primary output low-pass
     autobiasEnabled: Optional[bool] = None

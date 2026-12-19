@@ -25,6 +25,7 @@ from ..core import (
     SweepDecision,
     ZeroCommand,
 )
+from ..amplifier import MCC_IC_ONLY_PARAMS, MCC_PARAMS
 from ..functions.base import AnalysisFunction
 from ..notebook import Notebook
 from ..runner import StimsetRunner
@@ -106,12 +107,11 @@ def passThrough(
 def ampState(clamp):
     """Return the amplifier settings the runner may touch, per mode, plus holding and autobias."""
     state = {'mode': clamp.getMode(), 'holding': dict(clamp.holding)}
-    params = ['HoldingEnable', 'PrimarySignalLPF', 'PipetteOffset']
-    icParams = ['BridgeBalEnable', 'BridgeBalResist', 'NeutralizationEnable', 'NeutralizationCap']
     original = clamp.getMode()
     for mode in ('VC', 'IC'):
         clamp.setMode(mode)
-        state[mode] = clamp.mc.getParams(params + (icParams if mode == 'IC' else []))
+        params = [p for p in MCC_PARAMS if mode == 'IC' or p not in MCC_IC_ONLY_PARAMS]
+        state[mode] = clamp.mc.getParams(params)
     clamp.setMode(original)
     state['autobias'] = (clamp.autoBiasEnabled(), clamp.autoBiasTarget())
     state['testPulse'] = clamp.testPulseEnabled()
@@ -145,9 +145,7 @@ def run(man, clampName='Clamp1', storageDir=None, icDascale=20.0, vcIti=2.0, icI
         dascale=icDascale,
         amplifier=AmplifierSettings(
             bridgeBalanceEnabled=False,
-            bridgeBalance=10.0,
             capNeutralizationEnabled=False,
-            capNeutralization=1.0,
             besselFilter=6000.0,
         ),
         runAmplifier=AmplifierSettings(autobiasEnabled=True, autobiasTarget=-65.0),

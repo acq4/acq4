@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from .core import AmplifierSettings, ClampMode, TestPulseSettings, siPerMiesUnit
 
 logger = logging.getLogger(__name__)
 
-# AmplifierSettings field -> (MCC parameter, SI per MIES unit). MCC parameters apply to the current mode.
-_MCC_PARAMS = {
-    'bridgeBalanceEnabled': ('BridgeBalEnable', None),
-    'bridgeBalance': ('BridgeBalResist', 1e6),  # MOhm
-    'capNeutralizationEnabled': ('NeutralizationEnable', None),
-    'capNeutralization': ('NeutralizationCap', 1e-12),  # pF
-    'besselFilter': ('PrimarySignalLPF', 1.0),  # Hz
+# AmplifierSettings field -> the MCC parameter it sets, in the current mode, with the same value
+_SETTING_PARAMS = {
+    'bridgeBalanceEnabled': 'BridgeBalEnable',
+    'capNeutralizationEnabled': 'NeutralizationEnable',
+    'besselFilter': 'PrimarySignalLPF',  # Hz
 }
-_IC_ONLY = {'BridgeBalEnable', 'BridgeBalResist', 'NeutralizationEnable', 'NeutralizationCap'}
+# Every MCC parameter (MultiClamp getParam/setParam name) that AmplifierControl reads or changes
+MCC_PARAMS = ('HoldingEnable', 'PipetteOffset', *_SETTING_PARAMS.values())
+# The MCC_PARAMS that exist only in IC (and I=0), not in VC
+MCC_IC_ONLY_PARAMS = frozenset({'BridgeBalEnable', 'NeutralizationEnable'})
 
 
 @dataclass
@@ -28,10 +28,6 @@ class _Entry:
     name: str  # MCC parameter, or the kind
     mode: Optional[str]  # clamp mode the value belongs to; None if mode-independent
     value: Any  # original value, SI
-    order: int = field(default_factory=lambda: next(_order))
-
-
-_order = itertools.count()  # orders scope entries against auto calibrations
 
 
 class AmplifierScope:
@@ -49,9 +45,6 @@ class AmplifierScope:
         if not any(e.kind == kind and e.name == name and e.mode == mode for e in self.entries):
             self.entries.append(_Entry(kind, name, mode, value))
 
-    def __bool__(self) -> bool:
-        return bool(self.entries)
-
 
 class AmplifierControl:
     """Reads and changes the amplifier and clamp-device settings named in AmplifierSettings.
@@ -65,7 +58,6 @@ class AmplifierControl:
     def __init__(self, clamp, log: Optional[logging.Logger] = None):
         self.clamp = clamp
         self.log = log or logger
-        self._calibrated: dict[tuple[str, str], int] = {}  # (MCC parameter, mode) -> order
 
     def holding(self, mode: ClampMode) -> float:
         """Return the holding command of *mode* in MIES units (mV VC, pA IC)."""
@@ -79,9 +71,9 @@ class AmplifierControl:
     def apply(self, settings: AmplifierSettings, mode: ClampMode, scope: AmplifierScope) -> None:
         """Apply *settings* with the clamp in *mode*, recording originals in *scope* before each change.
 
-        Auto calibrations (``'auto'`` pipette offset and bridge balance) are not recorded: they are kept.
-        Raises RuntimeError if the clamp is not in *mode*, ValueError for settings that do not exist in
-        *mode* or that conflict.
+        The auto pipette offset calibration is not recorded: it is kept. Raises RuntimeError if the
+        clamp is not in *mode*; ValueError for settings that do not exist in *mode*, that conflict,
+        or for holdingEnabled=True (only False is supported).
         """
         changes = settings.changes()
         if not changes:
@@ -93,30 +85,28 @@ class AmplifierControl:
             )
         if mode != 'IC':
             for name in changes:
-                if name in _MCC_PARAMS and _MCC_PARAMS[name][0] in _IC_ONLY:
+                if _SETTING_PARAMS.get(name) in MCC_IC_ONLY_PARAMS:
                     raise ValueError(f"{name} exists only in IC, not {mode}")
-
+        if settings.holdingEnabled is True:
+            # ACQ4 holding always applies; re-enabling MCC holding is not implemented
+            raise ValueError("holdingEnabled=True is not supported; only False (or None)")
         if settings.holdingEnabled is False and settings.holding is not None:
             raise ValueError("holdingEnabled=False conflicts with a holding value")
+
         if settings.holdingEnabled is False:
             if self.clamp.getParam('HoldingEnable'):
                 self._setMcc('HoldingEnable', False, mode, scope)
             self._setHolding(mode, 0.0, scope)
-        elif settings.holdingEnabled is True:
-            self.log.info("holdingEnabled=True: ACQ4 holding always applies; nothing to change")
         if settings.holding is not None:
             self._setHolding(mode, settings.holding * siPerMiesUnit(mode, 'command'), scope)
 
-        for name, (param, scale) in _MCC_PARAMS.items():
+        for name, param in _SETTING_PARAMS.items():
             value = changes.get(name)
-            if value is None or value == 'auto':
-                continue
-            self._setMcc(param, value if scale is None else value * scale, mode, scope)
+            if value is not None:
+                self._setMcc(param, value, mode, scope)
 
         if settings.pipetteOffset == 'auto':
             self._runAuto('PipetteOffset', self.clamp.autoPipetteOffset, mode, scope)
-        if settings.bridgeBalance == 'auto':
-            self._runAuto('BridgeBalResist', self.clamp.autoBridgeBalance, mode, scope)
 
         if settings.autobiasTarget is not None or settings.autobiasEnabled is not None:
             # autobias moves the IC holding; restore it with the autobias settings
@@ -135,16 +125,11 @@ class AmplifierControl:
     def restore(self, scope: AmplifierScope) -> None:
         """Restore every setting in *scope* to its original, newest change first, then empty *scope*.
 
-        A parameter auto-calibrated (pipette offset, bridge balance) after its entry was recorded keeps
-        the calibrated value. MCC parameters of another mode are restored by switching to that mode and
-        back. Each restore is logged; a failed restore is logged and the rest still run, then the first
-        error is raised.
+        MCC parameters of another mode are restored by switching to that mode and back. Each restore
+        is logged; a failed restore is logged and the rest still run, then the first error is raised.
         """
         errors = []
         for entry in reversed(scope.entries):
-            if self._calibrated.get((entry.name, entry.mode), -1) > entry.order:
-                self.log.info(f"{scope.label}: kept auto-calibrated {entry.name} ({entry.mode})")
-                continue
             try:
                 self._restoreEntry(entry, scope.label)
             except Exception as exc:
@@ -195,7 +180,6 @@ class AmplifierControl:
     def _runAuto(self, param: str, fn, mode: str, scope: AmplifierScope) -> None:
         before = self.clamp.getParam(param)
         fn()
-        self._calibrated[(param, mode)] = next(_order)
         self._logChange(scope, param, mode, before, self.clamp.getParam(param), auto=True)
 
     def _logChange(self, scope: AmplifierScope, name, mode, before, after, auto=False) -> None:
@@ -209,18 +193,11 @@ class AmplifierControl:
 def commandLimit(clamp, mode: ClampMode, manager) -> float:
     """Return the largest |command| the clamp's DA channel can output in *mode*, MIES units.
 
-    Uses the DAQ's AO range and the MultiClamp external command sensitivity. Clamps without one
-    (e.g. MockClamp) get inf, which disables the DAScale limit checks; a warning says so.
+    From ``clamp.commandRange(mode)`` (PatchClamp.commandRange). inf (e.g. MockClamp) disables the
+    DAScale limit checks and DAC-step rounding; a clamp that does not implement it raises
+    NotImplementedError. *manager* is unused; it goes once the runner stops passing it.
     """
-    if not hasattr(clamp, 'extCmdScale'):
-        logger.warning(f"{clamp.name()} has no command sensitivity; DAScale limit checks are off")
-        return float('inf')
-    daq = manager.getDevice(clamp.getDAQName('command'))
-    return (
-        max(abs(v) for v in daq._defaultAORange)
-        * clamp.extCmdScale(mode)
-        / siPerMiesUnit(mode, 'command')
-    )
+    return clamp.commandRange(mode) / siPerMiesUnit(mode, 'command')
 
 
 # MIES DAEphys defaults: 10 ms pulse, 35 % baseline, 10 mV VC, -50 pA IC.
