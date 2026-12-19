@@ -85,20 +85,30 @@ def _testPulseThread(dm):
 
 def test_test_pulse_stimulus_end_to_end(dm):
     thread = _testPulseThread(dm)
-    task = thread.createTask(thread.paramsForMode('VC'))
-    square = task.command['Clamp1']['stimulus']
-    assert isinstance(square, stimuli.SquarePulse)
+    thread._clampDev.holding['VC'] = -65e-3
+    params = thread.paramsForMode('VC')
+    assert params['average'] >= 2
+    task = thread.createTask(params)
+    root = task.command['Clamp1']['stimulus']
+    assert isinstance(root, stimuli.Stimulus)
+    assert isinstance(root.items[0], stimuli.Offset)
+    assert [type(i) for i in root.items[1:]] == [stimuli.SquarePulse] * params['average']
+    delivered = task.command['Clamp1']['command']
 
     task.execute(block=False)
     waitUntil(task.isDone)
     tp = thread._makeTpResult(task)
     assert isinstance(tp, PatchClampTestPulse)
-    assert tp._stimulus is square  # the object, not its saved state
+    assert type(tp._stimulus) is stimuli.SquarePulse  # the bare single pulse, not the root
+    assert 'testPulseSquare' not in task.command['Clamp1']
 
     result = task.getResult()['Clamp1']
     saved = result._info[-1]['Protocol']['stimulus']
-    assertSavedStimulus(saved, square)
-    assert task.command['Clamp1']['stimulus'] is square
+    assertSavedStimulus(saved, root)
+    loaded = stimuli.Stimulus.load(saved)
+    numPts = params['numPts'] * params['average']
+    np.testing.assert_array_equal(
+        loaded.eval(n_pts=numPts, sample_rate=params['sampleRate']).data, delivered)
 
 
 ## MultiClampTaskGui.generateTask
