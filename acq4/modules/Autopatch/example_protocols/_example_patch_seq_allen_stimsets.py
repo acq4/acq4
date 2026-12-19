@@ -46,14 +46,15 @@ from acq4.experiment.actions import (
     swap_tubes,
     verify_cell,
 )
-
-SMOKE_TEST = "EXTPSMOKET180424_DA_0"
-IN_BATH = "EXTPINBATH180424_DA_0"
-CELL_ATTACHED = "EXTPCllATT180424_DA_0"
-BREAK_IN = "EXTPBREAKN180424_DA_0"
-WHOLE_CELL_CHAIN = ("X0NRMP_DA_0", "X7RampN3_DA_0")
-CHIRP_CHAIN = ("C2CHIRPA180503_DA_0", "C2CHIRPB180503_DA_0")
-EXPERIMENT_END = "EXTPEXPEND180424_DA_0"
+from acq4.util.allen_stimsets.stimset import (
+    BREAK_IN,
+    CELL_ATTACHED,
+    CHIRP_CHAIN,
+    EXPERIMENT_END,
+    IN_BATH,
+    SMOKE_TEST,
+    WHOLE_CELL_CHAIN,
+)
 
 FAIL_POLICIES = ["continue", "next cell", "abort run"]
 

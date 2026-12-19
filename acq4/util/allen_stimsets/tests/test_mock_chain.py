@@ -26,9 +26,7 @@ import pytest
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ
 from acq4.tests.task_fakes import emitterThreads, waitUntil
 from acq4.util.allen_stimsets.notebook import Keys, Notebook
-from acq4.util.allen_stimsets.stimset import loadProductionStimsets
-
-from acq4.modules.Autopatch.example_protocols._example_patch_seq_allen_stimsets import (
+from acq4.util.allen_stimsets.stimset import (
     BREAK_IN,
     CELL_ATTACHED,
     CHIRP_CHAIN,
@@ -36,6 +34,7 @@ from acq4.modules.Autopatch.example_protocols._example_patch_seq_allen_stimsets 
     IN_BATH,
     SMOKE_TEST,
     WHOLE_CELL_CHAIN,
+    loadProductionStimsets,
 )
 
 from .test_runner import RunnerManager
