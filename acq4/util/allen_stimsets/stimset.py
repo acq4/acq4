@@ -339,6 +339,17 @@ def loadStimsets(path: Path | str) -> dict[str, StimsetDef]:
     return stimsets
 
 
+# Stage names of the production patch-seq chain, in the order the example Autopatch protocol
+# (_example_patch_seq_allen_stimsets.py) runs them.
+SMOKE_TEST = "EXTPSMOKET180424_DA_0"
+IN_BATH = "EXTPINBATH180424_DA_0"
+CELL_ATTACHED = "EXTPCllATT180424_DA_0"
+BREAK_IN = "EXTPBREAKN180424_DA_0"
+WHOLE_CELL_CHAIN = ("X0NRMP_DA_0", "X7RampN3_DA_0")
+CHIRP_CHAIN = ("C2CHIRPA180503_DA_0", "C2CHIRPB180503_DA_0")
+EXPERIMENT_END = "EXTPEXPEND180424_DA_0"
+
+
 def loadProductionStimsets() -> dict[str, StimsetDef]:
     """Return the production patch-seq stimsets frozen in ``assets/production_stimsets.json``.
 
