@@ -23,6 +23,7 @@ from acq4.util.repaint_throttle import MAX_REPAINT_RATE, RepaintThrottle
 from acq4.util.task import ManualQtFriendlyTask
 from acq4.util.ui_state import UiState
 from . import analysisModules
+from .ParamList import renameParams
 from ..Module import Module
 from ...logging_config import get_logger
 
@@ -539,10 +540,14 @@ class TaskRunner(Module):
             prof.mark('update docks')
 
             ## Configure docks
+            seqRenames = {}  # {(dev, saved sequence name): current name}
             for d in prot.devices:
                 if d in self.docks:
                     try:
-                        self.docks[d].widget().restoreState(prot.devices[d])
+                        widget = self.docks[d].widget()
+                        widget.restoreState(prot.devices[d])
+                        for old, new in widget.sequenceRenames(prot.devices[d]).items():
+                            seqRenames[(d, old)] = new
                         prof.mark('configured dock: ' + d)
                     except:
                         logger.exception("Error while loading task dock:")
@@ -559,7 +564,7 @@ class TaskRunner(Module):
                         logger.exception("Error while loading analysis dock:")
 
             ## Load sequence parameter state (must be done after docks have loaded)
-            self.ui.sequenceParamList.loadState(prot.conf['params'])
+            self.ui.sequenceParamList.loadState(renameParams(prot.conf['params'], seqRenames))
             self.updateSeqParams('protocol')
             prof.mark('load seq params')
 
