@@ -1,12 +1,11 @@
 """MockClampTask forwards a top-level 'stimulus' (as sent by test pulses) to its DAQGeneric
 'command' channel, so results record it under Protocol['command']['stimulus']."""
-import json
 
 import numpy as np
 import pytest
 from neuroanalysis import stimuli
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
 from acq4.tests.task_fakes import FakeManager
 from acq4.devices.DAQGeneric.tests.test_daqgeneric_subclass_results import FakeMockClamp
 
@@ -24,8 +23,7 @@ def dm():
 
 def _run(dm, clampCmd):
     """Run *clampCmd* for device 'Clamp1' through a real Manager.Task; return its result."""
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Clamp1': clampCmd}
-    return runTask(dm, command)[1]['Clamp1']
+    return runDeviceCommand(dm, 'Clamp1', clampCmd, RATE, NPTS)[1]['Clamp1']
 
 
 def test_test_pulse_command_records_stimulus(dm):
@@ -34,9 +32,7 @@ def test_test_pulse_command_records_stimulus(dm):
     cmd = {'mode': 'VC', 'command': cmdData, 'stimulus': square}
     prot = _run(dm, cmd)._info[-1]['Protocol']
     saved = prot['command']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == square
+    assertSavedStimulus(saved, square)
     assert 'command' not in prot['command']
 
     # what TestPulseThread reads back is still the object
@@ -50,7 +46,7 @@ def test_task_gui_command_records_stimulus(dm):
     stim = stimuli.Stimulus(items=[stimuli.Offset(-70e-3)])
     cmd = {'mode': 'VC', 'daqProtocol': {'command': {'command': np.zeros(NPTS), 'stimulus': stim}}}
     prot = _run(dm, cmd)._info[-1]['Protocol']
-    assert stimuli.Stimulus.load(prot['command']['stimulus']) == stim
+    assertSavedStimulus(prot['command']['stimulus'], stim)
 
 
 def test_command_without_stimulus(dm):

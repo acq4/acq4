@@ -16,16 +16,6 @@ from pyqtgraph.debug import Profiler
 Ui_Form = Qt.importTemplate('.DeviceTemplate')
 
 
-def savedStimulus(stim):
-    """Return the saved state of a command's 'stimulus' (a neuroanalysis Stimulus) for result metadata.
-
-    Dicts (already-saved states) and None pass through unchanged.
-    """
-    if stim is None or isinstance(stim, dict):
-        return stim
-    return stim.save()
-
-
 class DataMapping:
     """Class that maps values between the voltages on a DAQ channel and the physically measured units.
     By default, this class applies a simple linear scale and offset for analog channels. Digital channels
@@ -516,7 +506,7 @@ class DAQGenericTask(DeviceTask):
         for ch, chCmd in self._DAQCmd.items():
             chInfo = {k: v for k, v in chCmd.items() if k not in ('command', 'lowLevelConf')}
             if 'stimulus' in chInfo:
-                chInfo['stimulus'] = savedStimulus(chInfo['stimulus'])
+                chInfo['stimulus'] = chInfo['stimulus'].save()
             protInfo[ch] = chInfo
 
         return {'DAQ': daqState, 'Protocol': protInfo}

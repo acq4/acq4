@@ -1,7 +1,6 @@
 """MultiClamp records its command's neuroanalysis stimulus: the task GUI puts it in the command,
 and MultiClampTask.getResult writes its saved state to Protocol['stimulus']. Test pulses pass
 their SquarePulse through the same key."""
-import json
 import logging
 from types import SimpleNamespace
 
@@ -11,7 +10,7 @@ from neuroanalysis import stimuli
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
 from acq4.tests.task_fakes import FakeManager, waitUntil
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
 from acq4.devices.MultiClamp.tests.test_multiclamp_result import FakeMultiClamp
@@ -32,8 +31,7 @@ def dm():
 
 def _run(dm, clampCmd):
     """Run *clampCmd* for device 'Clamp1' through a real Manager.Task; return its result."""
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Clamp1': clampCmd}
-    return runTask(dm, command)[1]['Clamp1']
+    return runDeviceCommand(dm, 'Clamp1', clampCmd, RATE, NPTS)[1]['Clamp1']
 
 
 def _stimulus():
@@ -52,22 +50,13 @@ def test_getResult_records_saved_stimulus(dm):
     np.testing.assert_allclose(result['Channel': 'command'].asarray(), wave)
     prot = result._info[-1]['Protocol']
     saved = prot['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == stim
+    assertSavedStimulus(saved, stim)
     assert 'command' not in prot
     assert prot['mode'] == 'VC'
 
     # the live command is untouched
     assert cmd['stimulus'] is stim
     assert cmd['command'] is wave
-
-
-def test_getResult_passes_saved_state_through(dm):
-    state = _stimulus().save()
-    cmd = {'mode': 'VC', 'command': np.zeros(NPTS), 'stimulus': state}
-    prot = _run(dm, cmd)._info[-1]['Protocol']
-    assert prot['stimulus'] == state
 
 
 def test_getResult_without_stimulus(dm):
@@ -105,9 +94,7 @@ def test_test_pulse_stimulus_end_to_end(dm):
 
     result = task.getResult()['Clamp1']
     saved = result._info[-1]['Protocol']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == square
+    assertSavedStimulus(saved, square)
     assert task.command['Clamp1']['stimulus'] is square
 
 

@@ -1,8 +1,10 @@
 """Shared fakes and checks for DAQ device result tests: mock NiDAQ, task runs, expected results."""
 
+import json
 from collections import OrderedDict
 
 import numpy as np
+from neuroanalysis.stimuli import Stimulus
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ, Task as NiDAQTask
@@ -96,6 +98,23 @@ def runTask(dm, command, handler=None):
     waitUntil(task.isDone)
     result = task.getResult()
     return task, result
+
+
+def runDeviceCommand(dm, devName, devCmd, rate=10e3, nPts=1000):
+    """Run *devCmd* for device *devName* alongside the DAQ through a real Manager.Task; return
+    (task, result dict).
+    """
+    command = {'protocol': {'duration': nPts / rate}, 'DAQ': {'rate': rate, 'numPts': nPts}, devName: devCmd}
+    return runTask(dm, command)
+
+
+def assertSavedStimulus(saved, stim):
+    """Check that *saved*, a result's recorded stimulus, is a JSON-serialisable dict that loads back
+    as *stim*.
+    """
+    assert isinstance(saved, dict)
+    json.dumps(saved)
+    assert Stimulus.load(saved) == stim
 
 
 def checkPartials(recorder, final, outputs=()):

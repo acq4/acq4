@@ -1,6 +1,5 @@
 """DAQGeneric records each channel's neuroanalysis stimulus: task GUIs put it in the command,
 and DAQGenericTask.getResult writes its saved state to Protocol[<channel>]['stimulus']."""
-import json
 
 import numpy as np
 import pytest
@@ -9,9 +8,8 @@ from neuroanalysis import stimuli
 from pyqtgraph import PlotWidget
 
 from acq4.devices.DAQGeneric import DAQGeneric
-from acq4.devices.DAQGeneric.DAQGeneric import savedStimulus
 from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
 from acq4.tests.task_fakes import FakeManager
 from acq4.util import Qt
 
@@ -34,8 +32,7 @@ def dm():
 
 def _run(dm, genCmd):
     """Run *genCmd* for device 'Gen' through a real Manager.Task; return (DAQGenericTask, result)."""
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Gen': genCmd}
-    task, result = runTask(dm, command)
+    task, result = runDeviceCommand(dm, 'Gen', genCmd, RATE, NPTS)
     return task.tasks['Gen'], result['Gen']
 
 
@@ -59,9 +56,7 @@ def test_getResult_records_saved_stimulus(dm):
     np.testing.assert_allclose(result['Channel': 'command'].asarray(), wave)
     prot = result._info[-1]['Protocol']
     saved = prot['command']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == stim
+    assertSavedStimulus(saved, stim)
     assert 'command' not in prot['command']
     assert 'lowLevelConf' not in prot['command']
     assert prot['command']['holding'] == -60e-3
@@ -89,12 +84,6 @@ def test_getResult_without_stimulus(dm):
     cmd = {'command': {'command': np.zeros(NPTS)}}
     _, result = _run(dm, cmd)
     assert result._info[-1]['Protocol'] == {'command': {}}
-
-
-def test_savedStimulus_passes_dicts_and_none():
-    state = _stimulus().save()
-    assert savedStimulus(state) is state
-    assert savedStimulus(None) is None
 
 
 def test_saved_stimulus_survives_metaarray_file(dm, tmp_path):
