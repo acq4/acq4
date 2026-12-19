@@ -152,16 +152,6 @@ class SeqParameter(SimpleParameter):
                 seqData['randomize'] = self['randomize']
             return name, seqData
 
-    def evalValue(self, ns):
-        """Return this parameter's value at the sequence point *ns* ({seqName: value}).
-
-        Unsequenced, or absent from *ns*: the parameter's own value. Int parameters are rounded.
-        """
-        v = self.value()
-        if self['sequence'] != 'off':
-            v = ns.get(self.seqName(), v)
-        return int(round(float(v))) if self.opts['type'] == 'int' else float(v)
-
     def valueString(self, param):
         if param.opts['type'] == 'int':
             return str(int(param.value()))
@@ -215,19 +205,17 @@ class InputParameter(GroupParameter):
             root.applyMeta(child)
         return child
 
-    def buildStimulus(self, ns):
-        return stimuli.Stimulus(description=self.name(), items=[ch.buildStimulus(ns) for ch in self])
-
     def compile(self):
         exprs, seq = [], {}
         for ch in self:
             e, s = ch.compile()
             exprs.append(e)
             _mergeSeq(seq, s)
+        desc = f"description={self.name()!r}"
         if not exprs:
-            return 'Stimulus()', seq
+            return f"Stimulus({desc})", seq
         body = textwrap.indent(',\n'.join(exprs), '  ')
-        return f"Stimulus(items=[\n{body},\n])", seq
+        return f"Stimulus({desc}, items=[\n{body},\n])", seq
 
     def stimulusState(self):
         return _stimState(stimuli.Stimulus, self.name(), {}, items=[ch.stimulusState() for ch in self])
@@ -315,14 +303,6 @@ class StimParameter(GroupParameter):
                 for item in ch:
                     yield from item.iterSeqParams(prefix + (ch.name(), item.name()))
 
-    def argValues(self, ns):
-        """Return {attr: value} for this item's own parameters at sequence point *ns*."""
-        vals = {}
-        for spec in self.paramSpecs:
-            p = self.param(spec['name'])
-            vals[spec['name']] = p.evalValue(ns) if isinstance(p, SeqParameter) else p.value()
-        return vals
-
     def argExprs(self):
         """Return ``({attr: expression}, {seqName: seqData})`` for this item's own parameters."""
         exprs, seq = {}, {}
@@ -339,19 +319,10 @@ class StimParameter(GroupParameter):
             exprs[spec['name']] = s
         return exprs, seq
 
-    def buildStimulus(self, ns):
-        """Return this item's Stimulus at sequence point *ns* ({seqName: value}).
-
-        Sequenced parameters read *ns*, falling back to their own value.
-        """
-        kwargs = self.argValues(ns)
-        for inp in self.inputParams():
-            kwargs[inp.name()] = inp.buildStimulus(ns)
-        return self.stimClass(description=self.name(), **kwargs)
-
     def compile(self):
         """Return ``(expression, {seqName: seqData})``; the expression builds this item's Stimulus."""
         exprs, seq = self.argExprs()
+        exprs['description'] = repr(self.name())
         args = ', '.join(f"{k}={v}" for k, v in exprs.items())
         cls = self.stimClass.__name__
         inputs = self.inputParams()
@@ -370,8 +341,16 @@ class StimParameter(GroupParameter):
 
         Built without instantiating, so it works for parameters the Stimulus would reject.
         """
+        args = {}
+        for spec in self.paramSpecs:
+            v = self[spec['name']]
+            if spec['type'] == 'int':
+                v = int(round(float(v)))
+            elif spec['type'] != 'list':
+                v = float(v)
+            args[spec['name']] = v
         inputs = {inp.name(): inp.stimulusState() for inp in self.inputParams()}
-        return _stimState(self.stimClass, self.name(), self.argValues({}), inputs)
+        return _stimState(self.stimClass, self.name(), args, inputs)
 
     def setStimulusState(self, state):
         """Set parameter values and inputs from a saved Stimulus state."""
@@ -464,14 +443,6 @@ class PulseParameter(StimParameter):
         if p['sequence'] != 'off':
             raise ValueError(f"{self.name()}: Can not sequence over {target} and sum simultaneously.")
         return target, other
-
-    def argValues(self, ns):
-        vals = StimParameter.argValues(self, ns)
-        sumParam = self.param('sum')
-        if sumParam['sequence'] != 'off' and sumParam.seqName() in ns:
-            target, other = self._sumTarget()
-            vals[target] = ns[sumParam.seqName()] / vals[other]
-        return vals
 
     def argExprs(self):
         exprs, seq = StimParameter.argExprs(self)
@@ -689,13 +660,9 @@ class StimParamSet(GroupParameter):
             exprs.append(e)
             _mergeSeq(seq, s)
         if not exprs:
-            return '', seq
+            return 'stim()', seq
         body = textwrap.indent(',\n'.join(exprs), '  ')
         return f"stim(\n{body},\n)", seq
-
-    def buildStimuli(self, ns):
-        """Return the list of item Stimuli at sequence point *ns*."""
-        return [ch.buildStimulus(ns) for ch in self]
 
     def setState(self, state):
         """Load a saved 'stimuli' state (current or legacy format)."""

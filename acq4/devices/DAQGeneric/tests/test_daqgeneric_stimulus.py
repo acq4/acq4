@@ -174,7 +174,6 @@ def test_generateTask_simple_mode(channelGui):
         prot = channelGui.generateTask(params)
         stim = prot['stimulus']
         assert isinstance(stim, stimuli.Stimulus)
-        assert stim is gen.getStimulus(params)
         assert [type(i) for i in stim.items] == [stimuli.Offset, stimuli.SquarePulse]
         assert stim.items[0].amplitude == -60e-3
         assert stim.items[1].amplitude == amp
@@ -192,7 +191,8 @@ def test_generateTask_offset_follows_holding(channelGui):
 def test_generateTask_advanced_mode(channelGui):
     gen = channelGui.ui.waveGeneratorWidget
     _addPulse(gen)
-    gen.forceAdvancedClicked()
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, 10*mV)')  # advanced mode, no stim(...)
+    assert gen.advancedMode
     prot = channelGui.generateTask()
     assert 'command' in prot
     assert 'stimulus' not in prot
