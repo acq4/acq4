@@ -1,5 +1,4 @@
 """Simple-mode stimulus tree for StimGenerator, built on neuroanalysis.stimuli."""
-import collections
 import numbers
 import re
 import textwrap
@@ -11,13 +10,9 @@ from pyqtgraph.parametertree.parameterTypes import SimpleParameter, GroupParamet
 
 from neuroanalysis import stimuli
 
-# version of the saved simple-mode 'stimuli' state; unversioned states are legacy pulse/pulseTrain dicts
-STATE_FORMAT = 2
+from .stimstate import SEQ_KEYS, STATE_FORMAT, checkFormat
 
 ALL_AXES = ('x', 'y', 'xy')
-
-# SeqParameter children that describe a sequence
-SEQ_KEYS = ('sequence', 'start', 'stop', 'steps', 'step size', 'log spacing', 'list', 'randomize')
 
 
 def formatValue(value, units=None):
@@ -50,25 +45,23 @@ def _mergeSeq(seq, new):
         seq[name] = data
 
 
-def _stimState(cls, description, args, inputs=None, items=()):
-    """Return the unversioned ``Stimulus.save()`` state of ``cls(description=description, **args)``."""
-    state = {'type': cls.__name__, 'args': {'start_time': args.get('start_time', 0)}}
-    for name in cls._attributes:
-        if name == 'description':
-            state['args'][name] = description
-        elif name == 'units':
-            state['args'][name] = None
-        else:
-            state['args'][name] = args.get(name, 0) if name == 'start_time' else args[name]
-    state['items'] = list(items)
-    if cls._inputs:
-        state['inputs'] = dict(inputs or {})
-    return state
-
-
 def _safeName(name):
     name = re.sub(r'\W', '_', str(name)) or 'stim'
     return '_' + name if name[0].isdigit() else name
+
+
+# options of SeqParameter's sequence-spec children by SEQ_KEYS name, which alone decides the children; those
+# marked 'valueAxis' take the parameter's own axis
+_SEQ_CHILD_OPTS = {
+    'sequence': {'type': 'list', 'value': 'off', 'limits': ['off', 'range (n)', 'range (step)', 'list']},
+    'start': {'type': 'float', 'valueAxis': True, 'value': 0, 'visible': False},
+    'stop': {'type': 'float', 'valueAxis': True, 'value': 0, 'visible': False},
+    'steps': {'type': 'int', 'value': 10, 'visible': False},
+    'step size': {'type': 'float', 'valueAxis': True, 'value': 10, 'visible': False},
+    'log spacing': {'type': 'bool', 'value': False, 'visible': False},
+    'list': {'type': 'str', 'value': '', 'visible': False},
+    'randomize': {'type': 'bool', 'value': False, 'visible': False},
+}
 
 
 class SeqParameter(SimpleParameter):
@@ -79,18 +72,11 @@ class SeqParameter(SimpleParameter):
         SimpleParameter.__init__(self, **args)
         initialParams = [ch.name() for ch in self]
 
-        newParams = [
-            {'name': 'sequence', 'type': 'list', 'value': 'off', 'limits': ['off', 'range (n)', 'range (step)', 'list']},
-            {'name': 'start', 'type': 'float', 'axis': axis, 'value': 0, 'visible': False},
-            {'name': 'stop', 'type': 'float', 'axis': axis, 'value': 0, 'visible': False},
-            {'name': 'steps', 'type': 'int', 'value': 10, 'visible': False},
-            {'name': 'step size', 'type': 'float', 'axis': axis, 'value': 10, 'visible': False},
-            {'name': 'log spacing', 'type': 'bool', 'value': False, 'visible': False},
-            {'name': 'list', 'type': 'str', 'value': '', 'visible': False},
-            {'name': 'randomize', 'type': 'bool', 'value': False, 'visible': False},
-        ]
-        for ch in newParams:
-            self.addChild(ch)
+        for name in SEQ_KEYS:
+            opts = dict(_SEQ_CHILD_OPTS[name], name=name)
+            if opts.pop('valueAxis', False):
+                opts['axis'] = axis
+            self.addChild(opts)
 
         self.visibleParams = {  ## list of params to display in each mode
             'off': initialParams+['sequence'],
@@ -152,16 +138,6 @@ class SeqParameter(SimpleParameter):
                 seqData['randomize'] = self['randomize']
             return name, seqData
 
-    def evalValue(self, ns):
-        """Return this parameter's value at the sequence point *ns* ({seqName: value}).
-
-        Unsequenced, or absent from *ns*: the parameter's own value. Int parameters are rounded.
-        """
-        v = self.value()
-        if self['sequence'] != 'off':
-            v = ns.get(self.seqName(), v)
-        return int(round(float(v))) if self.opts['type'] == 'int' else float(v)
-
     def valueString(self, param):
         if param.opts['type'] == 'int':
             return str(int(param.value()))
@@ -175,24 +151,6 @@ class SeqParameter(SimpleParameter):
                 self['sequence'] = 'off'
             self.param('sequence').setOpts(readonly=opts['readonly'], visible=False)
 
-    def setState(self, state):
-        self.setValue(state['value'])
-        self.setDefault(state['value'])
-        self.setSeqState({k: v for k, v in state.items() if k != 'value'})
-
-    def getState(self):
-        state = collections.OrderedDict()
-        for ch in self:
-            if not ch.opts['visible']:
-                continue
-            name = ch.name()
-            val = ch.value()
-            if val is False:
-                continue
-            state[name] = val
-        state['value'] = self.value()
-        return state
-
     def getSeqState(self):
         """Return the sequence spec ({'sequence': mode, ...}) without the value."""
         mode = self['sequence']
@@ -203,12 +161,14 @@ class SeqParameter(SimpleParameter):
         return state
 
     def setSeqState(self, state):
-        """Set child values (sequence spec and helpers such as 'affect') from *state*."""
+        """Set the sequence spec from a getSeqState() dict."""
         for k, v in state.items():
-            if k == 'sequence' and v == 'range':
-                v = 'range (n)'  # legacy name
             self[k] = v
             self.param(k).setDefault(v)
+
+    def uiParams(self):
+        """Return the children that are neither the value nor its sequence spec (e.g. a pulse sum's 'affect')."""
+        return [ch for ch in self if ch.name() not in SEQ_KEYS]
 
 
 class InputParameter(GroupParameter):
@@ -233,34 +193,26 @@ class InputParameter(GroupParameter):
             root.applyMeta(child)
         return child
 
-    def buildStimulus(self, ns):
-        return stimuli.Stimulus(description=self.name(), items=[ch.buildStimulus(ns) for ch in self])
-
     def compile(self):
         exprs, seq = [], {}
         for ch in self:
             e, s = ch.compile()
             exprs.append(e)
             _mergeSeq(seq, s)
+        desc = f"description={self.name()!r}"
         if not exprs:
-            return 'Stimulus()', seq
+            return f"Stimulus({desc})", seq
         body = textwrap.indent(',\n'.join(exprs), '  ')
-        return f"Stimulus(items=[\n{body},\n])", seq
+        return f"Stimulus({desc}, items=[\n{body},\n])", seq
 
     def stimulusState(self):
-        return _stimState(stimuli.Stimulus, self.name(), {}, items=[ch.stimulusState() for ch in self])
+        return stimuli.Stimulus.state_from_args({'description': self.name()}, items=[ch.stimulusState() for ch in self])
 
     def setStimulusState(self, state):
-        """Replace this input's items from a saved Stimulus state (a plain Stimulus of items, or a single stimulus)."""
-        if state['type'] == 'Stimulus':
-            if state.get('args', {}).get('start_time', 0) != 0:
-                raise ValueError(f"Input {self.name()!r}: container start_time must be 0")
-            itemStates = state.get('items', [])
-        else:
-            itemStates = [state]
+        """Replace this input's items from a saved stimulusState()."""
         with self.treeChangeBlocker():
             self.clearChildren()
-            for itemState in itemStates:
+            for itemState in state['items']:
                 cls = stimParamClass(itemState['type'])
                 desc = itemState.get('args', {}).get('description', cls.defaultName)
                 ch = self.addChild(cls(name=_safeName(desc), autoIncrementName=True))
@@ -333,14 +285,6 @@ class StimParameter(GroupParameter):
                 for item in ch:
                     yield from item.iterSeqParams(prefix + (ch.name(), item.name()))
 
-    def argValues(self, ns):
-        """Return {attr: value} for this item's own parameters at sequence point *ns*."""
-        vals = {}
-        for spec in self.paramSpecs:
-            p = self.param(spec['name'])
-            vals[spec['name']] = p.evalValue(ns) if isinstance(p, SeqParameter) else p.value()
-        return vals
-
     def argExprs(self):
         """Return ``({attr: expression}, {seqName: seqData})`` for this item's own parameters."""
         exprs, seq = {}, {}
@@ -357,19 +301,10 @@ class StimParameter(GroupParameter):
             exprs[spec['name']] = s
         return exprs, seq
 
-    def buildStimulus(self, ns):
-        """Return this item's Stimulus at sequence point *ns* ({seqName: value}).
-
-        Sequenced parameters read *ns*, falling back to their own value.
-        """
-        kwargs = self.argValues(ns)
-        for inp in self.inputParams():
-            kwargs[inp.name()] = inp.buildStimulus(ns)
-        return self.stimClass(description=self.name(), **kwargs)
-
     def compile(self):
         """Return ``(expression, {seqName: seqData})``; the expression builds this item's Stimulus."""
         exprs, seq = self.argExprs()
+        exprs['description'] = repr(self.name())
         args = ', '.join(f"{k}={v}" for k, v in exprs.items())
         cls = self.stimClass.__name__
         inputs = self.inputParams()
@@ -384,12 +319,21 @@ class StimParameter(GroupParameter):
         return f"{cls}(\n{body},\n)", seq
 
     def stimulusState(self):
-        """Return the unversioned ``save()`` state of this item's default (unsequenced) Stimulus.
+        """Return the ``save()`` state of this item's default (unsequenced) Stimulus.
 
         Built without instantiating, so it works for parameters the Stimulus would reject.
         """
+        args = {}
+        for spec in self.paramSpecs:
+            v = self[spec['name']]
+            if spec['type'] == 'int':
+                v = int(round(float(v)))
+            elif spec['type'] != 'list':
+                v = float(v)
+            args[spec['name']] = v
+        args['description'] = self.name()
         inputs = {inp.name(): inp.stimulusState() for inp in self.inputParams()}
-        return _stimState(self.stimClass, self.name(), self.argValues({}), inputs)
+        return self.stimClass.state_from_args(args, inputs)
 
     def setStimulusState(self, state):
         """Set parameter values and inputs from a saved Stimulus state."""
@@ -414,19 +358,25 @@ class StimParameter(GroupParameter):
 
     def setSequenceState(self, sequences):
         for path, spec in sequences.items():
-            parts = path.split('.')
-            item = self
-            while len(parts) > 1:
-                item = item.param(parts[0], parts[1])
-                parts = parts[2:]
-            item.param(parts[0]).setSeqState(spec)
+            self._paramAt(path).setSeqState(spec)
 
     def uiState(self):
-        """Return acq4-only parameter values (not part of the Stimulus)."""
-        return {}
+        """Return {dotted path: value} of the acq4-only parameters (not part of the Stimulus), including nested ones."""
+        return {'.'.join(path + (ch.name(),)): ch.value()
+                for path, p in self.iterSeqParams() for ch in p.uiParams()}
 
     def setUiState(self, state):
-        pass
+        for path, value in state.items():
+            self._paramAt(path).setValue(value)
+
+    def _paramAt(self, path):
+        """Return the parameter at a dotted path from sequenceState()/uiState()."""
+        parts = path.split('.')
+        item = self
+        while len(parts) > 2:  # <input>.<item> steps down to a nested item
+            item = item.param(parts[0], parts[1])
+            parts = parts[2:]
+        return item.param(*parts)
 
 
 class PulseParameter(StimParameter):
@@ -483,14 +433,6 @@ class PulseParameter(StimParameter):
             raise ValueError(f"{self.name()}: Can not sequence over {target} and sum simultaneously.")
         return target, other
 
-    def argValues(self, ns):
-        vals = StimParameter.argValues(self, ns)
-        sumParam = self.param('sum')
-        if sumParam['sequence'] != 'off' and sumParam.seqName() in ns:
-            target, other = self._sumTarget()
-            vals[target] = ns[sumParam.seqName()] / vals[other]
-        return vals
-
     def argExprs(self):
         exprs, seq = StimParameter.argExprs(self)
         sumName, sumSeq = self.param('sum').compile()
@@ -499,16 +441,6 @@ class PulseParameter(StimParameter):
             exprs[target] = f"{sumName} / ({exprs[other]})"
             seq[sumName] = sumSeq
         return exprs, seq
-
-    def uiState(self):
-        return {'sum': self['sum'], 'affect': self['sum', 'affect']}
-
-    def setUiState(self, state):
-        if 'affect' in state:
-            affect = self.durationAttr if state['affect'] == 'length' else state['affect']
-            self.param('sum', 'affect').setValue(affect)
-        if 'sum' in state:
-            self.param('sum').setValue(state['sum'], blockSignal=self.sumChanged)
 
 
 class PulseTrainParameter(PulseParameter):
@@ -707,107 +639,41 @@ class StimParamSet(GroupParameter):
             exprs.append(e)
             _mergeSeq(seq, s)
         if not exprs:
-            return '', seq
+            return 'stim()', seq
         body = textwrap.indent(',\n'.join(exprs), '  ')
         return f"stim(\n{body},\n)", seq
 
-    def buildStimuli(self, ns):
-        """Return the list of item Stimuli at sequence point *ns*."""
-        return [ch.buildStimulus(ns) for ch in self]
-
     def setState(self, state):
-        """Load a saved 'stimuli' state (current or legacy format)."""
-        state = normalizeStimuliState(state)
+        """Load a current-format saved 'stimuli' state; StimGenerator.loadState converts legacy ones."""
+        checkFormat(state)
         with self.treeChangeBlocker():
             self.clearChildren()
-            for item in state['items']:
-                stimState = item['stimulus']
-                ch = self.addChild(stimParamClass(stimState['type'])(name=item['name']))
-                ch.setStimulusState(stimState)
-                ch.setSequenceState(item.get('sequences', {}))
-                ch.setUiState(item.get('ui', {}))
+            self._addItems(state)
+
+    def checkState(self, state):
+        """Raise the error that setState(*state*) would, without changing this tree."""
+        # Loads into a scratch root with the same meta. Items built there aren't moved into this tree,
+        # because adding a parameter to a tree widget writes its value back clamped to the widget's limits.
+        checkFormat(state)
+        scratch = StimParamSet()
+        scratch.meta = self.meta
+        scratch._addItems(state)
+
+    def _addItems(self, state):
+        for item in state['items']:
+            stimState = item['stimulus']
+            ch = self.addChild(stimParamClass(stimState['type'])(name=item['name']))
+            ch.setStimulusState(stimState)
+            ch.setSequenceState(item['sequences'])
+            ch.setUiState(item['ui'])
 
     def getState(self):
         items = []
         for ch in self:
-            stimState = {'schema_version': stimuli.STIMULUS_SCHEMA_VERSION}
-            stimState.update(ch.stimulusState())
             items.append({
                 'name': ch.name(),
-                'stimulus': stimState,
+                'stimulus': ch.stimulusState(),
                 'sequences': ch.sequenceState(),
                 'ui': ch.uiState(),
             })
         return {'format': STATE_FORMAT, 'items': items}
-
-
-# legacy type -> (StimParameter class, {legacy param name: attr})
-_LEGACY_TYPES = {
-    'pulse': (PulseParameter, {'start': 'start_time', 'length': 'duration'}),
-    'pulseTrain': (PulseTrainParameter, {
-        'start': 'start_time', 'length': 'pulse_duration', 'period': 'interval',
-        'interpulse_length': 'interval', 'pulse_number': 'n_pulses'}),
-}
-
-
-def _legacySeqSpec(paramState):
-    mode = paramState.get('sequence', 'off')
-    if mode == 'range':
-        mode = 'range (n)'
-    if mode == 'off':
-        return None
-    spec = {k: v for k, v in paramState.items() if k in SEQ_KEYS}
-    spec['sequence'] = mode
-    return spec
-
-
-def convertLegacyState(state):
-    """Convert a legacy {name: {'type': 'pulse'|'pulseTrain', <param>: {...}}} 'stimuli' state to the current format."""
-    items = []
-    for name, itemState in state.items():
-        typ = itemState.get('type')
-        if typ not in _LEGACY_TYPES:
-            raise ValueError(f"Unknown stimulus type {typ!r} for {name!r}")
-        cls, renames = _LEGACY_TYPES[typ]
-        specs = {spec['name']: spec for spec in cls.paramSpecs}
-        args = {n: spec['value'] for n, spec in specs.items()}
-        sequences, ui = {}, {}
-        for key, paramState in itemState.items():
-            if key == 'type':
-                continue
-            attr = renames.get(key, key)
-            if attr == 'sum':
-                ui['sum'] = paramState['value']
-                ui['affect'] = cls.durationAttr if paramState.get('affect', 'length') == 'length' else 'amplitude'
-            elif attr in args:
-                cast = int if specs[attr]['type'] == 'int' else float
-                args[attr] = cast(paramState['value'])
-            else:
-                raise ValueError(f"Unknown parameter {key!r} in legacy {typ} {name!r}")
-            seq = _legacySeqSpec(paramState)
-            if seq is not None:
-                sequences[attr] = seq
-        stimState = {'schema_version': stimuli.STIMULUS_SCHEMA_VERSION}
-        stimState.update(_stimState(cls.stimClass, name, args))
-        items.append({'name': name, 'stimulus': stimState, 'sequences': sequences, 'ui': ui})
-    return {'format': STATE_FORMAT, 'items': items}
-
-
-def normalizeStimuliState(state):
-    """Return *state* in the current format, converting a legacy state; raise ValueError for an unknown format."""
-    fmt = state.get('format')
-    if isinstance(fmt, numbers.Integral):
-        if fmt != STATE_FORMAT:
-            raise ValueError(f"Unsupported stimuli state format {fmt!r}")
-        return state
-    return convertLegacyState(state)
-
-
-def stimuliFromState(stimuliState):
-    """Return OrderedDict {item name: default (unsequenced) Stimulus} from a saved simple-mode 'stimuli' state.
-
-    Accepts the current and legacy formats; needs no QApplication.
-    """
-    state = normalizeStimuliState(stimuliState)
-    return collections.OrderedDict(
-        (item['name'], stimuli.Stimulus.load(item['stimulus'])) for item in state['items'])

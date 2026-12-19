@@ -4,9 +4,10 @@ StimGenerator.py -  Stimulus waveform generator + Qt widget
 Copyright 2010  Luke Campagnola
 Distributed under MIT/X11 license. See license.txt for more infomation.
 
-The StimGenerator class is a Qt widget that provides a text box for 
-entering python code used to generate waveforms. Functions available
-for evaluation are provided in waveforms.py.
+The StimGenerator class is a Qt widget that provides a text box for
+entering python code used to generate waveforms. The code can call the
+functions in waveforms.py, and stim() with the neuroanalysis stimulus
+classes in STIMULUS_CLASSES (see the generator's Help page).
 """
 
 from collections import OrderedDict
@@ -18,18 +19,20 @@ import types
 
 import pyqtgraph.units as units
 from neuroanalysis import stimuli
+from neuroanalysis.data.loaders.acq4_stimulus import prepend_holding
+from acq4.logging_config import get_logger
 from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
-from .StimParamSet import StimParamSet
+from .StimParamSet import STIM_TYPES, StimParamSet
+from .stimstate import STATE_FORMAT, convertLegacyState, isLegacyState, legacySeqMode
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
+logger = get_logger(__name__)
 
-## neuroanalysis classes available to advanced-mode functions
-STIMULUS_CLASSES = {cls.__name__: cls for cls in [
-    stimuli.Stimulus, stimuli.SquarePulse, stimuli.SquarePulseTrain, stimuli.Sine, stimuli.Chirp,
-    stimuli.Ramp, stimuli.Psp, stimuli.Offset, stimuli.Noise, stimuli.Pwm, stimuli.Filter,
-]}
+## neuroanalysis classes available to evaluated functions: those of the simple stim tree, plus the
+## Stimulus container its compiled text uses for inputs
+STIMULUS_CLASSES = {cls.__name__: cls for cls in [stimuli.Stimulus] + [t.stimClass for t in STIM_TYPES]}
 
 
 class StimGenerator(Qt.QWidget):
@@ -50,13 +53,19 @@ class StimGenerator(Qt.QWidget):
         self.advancedMode = None  ## if True, then the current state was generated in advanced
                                   ## mode. Otherwise, it was generated from the simple stim tree.
         self.lockMode = False     ## used to temporarily block changes to self.advancedMode
+        self._deferTest = False   ## while True, edits skip test() and the signals it gates; the editor
+                                  ## making them (stimParamsChanged, loadState) tests once when done
         
         self.pSpace = None    ## cached sequence parameter space
+
+        self._sequenceRenames = {}  ## {legacy sequence name: current name} applied by the last loadState()
+        self._loadNote = None       ## why the last loadState() opened a simple-mode state in advanced mode
         
-        self.cache = {}       ## cached waveforms
-        self.stimCache = {}   ## cached simple-mode Stimulus objects, keyed like self.cache
-        self.cacheRate = None
-        self.cacheNPts = None
+        self.cache = {}       ## {_cacheKey(params): (waveform, saved stimulus state or None, warnings or None)}
+        ## sample rate and length a device last requested a waveform at; None until one is requested.
+        ## The cache only holds waveforms at these, but they outlive clearCache(): test() evaluates there.
+        self.requestedRate = None
+        self.requestedNPts = None
         
         self.meta = {  ## holds some extra information about signals (units, expected scale and range, etc)
                        ## mostly information useful in configuring SpinBoxes
@@ -128,10 +137,10 @@ class StimGenerator(Qt.QWidget):
         """
         self.meta[axis].update(args)
         self.stimParams.setMeta(axis, self.meta[axis])
+        self.clearCache()  ## the cached stimuli carry the 'y' units
 
     def clearCache(self):
         self.cache = {}
-        self.stimCache = {}
     
     def functionString(self):
         return str(self.ui.functionText.toPlainText())
@@ -184,18 +193,24 @@ class StimGenerator(Qt.QWidget):
         self.ui.advancedBtn.setChecked(adv)
 
         if not adv:
+            self._loadNote = None
             self.stimParamsChanged()  ## to clear out advanced-mode settings
         self.advancedMode = adv
-        self.clearCache()
         self.updateWidgets()
 
     def funcChanged(self):
-        ## called when the function string changes
-        self.clearCache()
+        ## called when the function text is edited
         self.setAdvancedMode(True)
-        
-        if self.test(): # test function. If ok, auto-update
-            self.autoUpdate()
+        self._retestAndNotify()
+
+    def _retestAndNotify(self):
+        ## test the new function once; if ok, let others know
+        self.clearCache()
+        if self._deferTest:
+            return
+        if self.test():
+            if self.ui.autoUpdateCheck.isChecked():
+                self.sigDataChanged.emit()
             self.sigFunctionChanged.emit()
         self.sigStateChanged.emit()
 
@@ -208,8 +223,8 @@ class StimGenerator(Qt.QWidget):
         self.setAdvancedMode(True)
         self.clearCache()
         self.pSpace = None
-        if self.test():
-            self.autoUpdate()
+        if not self._deferTest and self.test() and self.ui.autoUpdateCheck.isChecked():
+            self.sigDataChanged.emit()
         self.sigParametersChanged.emit()
         self.sigStateChanged.emit()
     
@@ -224,8 +239,10 @@ class StimGenerator(Qt.QWidget):
         
         #print "stimParamsChanged:", changes, "\n"
         ## Update advanced-mode widgets to reflect (and ultimately enact) changes
+        deferTest = self._deferTest
         try:
             self.lockMode = True    ## don't let anyone change the mode until we're done
+            self._deferTest = True  ## test and update once, below, after the function is rewritten
             block = self.signalsBlocked()
             self.blockSignals(True) ## avoid emitting dataChanged signals twice
             try:
@@ -233,30 +250,38 @@ class StimGenerator(Qt.QWidget):
             finally:
                 self.blockSignals(block)
             self.sigParametersChanged.emit()
-            
+
             self.ui.functionText.setPlainText(funcStr)
         finally:
             self.lockMode = False
-    
+            self._deferTest = deferTest
+        self._retestAndNotify()  ## also when only the sequences changed, which leaves the text as it was
+
     def test(self):
+        """Check the sequence parameters and the function at its default point; return whether both are valid.
+
+        Shows the error, or the default point's warnings, in the error box. The default point is evaluated (and
+        cached) at the sample rate and length a device last requested, so errors that only appear there (such
+        as a Filter cutoff above Nyquist) are caught. Until a device has requested a waveform, the function runs
+        at rate 1 with ``stim()`` only building its stimuli, since evaluating them at that rate would fail; its
+        warnings describe that 1-sample waveform, not a real one, so they are not shown.
+        """
         try:
             self.paramSpace()
-            self.setError()
-        except:
+        except Exception:
             self.setError("Error in parameter list:\n" + str(sys.exc_info()[1]))
             return False
         try:
-            if self.advancedMode:
+            if self.requestedRate is None:
                 self._evalFunction(1, 1, {}, evalStimuli=False)
+                message = None
             else:
-                self.getStimulus({})
-                if self.cacheRate is not None:
-                    self.getSingle(self.cacheRate, self.cacheNPts)
-            self.setError()
-            return True
-        except:
+                message = self._cached(self.requestedRate, self.requestedNPts, {})[2]
+        except Exception:
             self.setError("Error in function:\n" + str(sys.exc_info()[1]))
             return False
+        self.setError(message)
+        return True
     
     def saveState(self):
         """ Return a dict structure with the state of the widget """
@@ -272,32 +297,82 @@ class StimGenerator(Qt.QWidget):
         return state
     
     def loadState(self, state):
-        """set the parameters with the new state"""
+        """Set the generator from a saveState() dict.
+
+        The whole state is converted and checked before any of it is applied, so a state that fails to
+        load leaves the generator unchanged. A legacy 'stimuli' state that convertLegacyState() can't
+        convert (such as one holding acq4 PR #651's sineWave or steps) loads in advanced mode from the
+        state's 'function' and 'params', with the stimulus tree left empty; the reason is logged and
+        shown in the error box. sequenceRenames() then reports the legacy sequences this load renamed.
+        """
+        self._sequenceRenames = {}
+        advanced = state.get('advancedMode')
+        stimuliState = state.get('stimuli')
+        legacySeqNames = []
+        loadNote = None
+        if stimuliState is not None and isLegacyState(stimuliState):
+            try:
+                stimuliState, legacySeqNames = convertLegacyState(stimuliState)
+            except ValueError as exc:
+                loadNote = f"Opened in advanced mode: the saved stimuli can't be loaded into the simple editor ({exc})."
+                stimuliState = {'format': STATE_FORMAT, 'items': []}
+                advanced = True
+        if stimuliState is not None:
+            self.stimParams.checkState(stimuliState)
+        ## in simple mode the function and params are compiled from the stimulus tree
+        fromTree = stimuliState is not None and advanced is False
+        params = None
+        if 'params' in state and not fromTree:
+            params = _convertLegacyParams(state['params'])
+            self.seqParams.checkState(params)
+
+        if loadNote is not None:
+            logger.info(loadNote)
         try:
             block = self.signalsBlocked()
             self.blockSignals(True)  ## avoid emitting multiple signals
-            if 'function' in state:
-                #self.ui.advancedBtn.setChecked(True)
+            self._deferTest = True   ## test once, below, after the whole state is applied
+            ## shown in the error box while there is no error, from the test() below
+            self._loadNote = loadNote
+            ## the stimulus tree goes first, as its change handler rewrites the function and params
+            if stimuliState is not None:
+                self.stimParams.setState(stimuliState)
+            if 'function' in state and not fromTree:
                 self.ui.functionText.setPlainText(state['function'])
-            if 'params' in state:
-                if isinstance(state['params'], str):  ## for backward compatibility
-                    state['params'] = seqListParse(state['params'])
-                #self.ui.advancedBtn.setChecked(True)
-                #self.ui.paramText.setPlainText(state['params'])
-                self.seqParams.setState(state['params'])
-            if 'stimuli' in state:
-                self.stimParams.setState(state['stimuli'])
+            if params is not None:
+                self.seqParams.setState(params)
+            else:
+                ## the sequences are the tree's, under its names
+                self._sequenceRenames = self._treeRenames(legacySeqNames)
             if 'autoUpdate' in state:
-                #self.ui.advancedBtn.setChecked(False)
                 self.ui.autoUpdateCheck.setChecked(state['autoUpdate'])
-            if 'advancedMode' in state:
-                self.setAdvancedMode(state['advancedMode'])
+            if advanced is not None:
+                self.setAdvancedMode(advanced)
         finally:
+            self._deferTest = False
             self.blockSignals(block)
+            self.test()
             self.sigDataChanged.emit()
             self.sigStateChanged.emit()
             self.sigParametersChanged.emit()
             self.sigFunctionChanged.emit()
+
+    def _treeRenames(self, legacySeqNames):
+        """Return {legacy name: current name} for the sequences of the stimulus tree's items.
+
+        *legacySeqNames* is convertLegacyState()'s list of {attr: legacy sequence name}, one per item.
+        """
+        renames = {}
+        for item, names in zip(self.stimParams, legacySeqNames):
+            for attr, old in names.items():
+                new = item.param(attr).seqName()
+                if new != old:
+                    renames[old] = new
+        return renames
+
+    def sequenceRenames(self):
+        """Return {saved sequence name: current name} for the legacy sequences the last loadState() renamed."""
+        return dict(self._sequenceRenames)
 
     def paramSpace(self):
         """Return an ordered dict describing the parameter space"""
@@ -334,8 +409,9 @@ class StimGenerator(Qt.QWidget):
         return np.argwhere(ar)
         
     def setError(self, msg=None):
+        """Show error *msg*, or with no *msg* clear the error, showing the last load's note if there is one."""
         if msg is None or msg == '':
-            self.ui.errorText.setText('')
+            self.ui.errorText.setText(self._loadNote or '')
             self.ui.errorBtn.setStyleSheet('')
             #self.ui.errorBtn.hide()
         else:
@@ -347,54 +423,44 @@ class StimGenerator(Qt.QWidget):
         
     def getSingle(self, rate, nPts, params=None):
         """
-        Return a single generated waveform (possibly cached) with the given sample rate
-        number of samples, and sequence parameters.
-
-        In simple mode this is ``getStimulus(params).eval(...).data``; in advanced mode the
-        function string is evaluated and ``self.offset`` added.
+        Return a single generated waveform (possibly cached) with the given sample rate,
+        number of samples, and sequence parameters: the function string's result plus ``self.offset``.
         """
-        if params is None:
-            params = {}
+        return self._cached(rate, nPts, params)[0]
 
-        if self.cacheRate != rate or self.cacheNPts != nPts:
+    def getSingleAndStimulus(self, rate, nPts, params=None):
+        """Return ``(waveform, stimulus)`` for one sequence point, both from the same evaluation of the current
+        function and offset.
+
+        *waveform* is as for getSingle(). *stimulus* is a new root Stimulus that the waveform was generated
+        from, or None unless the function's result is exactly the output of one ``stim(...)`` call. The root
+        holds ``Offset(self.offset)`` (if nonzero) followed by the ``stim(...)`` items, with units from the
+        'y' meta.
+        """
+        wave, stimState, _ = self._cached(rate, nPts, params)
+        return wave, None if stimState is None else stimuli.Stimulus.load(stimState)
+
+    @staticmethod
+    def _cacheKey(params):
+        return tuple(params.items()) if params else ()
+
+    def _cached(self, rate, nPts, params):
+        """Return the cache entry for one sequence point, evaluating the function on a miss.
+
+        A miss also shows the point's warnings in the error box.
+        """
+        if self.requestedRate != rate or self.requestedNPts != nPts:
             self.clearCache()
+            self.requestedRate = rate
+            self.requestedNPts = nPts
 
-        paramKey = tuple(params.items())
-        if paramKey in self.cache:
-            return self.cache[paramKey]
-
-        self.cacheRate = rate
-        self.cacheNPts = nPts
-
-        if self.advancedMode:
-            ret = self._evalFunction(rate, nPts, params)
-        else:
-            ret = self.getStimulus(params).eval(n_pts=nPts, sample_rate=rate).data
-            self.setError()
-
-        self.cache[paramKey] = ret
-        return ret
-
-    def getStimulus(self, params=None):
-        """Return the root Stimulus for sequence point *params* (as for getSingle), or None in advanced mode.
-
-        The root holds ``Offset(self.offset)`` (if nonzero) followed by the tree's items, with units from
-        the 'y' meta. Cached until the stimulus or offset changes; callers must not modify it.
-        """
-        if self.advancedMode:
-            return None
-        if params is None:
-            params = {}
-        paramKey = tuple(params.items())
-        if paramKey in self.stimCache:
-            return self.stimCache[paramKey]
-        items = self.stimParams.buildStimuli(self._seqNamespace(params))
-        if self.offset != 0:
-            items.insert(0, stimuli.Offset(float(self.offset)))
-        units = self.meta['y'].get('units') or self.meta['y'].get('suffix') or None
-        stim = stimuli.Stimulus(description='StimGenerator', units=units, items=items)
-        self.stimCache[paramKey] = stim
-        return stim
+        key = self._cacheKey(params)
+        entry = self.cache.get(key)
+        if entry is None:
+            wave, stim, message = self._evalFunction(rate, nPts, params or {})
+            entry = self.cache[key] = (wave, None if stim is None else stim.save(), message)
+            self.setError(message)
+        return entry
 
     def _seqNamespace(self, params):
         """Return {seqName: value} for every sequence parameter at point *params* (defaults where absent)."""
@@ -412,9 +478,10 @@ class StimGenerator(Qt.QWidget):
         return ns
 
     def _evalFunction(self, rate, nPts, params, evalStimuli=True):
-        """Evaluate the advanced-mode function string and add self.offset.
+        """Evaluate the function string at sequence point *params*; return ``(waveform, stimulus, warnings)``.
 
-        With *evalStimuli* False, ``stim(...)`` builds its Stimulus but returns zeros (for validating
+        *waveform* has self.offset added; *stimulus* is as for getSingleAndStimulus(); *warnings* is a message
+        or None. With *evalStimuli* False, ``stim(...)`` builds its Stimulus but returns zeros (for validating
         at sample rates the stimuli may reject).
         """
         ## create namespace with generator functions.
@@ -434,14 +501,23 @@ class StimGenerator(Qt.QWidget):
         ## add units into namespace
         ns.update(units.allUnits)
 
-        ## neuroanalysis stimulus classes, and stim(*items) -> ndarray of their sum
+        ## neuroanalysis stimulus classes, and stim(*items) -> read-only ndarray of their sum
         ns.update(STIMULUS_CLASSES)
+        stimUnits = self.meta['y'].get('units') or self.meta['y'].get('suffix') or None
+        built = []  ## (output, root Stimulus) of each stim() call
 
         def stim(*items):
-            root = stimuli.Stimulus(items=items)
-            if not evalStimuli:
-                return np.zeros(nPts)
-            return root.eval(n_pts=nPts, sample_rate=rate).data
+            root = stimuli.Stimulus(description='StimGenerator', units=stimUnits, items=items)
+            if evalStimuli:
+                warnings = _stimulusWarnings(root, rate, nPts)
+                if warnings:
+                    arg['message'] = '\n'.join(warnings)
+                out = root.eval(n_pts=nPts, sample_rate=rate).data
+            else:
+                out = np.zeros(nPts)
+            out.setflags(write=False)  ## so the output can't be changed away from its recorded stimulus
+            built.append((out, root))
+            return out
         ns['stim'] = stim
 
         ## add extra parameters to namespace
@@ -467,16 +543,23 @@ class StimGenerator(Qt.QWidget):
                     err.lineno -= 1
                     raise err
 
+        stimulus = None
+        for out, root in built:
+            out.setflags(write=True)
+            if out is ret:
+                stimulus = root
+        if stimulus is not None:
+            prepend_holding(stimulus, self.offset)
+
         if isinstance(ret, np.ndarray):
-            ret += self.offset
+            if ret.flags.writeable:
+                ret += self.offset
+            else:  ## a view taken of a stim() output while it was read-only
+                ret = ret + self.offset
         elif ret is not None:
             raise TypeError("Function must return ndarray or None.")
 
-        if 'message' in arg:
-            self.setError(arg['message'])
-        else:
-            self.setError()
-        return ret
+        return ret, stimulus, arg.get('message') or None
 
     def makeWaveFunction(self, name, arg):
         ## Creates a copy of a wave function (such as steps or pulses) with the first parameter filled in
@@ -487,8 +570,34 @@ class StimGenerator(Qt.QWidget):
 
 
 
+def _stimulusWarnings(root, rate, nPts):
+    """Return warnings for square pulses shorter than one sample and for stimuli ending after the waveform."""
+    warnings = {}
+    end = 0
+    todo = [root]
+    while todo:
+        s = todo.pop()
+        todo.extend(s.items)
+        todo.extend(s.inputs.values())
+        end = max(end, s.global_end_time)
+        if isinstance(s, stimuli.SquarePulse) and s.duration * rate < 1:
+            warnings[f"WARNING: Pulse width {s.duration:g} s is too short for rate {rate:g} Hz"] = None
+    if end > nPts / rate:
+        warnings["WARNING: Function is longer than generated waveform."] = None
+    return list(warnings)
+
+
 ## Old sequence parsing functions for backward compatibility:
 ##############################################################
+
+def _convertLegacyParams(params):
+    """Return saved advanced-mode sequence params with legacy forms (a text spec, 'range' mode) converted."""
+    if isinstance(params, str):
+        params = seqListParse(params)
+    return OrderedDict(
+        (name, {**spec, 'sequence': legacySeqMode(spec['sequence'])} if 'sequence' in spec else spec)
+        for name, spec in params.items())
+
 
 def seqListParse(text):
     s = OrderedDict()

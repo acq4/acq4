@@ -9,7 +9,7 @@ import numpy as np
 from MetaArray import MetaArray
 from neuroanalysis import stimuli
 
-from acq4.util.generator.StimParamSet import stimuliFromState
+from acq4.util.generator.stimstate import stimulusFromState
 
 
 protocolNames = {
@@ -107,25 +107,19 @@ def listSequenceParams(dh):
         raise Exception("Directory '%s' does not appear to be a protocol sequence." % dh.name())
 
 
-def getStimulusItem(stimuliState, name):
-    """Return item *name* of a saved waveGeneratorWidget 'stimuli' state (legacy or current) as a Stimulus.
-
-    Raises KeyError if there is no such item, ValueError if the state format is not recognized.
-    """
-    return stimuliFromState(stimuliState)[name]
-
-
 def getPulseTiming(stimuliState, name='Pulse'):
-    """Return (start, length) of the SquarePulse or SquarePulseTrain item *name*; a train gives its per-pulse length.
+    """Return (start, length) of the SquarePulse or SquarePulseTrain item *name* of a saved waveGeneratorWidget
+    'stimuli' state (legacy or current); a train gives its per-pulse length.
 
-    Raises KeyError if there is no such item or it is another type, ValueError for an unrecognized state.
+    Raises KeyError if there is no such item, TypeError if it is another stimulus type, ValueError if the item
+    or the state format is not recognized.
     """
-    stim = getStimulusItem(stimuliState, name)
+    stim = stimulusFromState(stimuliState, name)
     if isinstance(stim, stimuli.SquarePulseTrain):
         return stim.start_time, stim.pulse_duration
     if isinstance(stim, stimuli.SquarePulse):
         return stim.start_time, stim.duration
-    raise KeyError(f"Stimulus {name!r} is a {stim.type}, not a square pulse")
+    raise TypeError(f"Stimulus {name!r} is a {stim.type}, not a square pulse")
 
 
 ## what's this for?
@@ -815,7 +809,7 @@ class GetClamps():
             # print 'wgwidget'
             try:
                 pulsestart, pulsedur = getPulseTiming(vc_command['waveGeneratorWidget']['stimuli'])
-            except (KeyError, ValueError):
+            except KeyError:  # no 'stimuli' state or no 'Pulse' item in it; try the function string
                 try:
                     vc_info = vc_command['waveGeneratorWidget']['function']
                     # print 'function'
@@ -841,8 +835,8 @@ class GetClamps():
                 else:
                     try:
                         pulsestart, pulsedur = getPulseTiming(vc_state.get('stimuli', {}))
-                    except (KeyError, ValueError):
-                        raise Exception('PatchEPhys/GetClamps cannot parse waveGenerator function: %s' % func)
+                    except KeyError as exc:  # no 'Pulse' item
+                        raise Exception('PatchEPhys/GetClamps cannot parse waveGenerator function: %s' % func) from exc
         else:
             raise Exception("PatchEPhys/GetClamps: cannot find pulse information")
         # adjusting pulse start/duration is necessary for early files, where the values

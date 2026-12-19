@@ -30,10 +30,9 @@ dependencies = [
     "imreg_dft",
     "matplotlib",
     "MetaArray",
-    # 0.0.8 or newer: 0.0.7 has no TestPulse.label_text(), which the MultiPatch plot
-    # widget calls, and its H5BackedTestPulseStack.at_time raises on a `_readable` the
-    # class never sets.
-    "neuroanalysis>=0.0.8",
+    # 0.0.9 or newer: the stim generator, PatchClamp test pulses and the analysis readers
+    # import Stimulus.state_from_args and neuroanalysis.data.loaders.acq4_stimulus.
+    "neuroanalysis>=0.0.9",
     "numba",
     "numpy",
     "pandas",

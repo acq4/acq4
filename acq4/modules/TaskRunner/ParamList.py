@@ -6,6 +6,17 @@ from __future__ import print_function
 from acq4.util import Qt
 
 
+def renameParams(state, renames):
+    """Return saved ParamList *state* with parameters renamed by *renames* {(dev, saved name): current name}."""
+    def rename(dev, param):
+        return renames.get((dev, param), param)
+
+    return [
+        (dev, rename(dev, param), enabled, [(dev2, rename(dev2, param2), en2) for dev2, param2, en2 in childs])
+        for dev, param, enabled, childs in state
+    ]
+
+
 class ParamList(Qt.QTreeWidget):
     def __init__(self, *args):
         Qt.QTreeWidget.__init__(self, *args)

@@ -1,6 +1,5 @@
 """DAQGeneric records each channel's neuroanalysis stimulus: task GUIs put it in the command,
 and DAQGenericTask.getResult writes its saved state to Protocol[<channel>]['stimulus']."""
-import json
 
 import numpy as np
 import pytest
@@ -9,9 +8,13 @@ from neuroanalysis import stimuli
 from pyqtgraph import PlotWidget
 
 from acq4.devices.DAQGeneric import DAQGeneric
-from acq4.devices.DAQGeneric.DAQGeneric import savedStimulus
 from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, runTask
+from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    WaveDAQ, addPulse, assertSavedStimulus, checkLegacyGeneratorRestore, runDeviceCommand,
+)
+from acq4.tests.task_fakes import FakeManager
+from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeDaqDock, FakeTaskRunner, disposeDock
 from acq4.util import Qt
 
 RATE = 10e3
@@ -33,8 +36,7 @@ def dm():
 
 def _run(dm, genCmd):
     """Run *genCmd* for device 'Gen' through a real Manager.Task; return (DAQGenericTask, result)."""
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Gen': genCmd}
-    task, result = runTask(dm, command)
+    task, result = runDeviceCommand(dm, 'Gen', genCmd, RATE, NPTS)
     return task.tasks['Gen'], result['Gen']
 
 
@@ -58,9 +60,7 @@ def test_getResult_records_saved_stimulus(dm):
     np.testing.assert_allclose(result['Channel': 'command'].asarray(), wave)
     prot = result._info[-1]['Protocol']
     saved = prot['command']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == stim
+    assertSavedStimulus(saved, stim)
     assert 'command' not in prot['command']
     assert 'lowLevelConf' not in prot['command']
     assert prot['command']['holding'] == -60e-3
@@ -90,12 +90,6 @@ def test_getResult_without_stimulus(dm):
     assert result._info[-1]['Protocol'] == {'command': {}}
 
 
-def test_savedStimulus_passes_dicts_and_none():
-    state = _stimulus().save()
-    assert savedStimulus(state) is state
-    assert savedStimulus(None) is None
-
-
 def test_saved_stimulus_survives_metaarray_file(dm, tmp_path):
     stim = _stimulus()
     cmd = {'command': {'command': np.zeros(NPTS), 'stimulus': stim}}
@@ -110,43 +104,19 @@ def test_saved_stimulus_survives_metaarray_file(dm, tmp_path):
 
 
 class _ParentGui(Qt.QWidget):
+    """The task dock holding the channel, with a settable holding value."""
     holding = -60e-3
 
     def getChanHolding(self, chan):
         return self.holding
 
 
-class _DaqUi(Qt.QObject):
-    sigChanged = Qt.Signal(object)
-
-    def currentState(self):
-        return {'rate': RATE, 'numPts': NPTS}
-
-
-class _TaskRunner:
-    def __init__(self):
-        self.daqUi = _DaqUi()
-
-    def getDevice(self, name):
-        return self.daqUi
-
-
-class _GuiDev(Qt.QObject):
-    sigHoldingChanged = Qt.Signal(object, object)
-
-    def getDAQName(self, ch):
-        return 'DAQ'
-
-    def name(self):
-        return 'DAQGenericDev'
-
-
 @pytest.fixture
 def channelGui(qtbot):
     parent = _ParentGui()
     qtbot.addWidget(parent)
-    runner = _TaskRunner()
-    dev = _GuiDev()
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
+    dev = FakeDaqDevice('DAQGenericDev', {})
     plot = PlotWidget()  # closed by gui.quit()
     gui = OutputChannelGui(parent, 'command', {'type': 'ao', 'units': 'V'}, plot, dev, runner)
     gui._refs = (parent, runner, dev)
@@ -155,13 +125,7 @@ def channelGui(qtbot):
 
 
 def _addPulse(gen):
-    gen.stimParams.addNew('Pulse')
-    pulse = gen.stimParams.children()[-1]
-    pulse['amplitude'] = 10e-3
-    amp = pulse.param('amplitude')
-    amp['sequence'] = 'list'
-    amp['list'] = '10e-3, 20e-3'
-    return pulse
+    return addPulse(gen, [10e-3, 20e-3])
 
 
 def test_generateTask_simple_mode(channelGui):
@@ -173,7 +137,6 @@ def test_generateTask_simple_mode(channelGui):
         prot = channelGui.generateTask(params)
         stim = prot['stimulus']
         assert isinstance(stim, stimuli.Stimulus)
-        assert stim is gen.getStimulus(params)
         assert [type(i) for i in stim.items] == [stimuli.Offset, stimuli.SquarePulse]
         assert stim.items[0].amplitude == -60e-3
         assert stim.items[1].amplitude == amp
@@ -191,7 +154,8 @@ def test_generateTask_offset_follows_holding(channelGui):
 def test_generateTask_advanced_mode(channelGui):
     gen = channelGui.ui.waveGeneratorWidget
     _addPulse(gen)
-    gen.forceAdvancedClicked()
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, 10*mV)')  # advanced mode, no stim(...)
+    assert gen.advancedMode
     prot = channelGui.generateTask()
     assert 'command' in prot
     assert 'stimulus' not in prot
@@ -203,3 +167,20 @@ def test_generateTask_function_disabled(channelGui):
     prot = channelGui.generateTask()
     assert 'command' not in prot
     assert 'stimulus' not in prot
+
+
+## DAQGenericTaskGui.sequenceRenames
+
+
+def test_task_gui_reports_legacy_sequence_renames(qtbot):
+    """The renames are reported under the channel-prefixed names listSequence() gives after the load."""
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
+    dev = FakeDaqDevice('Gen', {'Out': {'type': 'ao', 'units': 'V'}, 'In': {'type': 'ai', 'units': 'V'}})
+    gui = DAQGenericTaskGui(dev, runner)
+    try:
+        def setGenState(state, genState):
+            state['channels']['Out']['waveGeneratorWidget'] = genState
+
+        checkLegacyGeneratorRestore(gui, setGenState, prefix='Out.')
+    finally:
+        disposeDock(gui)

@@ -89,6 +89,12 @@ class DAQGenericTaskGui(TaskGui):
         except:
             self.dev.logger.exception('Error while restoring GUI state:')
 
+    def sequenceRenames(self):
+        renames = {}
+        for ch, chGui in self.channels.items():
+            renames.update({f"{ch}.{old}": f"{ch}.{new}" for old, new in chGui.sequenceRenames().items()})
+        return renames
+
     def listSequence(self):
         ## returns sequence parameter names and lengths
         l = {}

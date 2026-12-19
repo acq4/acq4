@@ -1,8 +1,11 @@
 """Shared fakes and checks for DAQ device result tests: mock NiDAQ, task runs, expected results."""
 
+import copy
+import json
 from collections import OrderedDict
 
 import numpy as np
+from neuroanalysis.stimuli import Stimulus
 
 from acq4.Manager import Task as ManagerTask
 from acq4.devices.NiDAQ.nidaq import NiDAQ, Task as NiDAQTask
@@ -136,6 +139,75 @@ def checkTruncatedPartials(recorder, final, nPlanned, outputs=()):
             assert np.array_equal(call['prefix'][name][:k], data[i, :k]), name
     assert final.settlement.isComplete()
     assert final.settlement.counts == dict.fromkeys(names, m)
+
+
+def runDeviceCommand(dm, devName, devCmd, rate=10e3, nPts=1000):
+    """Run *devCmd* for device *devName* alongside the DAQ through a real Manager.Task; return
+    (task, result dict).
+    """
+    command = {'protocol': {'duration': nPts / rate}, 'DAQ': {'rate': rate, 'numPts': nPts}, devName: devCmd}
+    return runTask(dm, command)
+
+
+def addPulse(gen, amplitudes):
+    """Add a Pulse to stim generator *gen*'s tree, its amplitude sequenced over the list *amplitudes*
+    (the first is its default); return the pulse.
+    """
+    gen.stimParams.addNew('Pulse')
+    pulse = gen.stimParams.children()[-1]
+    pulse['amplitude'] = amplitudes[0]
+    amp = pulse.param('amplitude')
+    amp['sequence'] = 'list'
+    amp['list'] = ', '.join(repr(a) for a in amplitudes)
+    return pulse
+
+
+def checkLegacyGeneratorRestore(gui, setGenState, prefix=''):
+    """Check that task dock *gui* reports the sequence renames its restoreState() applies to a legacy
+    generator state, and none when it doesn't rename.
+
+    *setGenState(state, genState)* puts a generator state into the dock's saved *state*; *prefix* is
+    how the dock prefixes its generator's sequence names.
+    """
+    legacyPulse = {
+        'type': 'pulse',
+        'start': {'sequence': 'off', 'value': 0.01},
+        'length': {'sequence': 'list', 'list': '1*ms, 2*ms', 'value': 0.001},
+    }
+    base = gui.saveState()
+
+    def restore(genState):
+        state = copy.deepcopy(base)
+        setGenState(state, genState)
+        gui.restoreState(state)
+        return gui.sequenceRenames(), list(gui.listSequence())
+
+    # simple mode: the sequences come from the converted stimulus tree
+    renames, seqs = restore({'advancedMode': False, 'stimuli': {'Pulse': dict(legacyPulse)}})
+    assert renames == {f"{prefix}Pulse_length": f"{prefix}Pulse_duration"}
+    assert seqs == [f"{prefix}Pulse_duration"]
+
+    # no 'advancedMode' (saved before it existed): the saved function and params keep the legacy names
+    renames, seqs = restore({
+        'stimuli': {'Pulse': dict(legacyPulse)},
+        'function': 'pulse(10*ms, Pulse_length, 1)',
+        'params': {'Pulse_length': {'default': '1*ms', 'sequence': 'list', 'list': '1*ms, 2*ms'}},
+    })
+    assert renames == {}
+    assert seqs == [f"{prefix}Pulse_length"]
+
+    # a current-format state renames nothing
+    gui.restoreState(gui.saveState())
+    assert gui.sequenceRenames() == {}
+
+
+def assertSavedStimulus(saved, stim):
+    """Check that *saved*, a result's recorded stimulus, is a JSON-serialisable dict that loads back
+    as *stim*.
+    """
+    assert isinstance(saved, dict)
+    json.dumps(saved)
+    assert Stimulus.load(saved) == stim
 
 
 def checkPartials(recorder, final, outputs=()):

@@ -10,7 +10,6 @@ from acq4.logging_config import get_logger
 from pyqtgraph import multiprocess
 from .taskGUI import MultiClampTaskGui
 from .commander import startCommanders
-from ..DAQGeneric.DAQGeneric import savedStimulus
 from ..Device import DeviceTask
 from ...util import ptime
 from ...util.Mutex import Mutex
@@ -721,7 +720,7 @@ class MultiClampTask(DeviceTask):
         taskInfo = self.cmd.copy()
         taskInfo.pop('command', None)
         if 'stimulus' in taskInfo:
-            taskInfo['stimulus'] = savedStimulus(taskInfo['stimulus'])
+            taskInfo['stimulus'] = taskInfo['stimulus'].save()
         info['Protocol'] = taskInfo
         info['startTime'] = next(iter(infos.values()))['startTime']
         return info

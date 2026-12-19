@@ -193,6 +193,10 @@ class OutputChannelGui(DaqChannelGui):
     def listSequence(self):
         return self.ui.waveGeneratorWidget.listSequences()
 
+    def sequenceRenames(self):
+        """Return {saved name: current name} for the sequences the last restoreState() renamed."""
+        return self.ui.waveGeneratorWidget.sequenceRenames()
+
     def sequenceChanged(self):
         self.sigSequenceChanged.emit(self.dev.name())
 
@@ -206,8 +210,7 @@ class OutputChannelGui(DaqChannelGui):
         if state['holdingCheck']:
             prot['holding'] = state['holdingSpin']
         if state['functionCheck']:
-            prot['command'] = self.getSingleWave(params)
-            stim = self.ui.waveGeneratorWidget.getStimulus(params)  # after getSingleWave, which sets the offset
+            prot['command'], stim = self.getSingleWaveAndStimulus(params)
             if stim is not None:
                 prot['stimulus'] = stim
 
@@ -277,14 +280,18 @@ class OutputChannelGui(DaqChannelGui):
         return plot
 
     def getSingleWave(self, params=None):
-        state = self.stateGroup.state()
+        return self._applyHoldingOffset().getSingle(self.rate, self.numPts, params)
+
+    def getSingleWaveAndStimulus(self, params=None):
+        """Return ``(waveform, Stimulus or None)`` for sequence point *params*, offset by the holding value."""
+        return self._applyHoldingOffset().getSingleAndStimulus(self.rate, self.numPts, params)
+
+    def _applyHoldingOffset(self):
+        """Set the wave generator's offset to the current holding value; return the generator."""
         h = self.getHoldingValue()
         if h is not None:
             self.ui.waveGeneratorWidget.setOffset(h)
-
-        wave = self.ui.waveGeneratorWidget.getSingle(self.rate, self.numPts, params)
-
-        return wave
+        return self.ui.waveGeneratorWidget
 
     def holdingCheckChanged(self, *v):
         self.ui.holdingSpin.setEnabled(self.ui.holdingCheck.isChecked())
@@ -348,6 +355,9 @@ class InputChannelGui(DaqChannelGui):
 
     def listSequence(self):
         return []
+
+    def sequenceRenames(self):
+        return {}
 
     def generateTask(self, params=None):
         state = self.stateGroup.state()

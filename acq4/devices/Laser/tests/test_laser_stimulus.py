@@ -1,16 +1,17 @@
 """Laser records its power waveform's neuroanalysis stimulus: the task GUI puts it in the command,
 and LaserTask.getResult writes its saved state to Protocol['power']['stimulus']."""
-import json
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 from neuroanalysis import stimuli
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, runTask
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    WaveDAQ, addPulse, assertSavedStimulus, checkLegacyGeneratorRestore, runDeviceCommand,
+)
+from acq4.tests.task_fakes import FakeManager
+from acq4.tests.task_gui_fakes import FakeDaqDock, FakeTaskRunner, disposeDock
 from acq4.devices.DAQGeneric.tests.test_daqgeneric_subclass_results import FakeLaser
 from acq4.devices.Laser.LaserTaskGui import LaserTaskGui
-from acq4.util.generator.StimGenerator import StimGenerator
+from acq4.util import Qt
 
 RATE = 10e3
 NPTS = 1000
@@ -27,8 +28,7 @@ def _run(laserCmd):
     dm = FakeManager()
     WaveDAQ(dm)
     FakeLaser(dm)
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Laser1': laserCmd}
-    return runTask(dm, command)[1]['Laser1']
+    return runDeviceCommand(dm, 'Laser1', laserCmd, RATE, NPTS)[1]['Laser1']
 
 
 def _guiCommand(wave):
@@ -44,9 +44,7 @@ def test_getResult_records_saved_stimulus():
 
     prot = result._info[-1]['Protocol']
     saved = prot['power']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == stim
+    assertSavedStimulus(saved, stim)
     assert prot['shutter'] == {}
     assert cmd['stimulus'] is stim
     np.testing.assert_array_equal(result['Channel': 'power'], wave)
@@ -57,37 +55,52 @@ def test_getResult_without_stimulus():
     assert 'power' not in prot
 
 
+def test_stimulus_without_power_waveform_not_recorded():
+    # the stimulus describes 'powerWaveform'; a switch waveform has no power column it could match
+    stim = _stimulus()
+    wave = (stim.eval(n_pts=NPTS, sample_rate=RATE).data > 0).astype(float)
+    result = _run({'switchWaveform': wave, 'stimulus': stim})
+    assert 'power' not in result._info[-1]['Protocol']
+    assert [c['name'] for c in result._info[0]['cols']][-1] == 'switch'
+
+
+class _GuiLaser(FakeLaser):
+    """FakeLaser with the parts of Laser its task dock uses: a triggerable shutter, a power known
+    from the config, no power meter, Q-switch, Pockels cell or tuning.
+    """
+    sigOutputPowerChanged = Qt.Signal(object, object)
+    sigSamplePowerChanged = Qt.Signal(object)
+    hasPowerIndicator = False
+    hasTunableWavelength = False
+    hasTriggerableShutter = True
+    hasQSwitch = False
+    hasPCell = False
+
+    def outputPower(self, forceUpdate=False):
+        return self.params['currentPower']
+
+
 @pytest.fixture
 def taskGui(qtbot):
-    gen = StimGenerator()
-    qtbot.addWidget(gen)
-    gen.setMeta('y', units='W')
-
-    def getSingleWave(params=None):
-        gen.setOffset(0)
-        return gen.getSingle(RATE, NPTS, params)
-
-    return SimpleNamespace(
-        powerFnGenerator=gen,
-        powerWidget=SimpleNamespace(rate=RATE, getSingleWave=getSingleWave),
-        getChannelCmds=lambda wave, rate: {'shutter': (wave != 0).astype(np.byte)},
-    )
+    dm = FakeManager()
+    WaveDAQ(dm)
+    dev = _GuiLaser(dm)
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
+    gui = LaserTaskGui(dev, runner)
+    gui._refs = (runner, dev)  # the channels hold weak references
+    yield gui
+    disposeDock(gui)
 
 
 def _addPulse(gen):
-    gen.stimParams.addNew('Pulse')
-    pulse = gen.stimParams.children()[-1]
-    pulse['amplitude'] = 5e-3
-    amp = pulse.param('amplitude')
-    amp['sequence'] = 'list'
-    amp['list'] = '5e-3, 10e-3'
+    return addPulse(gen, [5e-3, 10e-3])
 
 
 def test_generateTask_simple_mode(taskGui):
     gen = taskGui.powerFnGenerator
     _addPulse(gen)
     for params, amp in [({}, 5e-3), ({'power.Pulse_amplitude': 1}, 10e-3)]:
-        cmd = LaserTaskGui.generateTask(taskGui, dict(params))
+        cmd = taskGui.generateTask(dict(params))
         stim = cmd['stimulus']
         assert stim.units == 'W'
         assert stim.items[0].amplitude == amp
@@ -98,7 +111,15 @@ def test_generateTask_simple_mode(taskGui):
 def test_generateTask_advanced_mode(taskGui):
     gen = taskGui.powerFnGenerator
     _addPulse(gen)
-    gen.forceAdvancedClicked()
-    cmd = LaserTaskGui.generateTask(taskGui, {})
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, 5*mW)')  # advanced mode, no stim(...)
+    assert gen.advancedMode
+    cmd = taskGui.generateTask({})
     assert 'powerWaveform' in cmd
     assert 'stimulus' not in cmd
+
+
+def test_task_gui_reports_legacy_sequence_renames(taskGui):
+    def setGenState(state, genState):
+        state['daqState']['channels']['power']['waveGeneratorWidget'] = genState
+
+    checkLegacyGeneratorRestore(taskGui, setGenState, prefix='power.')

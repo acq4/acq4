@@ -1,7 +1,6 @@
 """MultiClamp records its command's neuroanalysis stimulus: the task GUI puts it in the command,
 and MultiClampTask.getResult writes its saved state to Protocol['stimulus']. Test pulses pass
 their SquarePulse through the same key."""
-import json
 import logging
 from types import SimpleNamespace
 
@@ -11,7 +10,11 @@ from neuroanalysis import stimuli
 from neuroanalysis.test_pulse import PatchClampTestPulse
 
 from acq4.Manager import Task as ManagerTask
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import FakeManager, WaveDAQ, readerThreads, runTask, waitUntil
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    WaveDAQ, addPulse, assertSavedStimulus, checkLegacyGeneratorRestore, runDeviceCommand,
+)
+from acq4.tests.task_fakes import FakeManager, waitUntil
+from acq4.tests.task_gui_fakes import FakeDaqDock, FakeTaskRunner
 from acq4.devices.MultiClamp.taskGUI import MultiClampTaskGui
 from acq4.devices.MultiClamp.tests.test_multiclamp_result import FakeMultiClamp
 from acq4.devices.PatchClamp import testpulse
@@ -31,8 +34,7 @@ def dm():
 
 def _run(dm, clampCmd):
     """Run *clampCmd* for device 'Clamp1' through a real Manager.Task; return its result."""
-    command = {'protocol': {'duration': NPTS / RATE}, 'DAQ': {'rate': RATE, 'numPts': NPTS}, 'Clamp1': clampCmd}
-    return runTask(dm, command)[1]['Clamp1']
+    return runDeviceCommand(dm, 'Clamp1', clampCmd, RATE, NPTS)[1]['Clamp1']
 
 
 def _stimulus():
@@ -51,22 +53,13 @@ def test_getResult_records_saved_stimulus(dm):
     np.testing.assert_allclose(result['Channel': 'command'].asarray(), wave)
     prot = result._info[-1]['Protocol']
     saved = prot['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == stim
+    assertSavedStimulus(saved, stim)
     assert 'command' not in prot
     assert prot['mode'] == 'VC'
 
     # the live command is untouched
     assert cmd['stimulus'] is stim
     assert cmd['command'] is wave
-
-
-def test_getResult_passes_saved_state_through(dm):
-    state = _stimulus().save()
-    cmd = {'mode': 'VC', 'command': np.zeros(NPTS), 'stimulus': state}
-    prot = _run(dm, cmd)._info[-1]['Protocol']
-    assert prot['stimulus'] == state
 
 
 def test_getResult_without_stimulus(dm):
@@ -92,46 +85,33 @@ def _testPulseThread(dm):
 
 def test_test_pulse_stimulus_end_to_end(dm):
     thread = _testPulseThread(dm)
-    task = thread.createTask(thread.paramsForMode('VC'))
-    square = task.command['Clamp1']['stimulus']
-    assert isinstance(square, stimuli.SquarePulse)
+    thread._clampDev.holding['VC'] = -65e-3
+    params = thread.paramsForMode('VC')
+    assert params['average'] >= 2
+    task = thread.createTask(params)
+    root = task.command['Clamp1']['stimulus']
+    assert isinstance(root, stimuli.Stimulus)
+    assert isinstance(root.items[0], stimuli.Offset)
+    assert [type(i) for i in root.items[1:]] == [stimuli.SquarePulse] * params['average']
+    delivered = task.command['Clamp1']['command']
 
     task.execute(block=False)
     waitUntil(task.isDone)
     tp = thread._makeTpResult(task)
-    waitUntil(lambda: readerThreads() == [])
     assert isinstance(tp, PatchClampTestPulse)
-    assert tp._stimulus is square  # the object, not its saved state
+    assert type(tp._stimulus) is stimuli.SquarePulse  # the bare single pulse, not the root
+    assert 'testPulseSquare' not in task.command['Clamp1']
 
     result = task.getResult()['Clamp1']
     saved = result._info[-1]['Protocol']['stimulus']
-    assert isinstance(saved, dict)
-    json.dumps(saved)
-    assert stimuli.Stimulus.load(saved) == square
-    assert task.command['Clamp1']['stimulus'] is square
+    assertSavedStimulus(saved, root)
+    loaded = stimuli.Stimulus.load(saved)
+    numPts = params['numPts'] * params['average']
+    np.testing.assert_array_equal(
+        loaded.eval(n_pts=numPts, sample_rate=params['sampleRate']).data, delivered)
 
 
 ## MultiClampTaskGui.generateTask
-
-
-class _DaqUi(Qt.QObject):
-    sigChanged = Qt.Signal(object)
-
-    def currentState(self):
-        return {'rate': RATE, 'numPts': NPTS}
-
-
-class _TaskRunner(Qt.QObject):
-    sigTaskSequenceStarted = Qt.Signal(object)
-    sigTaskStarted = Qt.Signal(object)
-    sigTaskFinished = Qt.Signal()
-
-    def __init__(self):
-        Qt.QObject.__init__(self)
-        self.daqUi = _DaqUi()
-
-    def getDevice(self, name):
-        return self.daqUi
 
 
 class _GuiClamp(Qt.QObject):
@@ -156,7 +136,7 @@ class _GuiClamp(Qt.QObject):
 
 @pytest.fixture
 def clampGui(qtbot):
-    runner = _TaskRunner()
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
     dev = _GuiClamp()
     gui = MultiClampTaskGui(dev, runner)
     qtbot.addWidget(gui)
@@ -167,13 +147,7 @@ def clampGui(qtbot):
 
 
 def _addPulse(gen):
-    gen.stimParams.addNew('Pulse')
-    pulse = gen.stimParams.children()[-1]
-    pulse['amplitude'] = -10e-3
-    amp = pulse.param('amplitude')
-    amp['sequence'] = 'list'
-    amp['list'] = '-10e-3, -20e-3'
-    return pulse
+    return addPulse(gen, [-10e-3, -20e-3])
 
 
 def test_generateTask_simple_mode(clampGui):
@@ -182,7 +156,6 @@ def test_generateTask_simple_mode(clampGui):
     for params, amp in [({}, -10e-3), ({'Pulse_amplitude': 1}, -20e-3)]:
         task = clampGui.generateTask(params)
         stim = task['stimulus']
-        assert stim is gen.getStimulus(params)
         assert stim.units == 'V'
         assert [type(i) for i in stim.items] == [stimuli.Offset, stimuli.SquarePulse]
         assert stim.items[0].amplitude == -65e-3
@@ -193,7 +166,8 @@ def test_generateTask_simple_mode(clampGui):
 def test_generateTask_advanced_mode(clampGui):
     gen = clampGui.ui.waveGeneratorWidget
     _addPulse(gen)
-    gen.forceAdvancedClicked()
+    gen.ui.functionText.setPlainText('pulse(10*ms, 10*ms, -10*mV)')  # advanced mode, no stim(...)
+    assert gen.advancedMode
     task = clampGui.generateTask()
     assert 'command' in task
     assert 'stimulus' not in task
@@ -205,3 +179,10 @@ def test_generateTask_i0_mode(clampGui):
     task = clampGui.generateTask()
     assert 'command' not in task
     assert 'stimulus' not in task
+
+
+def test_task_gui_reports_legacy_sequence_renames(clampGui):
+    def setGenState(state, genState):
+        state['waveGeneratorWidget'] = genState
+
+    checkLegacyGeneratorRestore(clampGui, setGenState)

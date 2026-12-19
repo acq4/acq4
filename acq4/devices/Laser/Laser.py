@@ -5,7 +5,7 @@ from scipy import stats
 
 from MetaArray import MetaArray
 from acq4.Manager import getManager
-from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask, savedStimulus
+from acq4.devices.DAQGeneric import DAQGeneric, DAQGenericTask
 from acq4.devices.NiDAQ.accumulator import downsampleWaveform
 from acq4.devices.OptomechDevice import OptomechDevice
 from acq4.util import Qt
@@ -773,6 +773,8 @@ class LaserTask(DAQGenericTask):
     {                                  #### powerWaveform, switchWaveform and pulses are mutually exclusive; result of specifying more than one is undefined
         'powerWaveform': array(...),   ## array of power values (specifies the power that should enter the sample)
                                        ## only useful if there is an analog modulator of some kind (Pockel cell, etc)
+        'stimulus': Stimulus,          ## neuroanalysis Stimulus describing 'powerWaveform', recorded as
+                                       ## Protocol['power']['stimulus']; ignored without 'powerWaveform'
         'switchWaveform': array(...),  ## array of values 0-1 specifying the fraction of full power to output.
                                        ## For Q-switched lasers, a value > 0 activates the switch
         'pulses': [(time, energy, duration), ...], ### Not yet implemented:
@@ -955,9 +957,9 @@ class LaserTask(DAQGenericTask):
               
         
         result._info[-1]['Laser'] = info
-        if 'stimulus' in self.cmd:
+        if 'stimulus' in self.cmd and 'powerWaveform' in self.cmd:
             ## the power waveform's stimulus, recorded like a DAQGeneric channel's
-            result._info[-1]['Protocol'].setdefault('power', {})['stimulus'] = savedStimulus(self.cmd['stimulus'])
+            result._info[-1]['Protocol'].setdefault('power', {})['stimulus'] = self.cmd['stimulus'].save()
         
         result = MetaArray(arr, info=result._info)
         self.dev.lastResult = result
