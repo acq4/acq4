@@ -1,5 +1,6 @@
 import copy
 import json
+import logging
 
 import numpy as np
 import pytest
@@ -10,7 +11,7 @@ from acq4.util.generator.StimParamSet import (
     STIM_TYPES, STIM_TYPES_BY_MENU, SeqParameter, StimParamSet, formatValue,
 )
 from acq4.util.generator import waveforms
-from acq4.util.generator.stimstate import stimulusFromState
+from acq4.util.generator.stimstate import convertLegacyState, stimulusFromState
 
 RATE = 10e3
 NPTS = 2000
@@ -527,7 +528,10 @@ def test_noise_seed_random_and_deterministic(gen):
 
 def test_unknown_type_raises():
     with pytest.raises(ValueError):
-        StimParamSet().setState({'X': {'type': 'bogus'}})
+        convertLegacyState({'X': {'type': 'bogus'}})
+    with pytest.raises(ValueError):
+        # legacy states are converted once, by StimGenerator.loadState
+        StimParamSet().setState({'X': copy.deepcopy(LEGACY_PULSE)})
     with pytest.raises(ValueError):
         StimParamSet().setState({'format': 2, 'items': [
             {'name': 'X', 'stimulus': {'type': 'Bogus', 'args': {}}, 'sequences': {}, 'ui': {}}]})
@@ -633,6 +637,36 @@ def test_legacy_load(gen):
     _assertStimulusReproducesWave(gen)
 
 
+def test_legacy_load_reports_renamed_sequences(gen):
+    gen.loadState({'advancedMode': False, 'stimuli': _legacy()})
+    renames = gen.sequenceRenames()
+    assert renames == {
+        'PulseTrain_pulse_number': 'PulseTrain_n_pulses',
+        'PulseTrain2_length': 'PulseTrain2_pulse_duration',
+        'PulseTrain2_period': 'PulseTrain2_interval',
+    }
+    assert set(gen.listSequences()) == set(renames.values()) | {'Pulse2_amplitude'}
+
+    # a later load of a current-format state renames nothing
+    gen.loadState(gen.saveState())
+    assert gen.sequenceRenames() == {}
+
+
+def test_legacy_load_without_advanced_mode_renames_what_it_loads(gen):
+    # states saved before 'advancedMode' existed; their sequences come from the saved 'params' when present
+    stimuli_ = {'Pulse': copy.deepcopy(LEGACY_PULSE_SEQ)}
+    stimuli_['Pulse']['length'] = {'sequence': 'list', 'list': '1*ms, 2*ms', 'value': 0.001}
+    params = {'Pulse_length': {'default': '1*ms', 'sequence': 'list', 'list': '1*ms, 2*ms'}}
+    gen.loadState({'stimuli': copy.deepcopy(stimuli_), 'function': 'pulse(5*ms, Pulse_length, -100*pA)',
+                   'params': params})
+    assert list(gen.listSequences()) == ['Pulse_length']
+    assert gen.sequenceRenames() == {}
+
+    gen.loadState({'stimuli': stimuli_})
+    assert list(gen.listSequences()) == ['Pulse_duration', 'Pulse_amplitude']
+    assert gen.sequenceRenames() == {'Pulse_length': 'Pulse_duration'}
+
+
 def test_legacy_round_trip_to_new_format(gen):
     gen.loadState({'stimuli': _legacy()})
     state = gen.saveState()['stimuli']
@@ -712,11 +746,24 @@ def _wave651(amplitude):
             + waveforms.steps(params, times=[0.01, 0.05, 0.15], values=[0, 1e-9, -0.5e-9]))
 
 
-def test_load_651_state_in_advanced_mode(gen):
+def test_load_651_state_in_advanced_mode(gen, caplog):
     _add(gen.stimParams, 'Pulse')
-    gen.loadState(copy.deepcopy(STATE_651))
+    with caplog.at_level(logging.INFO, logger='acq4.util.generator.StimGenerator'):
+        gen.loadState(copy.deepcopy(STATE_651))
     assert gen.advancedMode
     assert gen.stimParams.children() == []
+    assert gen.sequenceRenames() == {}
+    # why it opened in advanced mode is logged, and shown in the error box while there is no error
+    reason = "Legacy stimulus type 'sineWave' of 'Sine' has no neuroanalysis form"
+    assert reason in caplog.text
+    assert reason in gen.ui.errorText.toPlainText()
+    gen.ui.functionText.setPlainText('bogus(')
+    assert gen.ui.errorText.toPlainText().startswith('Error in function')
+    gen.ui.functionText.setPlainText(STATE_651['function'])
+    assert reason in gen.ui.errorText.toPlainText()
+    gen.forceSimpleClicked()
+    assert gen.ui.errorText.toPlainText() == ''
+    gen.loadState(copy.deepcopy(STATE_651))
     assert gen.functionString() == STATE_651['function']
     seqs = gen.listSequences()
     assert list(seqs) == ['Sine_amplitude']  # legacy sequence name kept

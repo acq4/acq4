@@ -5,8 +5,11 @@ import numpy as np
 import pytest
 from neuroanalysis import stimuli
 
-from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
+from acq4.devices.DAQGeneric.tests.daq_task_fakes import (
+    WaveDAQ, assertSavedStimulus, checkLegacyGeneratorRestore, runDeviceCommand,
+)
 from acq4.tests.task_fakes import FakeManager
+from acq4.tests.task_gui_fakes import FakeDaqDock, FakeTaskRunner, disposeDock
 
 RATE = 10e3
 NPTS = 1000
@@ -53,3 +56,17 @@ def test_no_stimulus(dm):
     result = _run(dm, cmd)
     assert 'stimulus' not in cmd['daqProtocol']['command']
     assert 'stimulus' not in result._info[-1]['Protocol']['command']
+
+
+def test_task_gui_reports_legacy_sequence_renames(dm):
+    # the dock saves its DAQGeneric state under 'daqState'
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
+    gui = dm.getDevice('Axo').taskInterface(runner)
+    gui._runner = runner  # the channels hold weak references
+    try:
+        def setGenState(state, genState):
+            state['daqState']['channels']['command']['waveGeneratorWidget'] = genState
+
+        checkLegacyGeneratorRestore(gui, setGenState, prefix='command.')
+    finally:
+        disposeDock(gui)

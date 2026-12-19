@@ -11,7 +11,7 @@ from pyqtgraph.parametertree.parameterTypes import SimpleParameter, GroupParamet
 
 from neuroanalysis import stimuli
 
-from .stimstate import SEQ_KEYS, STATE_FORMAT, normalizeStimuliState
+from .stimstate import SEQ_KEYS, STATE_FORMAT, checkFormat
 
 ALL_AXES = ('x', 'y', 'xy')
 
@@ -638,8 +638,8 @@ class StimParamSet(GroupParameter):
         return f"stim(\n{body},\n)", seq
 
     def setState(self, state):
-        """Load a saved 'stimuli' state (current or legacy format)."""
-        state = normalizeStimuliState(state)
+        """Load a current-format saved 'stimuli' state; StimGenerator.loadState converts legacy ones."""
+        checkFormat(state)
         with self.treeChangeBlocker():
             self.clearChildren()
             self._addItems(state)
@@ -648,9 +648,10 @@ class StimParamSet(GroupParameter):
         """Raise the error that setState(*state*) would, without changing this tree."""
         # Loads into a scratch root with the same meta. Items built there aren't moved into this tree,
         # because adding a parameter to a tree widget writes its value back clamped to the widget's limits.
+        checkFormat(state)
         scratch = StimParamSet()
         scratch.meta = self.meta
-        scratch._addItems(normalizeStimuliState(state))
+        scratch._addItems(state)
 
     def _addItems(self, state):
         for item in state['items']:

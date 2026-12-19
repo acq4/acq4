@@ -6,7 +6,6 @@ from acq4.devices.Device import TaskGui
 from acq4.devices.daq_result import channelRow
 from pyqtgraph.WidgetGroup import WidgetGroup
 from acq4.util import Qt
-from acq4.util.generator.StimGenerator import StimGenerator
 from acq4.util.SequenceRunner import runSequence
 from acq4.util.run_curve import RunCurve
 
@@ -137,8 +136,8 @@ class MultiClampTaskGui(TaskGui):
         self.timeVals = numpy.linspace(0, float(self.numPts)/self.rate, self.numPts)
         self.updateWaves()
         
-    def sequenceRenames(self, state):
-        return StimGenerator.sequenceRenames(state['waveGeneratorWidget'])
+    def sequenceRenames(self):
+        return self.ui.waveGeneratorWidget.sequenceRenames()
 
     def listSequence(self):
         return self.ui.waveGeneratorWidget.listSequences()

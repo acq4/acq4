@@ -193,6 +193,10 @@ class OutputChannelGui(DaqChannelGui):
     def listSequence(self):
         return self.ui.waveGeneratorWidget.listSequences()
 
+    def sequenceRenames(self):
+        """Return {saved name: current name} for the sequences the last restoreState() renamed."""
+        return self.ui.waveGeneratorWidget.sequenceRenames()
+
     def sequenceChanged(self):
         self.sigSequenceChanged.emit(self.dev.name())
 
@@ -351,6 +355,9 @@ class InputChannelGui(DaqChannelGui):
 
     def listSequence(self):
         return []
+
+    def sequenceRenames(self):
+        return {}
 
     def generateTask(self, params=None):
         state = self.stateGroup.state()

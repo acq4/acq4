@@ -36,10 +36,13 @@ _LEGACY_TYPES = {
 }
 
 
+def legacySeqMode(mode):
+    """Return sequence mode *mode* under its current name: legacy 'range' is 'range (n)'."""
+    return 'range (n)' if mode == 'range' else mode
+
+
 def _legacySeqSpec(paramState):
-    mode = paramState.get('sequence', 'off')
-    if mode == 'range':
-        mode = 'range (n)'
+    mode = legacySeqMode(paramState.get('sequence', 'off'))
     if mode == 'off':
         return None
     spec = {k: v for k, v in paramState.items() if k in SEQ_KEYS}
@@ -50,16 +53,18 @@ def _legacySeqSpec(paramState):
 def convertLegacyState(state):
     """Convert a legacy {name: {'type': 'pulse'|'pulseTrain', <param>: {...}}} 'stimuli' state to the current format.
 
-    Raises ValueError for a state that has no current form, such as one holding PR #651's types.
+    Returns ``(currentState, legacySeqNames)``: *legacySeqNames* holds one ``{attr: legacy sequence name}``
+    dict per item of *currentState*, for its sequenced attrs. Raises ValueError for a state that has no
+    current form, such as one holding PR #651's types.
     """
-    items = []
+    items, legacySeqNames = [], []
     for name, itemState in state.items():
         typ = itemState.get('type')
         if typ not in _LEGACY_TYPES:
             raise ValueError(f"Legacy stimulus type {typ!r} of {name!r} has no neuroanalysis form")
         stimClass, renames, params = _LEGACY_TYPES[typ]
         args = {attr: default for attr, (cast, default) in params.items()}
-        sequences, ui = {}, {}
+        sequences, ui, seqNames = {}, {}, {}
         for key, paramState in itemState.items():
             if key == 'type':
                 continue
@@ -73,25 +78,27 @@ def convertLegacyState(state):
             seq = _legacySeqSpec(paramState)
             if seq is not None:
                 sequences[attr] = seq
+                seqNames[attr] = f"{name}_{key}"
         if args.get('n_pulses') == 1:
             # the legacy generator allowed a single pulse longer than its period; the period doesn't affect its waveform
             args['interval'] = max(args['interval'], args['pulse_duration'])
         stimState = stimClass.state_from_args({**args, 'description': name})
         items.append({'name': name, 'stimulus': stimState, 'sequences': sequences, 'ui': ui})
-    return {'format': STATE_FORMAT, 'items': items}
+        legacySeqNames.append(seqNames)
+    return {'format': STATE_FORMAT, 'items': items}, legacySeqNames
 
 
-def _isLegacy(state):
+def isLegacyState(state):
+    """Return True if 'stimuli' *state* is in the legacy (unversioned) format."""
     return not isinstance(state.get('format'), numbers.Integral)
 
 
-def normalizeStimuliState(state):
-    """Return *state* in the current format, converting a legacy state; raise ValueError for an unknown format."""
-    if _isLegacy(state):
-        return convertLegacyState(state)
+def checkFormat(state):
+    """Raise ValueError unless 'stimuli' *state* is in the current format."""
+    if isLegacyState(state):
+        raise ValueError("Legacy stimuli state; convert it with convertLegacyState()")
     if state['format'] != STATE_FORMAT:
         raise ValueError(f"Unsupported stimuli state format {state['format']!r}")
-    return state
 
 
 def stimulusFromState(stimuliState, name):
@@ -101,36 +108,10 @@ def stimulusFromState(stimuliState, name):
     that can't be do not matter. Raises KeyError if there is no such item, and ValueError if it is a
     legacy item with no neuroanalysis form (one of PR #651's types).
     """
-    if _isLegacy(stimuliState):
-        stimuliState = {name: stimuliState[name]}
-    for item in normalizeStimuliState(stimuliState)['items']:
+    if isLegacyState(stimuliState):
+        stimuliState = convertLegacyState({name: stimuliState[name]})[0]
+    checkFormat(stimuliState)
+    for item in stimuliState['items']:
         if item['name'] == name:
             return stimuli.Stimulus.load(item['stimulus'])
     raise KeyError(name)
-
-
-def legacySequenceRenames(state):
-    """Return {legacy sequence name: current name} for the sequences that loading 'stimuli' *state* renames.
-
-    Empty for a current-format state, and for a legacy state ``convertLegacyState`` can't convert: the
-    generator loads that one in advanced mode from its saved function, keeping the legacy names.
-    """
-    if not _isLegacy(state):
-        return {}
-    try:
-        convertLegacyState(state)
-    except ValueError:
-        return {}
-    renames = {}
-    for name, itemState in state.items():
-        attrs = _LEGACY_TYPES[itemState['type']][1]
-        # legacy sequences were named '<item name>_<param>'; current ones '<item var name>_<attr>'
-        # (StimParameter.seqVarName)
-        varName = name.replace(' ', '_')
-        for key in itemState:
-            if key == 'type':
-                continue
-            old, new = f"{name}_{key}", f"{varName}_{attrs.get(key, key)}"
-            if old != new:
-                renames[old] = new
-    return renames

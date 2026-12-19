@@ -130,9 +130,6 @@ class LaserTaskGui(DAQGenericTaskGui):
         """Restore the state of the widget from a dictionary previously generated using saveState"""
         return DAQGenericTaskGui.restoreState(self, state['daqState'])
 
-    def sequenceRenames(self, state):
-        return DAQGenericTaskGui.sequenceRenames(self, state['daqState'])
-    
     def describe(self, params=None):
         state = self.saveState()
         ps = state['daqState']['channels']['power']

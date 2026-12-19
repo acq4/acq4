@@ -546,7 +546,7 @@ class TaskRunner(Module):
                     try:
                         widget = self.docks[d].widget()
                         widget.restoreState(prot.devices[d])
-                        for old, new in widget.sequenceRenames(prot.devices[d]).items():
+                        for old, new in widget.sequenceRenames().items():
                             seqRenames[(d, old)] = new
                         prof.mark('configured dock: ' + d)
                     except:
