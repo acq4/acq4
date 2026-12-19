@@ -423,6 +423,13 @@ class TaskGui(Qt.QWidget):
     def restoreState(self, state):
         """Restore the state of the widget from a dictionary previously generated using saveState"""
         pass
+
+    def sequenceRenames(self, state):
+        """Return {saved name: current name} for the listSequence() parameters that restoreState(*state*) renames.
+
+        TaskRunner uses this to carry a saved task's sequence parameter selection over to the current names.
+        """
+        return {}
         
     def describe(self, params=None):
         """Return a nested-dict structure that describes what the device will do during a task.

@@ -107,3 +107,30 @@ def stimulusFromState(stimuliState, name):
         if item['name'] == name:
             return stimuli.Stimulus.load(item['stimulus'])
     raise KeyError(name)
+
+
+def legacySequenceRenames(state):
+    """Return {legacy sequence name: current name} for the sequences that loading 'stimuli' *state* renames.
+
+    Empty for a current-format state, and for a legacy state ``convertLegacyState`` can't convert: the
+    generator loads that one in advanced mode from its saved function, keeping the legacy names.
+    """
+    if not _isLegacy(state):
+        return {}
+    try:
+        convertLegacyState(state)
+    except ValueError:
+        return {}
+    renames = {}
+    for name, itemState in state.items():
+        attrs = _LEGACY_TYPES[itemState['type']][1]
+        # legacy sequences were named '<item name>_<param>'; current ones '<item var name>_<attr>'
+        # (StimParameter.seqVarName)
+        varName = name.replace(' ', '_')
+        for key in itemState:
+            if key == 'type':
+                continue
+            old, new = f"{name}_{key}", f"{varName}_{attrs.get(key, key)}"
+            if old != new:
+                renames[old] = new
+    return renames

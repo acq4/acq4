@@ -22,7 +22,7 @@ from acq4.util import Qt
 from . import waveforms
 from .SeqParamSet import SequenceParamSet
 from .StimParamSet import STIM_TYPES, StimParamSet
-from .stimstate import _isLegacy, convertLegacyState
+from .stimstate import _isLegacy, convertLegacyState, legacySequenceRenames
 
 Ui_Form = Qt.importTemplate('.GeneratorTemplate')
 
@@ -318,6 +318,13 @@ class StimGenerator(Qt.QWidget):
             self.sigStateChanged.emit()
             self.sigParametersChanged.emit()
             self.sigFunctionChanged.emit()
+
+    @staticmethod
+    def sequenceRenames(state):
+        """Return {saved sequence name: current name} for the sequences that loadState(*state*) renames."""
+        if 'stimuli' not in state:
+            return {}
+        return legacySequenceRenames(state['stimuli'])
 
     def paramSpace(self):
         """Return an ordered dict describing the parameter space"""

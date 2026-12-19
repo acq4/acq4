@@ -192,3 +192,16 @@ def test_generateTask_i0_mode(clampGui):
     task = clampGui.generateTask()
     assert 'command' not in task
     assert 'stimulus' not in task
+
+
+def test_sequenceRenames_legacy_state(clampGui):
+    state = clampGui.saveState()
+    assert clampGui.sequenceRenames(state) == {}
+    state['waveGeneratorWidget'] = {'advancedMode': False, 'stimuli': {'Pulse': {
+        'type': 'pulse',
+        'length': {'sequence': 'list', 'list': '1*ms, 2*ms', 'value': 0.001},
+    }}}
+    renames = clampGui.sequenceRenames(state)
+    clampGui.restoreState(state)
+    assert renames == {'Pulse_length': 'Pulse_duration'}
+    assert list(clampGui.listSequence()) == ['Pulse_duration']

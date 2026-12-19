@@ -9,8 +9,10 @@ from pyqtgraph import PlotWidget
 
 from acq4.devices.DAQGeneric import DAQGeneric
 from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui
+from acq4.devices.DAQGeneric.taskGUI import DAQGenericTaskGui
 from acq4.devices.DAQGeneric.tests.daq_task_fakes import WaveDAQ, assertSavedStimulus, runDeviceCommand
 from acq4.tests.task_fakes import FakeManager
+from acq4.tests.task_gui_fakes import FakeDaqDevice, FakeDaqDock, FakeTaskRunner, disposeDock
 from acq4.util import Qt
 
 RATE = 10e3
@@ -193,3 +195,27 @@ def test_generateTask_function_disabled(channelGui):
     prot = channelGui.generateTask()
     assert 'command' not in prot
     assert 'stimulus' not in prot
+
+
+## DAQGenericTaskGui.sequenceRenames
+
+
+def test_task_gui_names_legacy_sequence_renames(qtbot):
+    """The renames are reported under the channel-prefixed names listSequence() gives after the load."""
+    runner = FakeTaskRunner(devices={'DAQ': FakeDaqDock(RATE, NPTS)})
+    dev = FakeDaqDevice('Gen', {'Out': {'type': 'ao', 'units': 'V'}, 'In': {'type': 'ai', 'units': 'V'}})
+    gui = DAQGenericTaskGui(dev, runner)
+    try:
+        state = gui.saveState()
+        assert gui.sequenceRenames(state) == {}
+        state['channels']['Out']['waveGeneratorWidget'] = {'advancedMode': False, 'stimuli': {'Pulse': {
+            'type': 'pulse',
+            'start': {'sequence': 'off', 'value': 0.01},
+            'length': {'sequence': 'list', 'list': '1*ms, 2*ms', 'value': 0.001},
+        }}}
+        renames = gui.sequenceRenames(state)
+        gui.restoreState(state)
+        assert renames == {'Out.Pulse_start': 'Out.Pulse_start_time', 'Out.Pulse_length': 'Out.Pulse_duration'}
+        assert list(gui.listSequence()) == ['Out.Pulse_duration']
+    finally:
+        disposeDock(gui)

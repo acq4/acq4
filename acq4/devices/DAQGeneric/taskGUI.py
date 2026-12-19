@@ -4,6 +4,7 @@ from acq4.devices.DAQGeneric.DaqChannelGui import OutputChannelGui, InputChannel
 from acq4.devices.Device import TaskGui
 from acq4.devices.daq_result import channelRow
 from acq4.util import Qt
+from acq4.util.generator.StimGenerator import StimGenerator
 from pyqtgraph import PlotWidget
 from pyqtgraph.WidgetGroup import WidgetGroup
 
@@ -88,6 +89,15 @@ class DAQGenericTaskGui(TaskGui):
                     continue
         except:
             self.dev.logger.exception('Error while restoring GUI state:')
+
+    def sequenceRenames(self, state):
+        renames = {}
+        for ch, chState in state['channels'].items():
+            # input channels have no generator
+            if ch in self.channels and 'waveGeneratorWidget' in chState:
+                chRenames = StimGenerator.sequenceRenames(chState['waveGeneratorWidget'])
+                renames.update({f"{ch}.{old}": f"{ch}.{new}" for old, new in chRenames.items()})
+        return renames
 
     def listSequence(self):
         ## returns sequence parameter names and lengths
