@@ -276,14 +276,14 @@ class OutputChannelGui(DaqChannelGui):
         return plot
 
     def getSingleWave(self, params=None):
-        return self._offsetGenerator().getSingle(self.rate, self.numPts, params)
+        return self._applyHoldingOffset().getSingle(self.rate, self.numPts, params)
 
     def getSingleWaveAndStimulus(self, params=None):
         """Return ``(waveform, Stimulus or None)`` for sequence point *params*, offset by the holding value."""
-        return self._offsetGenerator().getSingleAndStimulus(self.rate, self.numPts, params)
+        return self._applyHoldingOffset().getSingleAndStimulus(self.rate, self.numPts, params)
 
-    def _offsetGenerator(self):
-        """Return the wave generator, its offset set to the current holding value."""
+    def _applyHoldingOffset(self):
+        """Set the wave generator's offset to the current holding value; return the generator."""
         h = self.getHoldingValue()
         if h is not None:
             self.ui.waveGeneratorWidget.setOffset(h)
